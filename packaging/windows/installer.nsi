@@ -8,6 +8,13 @@
 ; Command line: /S silent, /D=dir (last), /UPDATE (silent update by the program itself:
 ; keeps the user's start-with-Windows choice and starts the new version),
 ; /NOAUTOSTART (silent: do not register start with Windows), /NOLAUNCH (silent: do not start it).
+;
+; B323: an update starts this installer while the old program is still shutting
+; down. So the install waits for it to be gone, moves the old programs aside
+; before writing (Windows lets a running exe be renamed), checks every write and
+; fails with exit code 1 (restoring the old programs, saying why in
+; install.log) rather than leaving half an update. It starts the new program
+; only once its files are in place.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -54,6 +61,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ${PUBLISHER}"
 !insertmacro GetParameters
 !insertmacro GetOptions
 !insertmacro GetSize
+!insertmacro GetTime
 !insertmacro WordFind
 
 !define MUI_ICON "${ICON}"
@@ -70,6 +78,7 @@ Var IsUpdate
 Var NoLaunch
 Var PurgeBox
 Var Purge
+Var LogStamp
 
 ; ------------------------------------------------------------------ pages
 !insertmacro MUI_PAGE_WELCOME
@@ -93,12 +102,118 @@ UninstPage custom un.OptionsPage un.OptionsLeave
 !insertmacro MUI_LANGUAGE "English"
 
 ; ------------------------------------------------------------------ helpers
+; B323: one line in `$INSTDIR\install.log` (and in the installer's detail log);
+; push the text and call this.
+; B323 r2: `FileOpen ... a` alone opens at the START of the file (the append
+; flag only affects the file mode), so every line overwrote the first one and
+; left the tail of a longer older line behind it. Seek to the end to append.
+Function Log
+  Pop $R5
+  Push $R6
+  DetailPrint "$R5"
+  FileOpen $R6 "$INSTDIR\install.log" a
+  ${If} $R6 != ""
+    FileSeek $R6 0 END
+    FileWrite $R6 "[$LogStamp] $R5$\r$\n"
+    FileClose $R6
+  ${EndIf}
+  Pop $R6
+FunctionEnd
+
+; B323: wait until no program of this install is running any more (up to 30 s),
+; polling instead of sleeping a fixed time and hoping. An update starts this
+; installer while the old program is still on its way out, and a file that is
+; still mapped cannot be written.
+Function WaitForOurs
+  Push $R1
+  Push $R2
+  StrCpy $R1 0
+  ${Do}
+    nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($$_.Name -eq 'citylive.exe' -or $$_.Name -eq 'citylive-settings.exe') -and $$_.ExecutablePath -like '$INSTDIR\*' }); if ($$p.Count -eq 0) { exit 0 } else { exit 1 }"`
+    Pop $R2
+    ${If} $R2 == "0"
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+    IntOp $R1 $R1 + 1
+    ${If} $R1 >= 60
+      Push "a program of this install is still running after 30 s; going on"
+      Call Log
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+  Pop $R2
+  Pop $R1
+FunctionEnd
+
 ; Stop programs of this install (by path, so another program with the same
-; image name, such as the old CityLive, is not touched).
+; image name, such as the old CityLive, is not touched), then wait for them.
+; By CIM, not Get-Process: NSIS is 32-bit, so its PowerShell is too, and a
+; 32-bit Get-Process sees no Path for a 64-bit program (nothing was matched).
 Function StopOurs
-  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name citylive,citylive-settings -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' } | Stop-Process -Force"`
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($$_.Name -eq 'citylive.exe' -or $$_.Name -eq 'citylive-settings.exe') -and $$_.ExecutablePath -like '$INSTDIR\*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
-  Sleep 800
+  Call WaitForOurs
+FunctionEnd
+
+; B323: move an existing file aside before the new one is written. Windows lets
+; a running exe be renamed, so this works even while the old process is in its
+; last moments; NSIS cannot overwrite a file that is still mapped.
+; $R0 = file name.
+Function MoveAside
+  Push $R1
+  ${If} ${FileExists} "$INSTDIR\$R0"
+    Delete "$INSTDIR\$R0.old"
+    ClearErrors
+    Rename "$INSTDIR\$R0" "$INSTDIR\$R0.old"
+    ${If} ${Errors}
+      Push "could not move $R0 aside (it may still be running)"
+      Call Log
+    ${Else}
+      Push "moved $R0 aside ($R0.old)"
+      Call Log
+    ${EndIf}
+  ${EndIf}
+  Pop $R1
+FunctionEnd
+
+; B323: put a file that was moved aside back (if the update cannot finish).
+; $R0 = file name.
+Function RestoreOld
+  ${If} ${FileExists} "$INSTDIR\$R0.old"
+    Delete "$INSTDIR\$R0"
+    ClearErrors
+    Rename "$INSTDIR\$R0.old" "$INSTDIR\$R0"
+  ${EndIf}
+FunctionEnd
+
+; B323: delete the files moved aside (best effort: one may be a program that is
+; still closing; the program deletes it at its next start too).
+Function CleanOld
+  Delete "$INSTDIR\citylive.exe.old"
+  Delete "$INSTDIR\citylive-settings.exe.old"
+  Delete "$INSTDIR\Uninstall.exe.old"
+FunctionEnd
+
+; B323: a file could not be written. Put the old programs back, say what
+; happened in install.log, and end with exit code 1: a half-installed update is
+; worse than none, and the updater retries once when this happens.
+; $R0 = the file that could not be written.
+Function Failed
+  Push $R1
+  Push "FAILED: could not write $INSTDIR\$R0"
+  Call Log
+  StrCpy $R0 "citylive.exe"
+  Call RestoreOld
+  StrCpy $R0 "citylive-settings.exe"
+  Call RestoreOld
+  StrCpy $R0 "Uninstall.exe"
+  Call RestoreOld
+  Push "the update did not complete; $INSTDIR has the previous version and it was not started"
+  Call Log
+  SetErrorLevel 1
+  Pop $R1
+  Abort
 FunctionEnd
 
 Function StopOldCityLive
@@ -126,6 +241,10 @@ FunctionEnd
 
 Function .onInit
   ${GetParameters} $R0
+  ; B323: this run's install.log, with the previous run's kept beside it.
+  Rename "$INSTDIR\install.log" "$INSTDIR\install.log.previous"
+  ${GetTime} "" "L" $0 $1 $2 $3 $4 $5 $6
+  StrCpy $LogStamp "$2-$1-$0 $4:$5:$6"
   StrCpy $IsUpdate 0
   StrCpy $NoLaunch 0
   ClearErrors
@@ -208,7 +327,10 @@ FunctionEnd
 ; ------------------------------------------------------------------ install
 Section "Install"
   SetShellVarContext current
+  CreateDirectory "$INSTDIR"
   SetOutPath "$INSTDIR"
+  Push "${APP} ${VERSION} installer starting (update: $IsUpdate) in $INSTDIR"
+  Call Log
   Call StopOurs
   ; Silent installs (including updates) stop the old CityLive only when asked to
   ; by /STOPOLD; the interactive page asks the user.
@@ -224,13 +346,50 @@ Section "Install"
     Call StopOldCityLive
   ${EndIf}
 
-  File "/oname=citylive.exe" "${SRCDIR}\citylive.exe"
-  File "/oname=citylive-settings.exe" "${SRCDIR}\citylive-settings.exe"
-  !ifdef LICENSE
-    File "/oname=LICENSE.txt" "${LICENSE}"
-  !endif
+  ; B323: move the programs of the previous version aside first. The update
+  ; starts this installer while the old program is still closing, and a file
+  ; that is still mapped cannot be overwritten; renaming works.
+  StrCpy $R0 "citylive.exe"
+  Call MoveAside
+  StrCpy $R0 "citylive-settings.exe"
+  Call MoveAside
+  StrCpy $R0 "Uninstall.exe"
+  Call MoveAside
 
+  ; Every write is checked: a failure restores the old files and ends with exit
+  ; code 1 (see Failed), so a half-updated install cannot look like success.
+  SetOverwrite on
+  ClearErrors
+  File "/oname=citylive.exe" "${SRCDIR}\citylive.exe"
+  ${If} ${Errors}
+    StrCpy $R0 "citylive.exe"
+    Call Failed
+  ${EndIf}
+  ClearErrors
+  File "/oname=citylive-settings.exe" "${SRCDIR}\citylive-settings.exe"
+  ${If} ${Errors}
+    StrCpy $R0 "citylive-settings.exe"
+    Call Failed
+  ${EndIf}
+  !ifdef LICENSE
+    ClearErrors
+    File "/oname=LICENSE.txt" "${LICENSE}"
+    ${If} ${Errors}
+      StrCpy $R0 "LICENSE.txt"
+      Call Failed
+    ${EndIf}
+  !endif
+  Push "wrote citylive.exe and citylive-settings.exe"
+  Call Log
+
+  ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ${If} ${Errors}
+    StrCpy $R0 "Uninstall.exe"
+    Call Failed
+  ${EndIf}
+  Push "wrote Uninstall.exe"
+  Call Log
 
   ; Start menu
   CreateDirectory "$SMPROGRAMS\${APP}"
@@ -259,10 +418,22 @@ Section "Install"
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
 
-  ; Silent installs have no finish page: start it here.
+  ; B323: everything is in place; drop the files moved aside and start the new
+  ; program once (only here, never before the files are written).
+  Call CleanOld
+  Push "install of ${VERSION} complete"
+  Call Log
   ${If} ${Silent}
   ${AndIf} $NoLaunch == 0
-    Exec '"$INSTDIR\citylive.exe"'
+    ${If} ${FileExists} "$INSTDIR\citylive.exe"
+      Exec '"$INSTDIR\citylive.exe"'
+      Push "started $INSTDIR\citylive.exe"
+      Call Log
+    ${Else}
+      Push "not starting: $INSTDIR\citylive.exe is missing"
+      Call Log
+      SetErrorLevel 1
+    ${EndIf}
   ${EndIf}
 SectionEnd
 
@@ -271,6 +442,29 @@ Function LaunchApp
 FunctionEnd
 
 ; ------------------------------------------------------------------ uninstall
+; B323: the uninstaller deletes the programs, so it must not run while one of
+; them is still there (an uninstaller started from the settings window returns
+; at once). Same polling as the installer's WaitForOurs.
+Function un.WaitForOurs
+  Push $R1
+  Push $R2
+  StrCpy $R1 0
+  ${Do}
+    nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$p=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($$_.Name -eq 'citylive.exe' -or $$_.Name -eq 'citylive-settings.exe') -and $$_.ExecutablePath -like '$INSTDIR\*' }); if ($$p.Count -eq 0) { exit 0 } else { exit 1 }"`
+    Pop $R2
+    ${If} $R2 == "0"
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+    IntOp $R1 $R1 + 1
+    ${If} $R1 >= 60
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+  Pop $R2
+  Pop $R1
+FunctionEnd
+
 Function un.OptionsPage
   ${If} ${Silent}
     Abort
@@ -291,13 +485,18 @@ FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name citylive,citylive-settings -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' } | Stop-Process -Force"`
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($$_.Name -eq 'citylive.exe' -or $$_.Name -eq 'citylive-settings.exe') -and $$_.ExecutablePath -like '$INSTDIR\*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
-  Sleep 800
+  Call un.WaitForOurs
   Delete "$INSTDIR\citylive.exe"
   Delete "$INSTDIR\citylive-settings.exe"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\install.log"
+  Delete "$INSTDIR\install.log.previous"
+  Delete "$INSTDIR\citylive.exe.old"
+  Delete "$INSTDIR\citylive-settings.exe.old"
+  Delete "$INSTDIR\Uninstall.exe.old"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP}\${APP}.lnk"
   Delete "$SMPROGRAMS\${APP}\${APP} Settings.lnk"

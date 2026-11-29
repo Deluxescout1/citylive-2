@@ -319,6 +319,9 @@ pub fn run_default(force: bool) -> Outcome {
 /// [`after_run`].
 pub fn startup(enabled: bool) -> apply::Applied {
     let dir = state::default_dir();
+    // B323: an install that was started last time has taken (or this is even
+    // newer): forget it and clean up before anything else looks at the state.
+    apply::finish_pending(&dir);
     match trial::on_start(&dir) {
         trial::OnStart::RolledBack(exe) => {
             if cfg!(windows) {

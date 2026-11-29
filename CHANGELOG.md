@@ -3,6 +3,17 @@
 All notable changes to Citylive 2. The release workflow publishes the section of the tagged version as the
 GitHub release notes, so each release needs a `## [x.y.z] - date` heading here before it is tagged.
 
+## [0.4.1] - 2026-11-29
+
+- Fixes the Windows update from 0.2.0 leaving the old program in place: the installer now waits for the
+  old program to close, moves it aside before writing, and fails (with an exit code and `install.log`)
+  instead of finishing half done; the program retries a failed install once on the next start.
+- Cleans up after that update: the old program left beside the new one (`citylive.exe.old`) is removed
+  (retried for a few starts, since Windows keeps it locked for a moment), `install.log` collects every
+  step of the run, and installers for this version or older are deleted from the update folder.
+- The Windows installer now really finds and closes a running Citylive 2 before replacing it (it never could
+  before, so installing over a running copy left the old one running).
+
 ## [0.4.0] - 2026-11-28
 
 Citylive 2 gets its first major update: a richer, smoother picture, living streets and windows, a growing railway, working emergency responders, true seasons and weather, and a crisp new look. Your existing saved cities carry straight over with all their land, buildings and residents kept.

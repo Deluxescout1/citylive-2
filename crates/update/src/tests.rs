@@ -380,6 +380,245 @@ fn a_development_build_does_not_update_itself() {
     assert_eq!(apply::apply_at_start(true), apply::Applied::Nothing);
 }
 
+// ------------------------------------------------------------------ B323
+
+#[test]
+fn a_windows_install_is_retried_once_and_then_given_up() {
+    use apply::{again, Again, MAX_INSTALL_ATTEMPTS};
+    let cur = Version::parse("0.4.1").unwrap();
+    assert_eq!(again(0, "0.5.0", &cur), Again::Install, "the first start installs");
+    assert_eq!(again(1, "0.5.0", &cur), Again::Install, "still the old version: one retry");
+    assert_eq!(again(2, "0.5.0", &cur), Again::GiveUp, "never a third try");
+    assert_eq!(again(MAX_INSTALL_ATTEMPTS, "0.5.0", &cur), Again::GiveUp);
+    // The install took: this program is the new version.
+    assert_eq!(again(1, "0.4.1", &cur), Again::Done);
+    assert_eq!(again(2, "0.4.1", &cur), Again::Done, "even after two attempts");
+    // ...or a newer one (an update from elsewhere, or a later trial).
+    assert_eq!(again(0, "0.4.0", &cur), Again::Done, "an older target is not installed");
+    assert_eq!(again(0, "0.4.2", &Version::parse("0.4.2").unwrap()), Again::Done);
+    // Garbage in the record ends it instead of looping.
+    assert_eq!(again(0, "not-a-version", &cur), Again::GiveUp);
+}
+
+#[test]
+fn an_install_that_did_not_take_is_retried_even_after_a_rollback() {
+    let plat = Platform::WindowsX64;
+    let d = tmpdir("retrybad");
+    let t = world_with(plat, "v0.3.0", true);
+    assert!(matches!(updater(&t, &d, plat, "0.2.0").run(1_000, false), Outcome::Staged { .. }));
+    let cur = Version::parse("0.2.0").unwrap();
+    let staged = apply::pending(&d, &cur).unwrap();
+
+    // The installer was started once. The watchdog's rollback then put the
+    // version in `bad` and dropped the staged entry, as it always did.
+    let mut st = state::load(&d);
+    st.retry = Some(state::Retry {
+        version: staged.version.clone(),
+        path: staged.path.clone(),
+        sha256: staged.sha256.clone(),
+        attempts: 1,
+    });
+    st.bad.push(staged.version.clone());
+    st.staged = None;
+    state::save(&d, &st);
+
+    // The record alone is enough for the one retry...
+    assert_eq!(apply::pending(&d, &cur).map(|s| s.version), Some(staged.version.clone()));
+    // ...and not for a third attempt.
+    let mut st = state::load(&d);
+    st.retry.as_mut().unwrap().attempts = apply::MAX_INSTALL_ATTEMPTS;
+    state::save(&d, &st);
+    assert!(apply::pending(&d, &cur).is_none());
+
+    // A missing installer file is nothing to retry with.
+    let mut st = state::load(&d);
+    st.retry.as_mut().unwrap().attempts = 1;
+    state::save(&d, &st);
+    std::fs::remove_file(&staged.path).unwrap();
+    assert!(apply::pending(&d, &cur).is_none());
+}
+
+#[test]
+fn a_finished_install_is_forgotten_and_its_files_go() {
+    let d = tmpdir("finished");
+    let staged = d.join("Citylive2-Setup-9.9.9.exe");
+    std::fs::write(&staged, PAYLOAD).unwrap();
+    let path = staged.to_string_lossy().to_string();
+    let mut st = State::default();
+    st.staged = Some(Staged { version: "9.9.9".into(), path: path.clone(), sha256: "0".repeat(64) });
+    st.retry = Some(state::Retry { version: "9.9.9".into(), path: path.clone(), sha256: "0".repeat(64), attempts: 1 });
+    state::save(&d, &st);
+
+    // Still the old version: the record and the installer stay (this is what
+    // makes the retry possible).
+    apply::finish_pending(&d);
+    assert!(state::load(&d).retry.is_some());
+    assert!(staged.exists());
+
+    // This program is the version the install was for: it took.
+    let mut st = state::load(&d);
+    st.retry.as_mut().unwrap().version = VERSION.to_string();
+    state::save(&d, &st);
+    apply::finish_pending(&d);
+    let after = state::load(&d);
+    assert!(after.retry.is_none(), "the record goes");
+    assert!(after.staged.is_none(), "so does the staged entry");
+    assert!(!staged.exists(), "and the installer file");
+}
+
+// ------------------------------------------------------------------ B323 r2
+
+#[test]
+fn a_failed_delete_is_retried_on_a_few_starts() {
+    use apply::{Clean, CLEAN_STARTS, clean_after};
+    assert_eq!(clean_after(CLEAN_STARTS, false), Clean::Done, "nothing left: done");
+    assert_eq!(clean_after(CLEAN_STARTS, true), Clean::Again(CLEAN_STARTS - 1), "one start used");
+    assert_eq!(clean_after(1, true), Clean::Again(0));
+    assert_eq!(clean_after(0, true), Clean::Again(0), "never below zero: still one try a start");
+}
+
+#[test]
+fn the_moved_aside_programs_go_on_a_later_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmpdir("asides");
+    std::fs::write(d.join("citylive.exe"), b"the new program").unwrap();
+    for n in apply::ASIDES {
+        std::fs::write(d.join(n), b"the old program").unwrap();
+    }
+    let mode = std::fs::metadata(&d).unwrap().permissions().mode();
+    let mut st = State::default();
+    st.clean_left = apply::CLEAN_STARTS;
+
+    // The old program is still closing: nothing can be deleted yet.
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(d.join("probe"), b"x").is_ok() {
+        // running as root: a delete is not stopped by permissions
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+        return;
+    }
+    assert_eq!(apply::sweep(&d, &d, &mut st), apply::Clean::Again(apply::CLEAN_STARTS - 1), "one start used");
+    assert_eq!(st.clean_left, apply::CLEAN_STARTS - 1);
+    assert!(st.clean_said, "the failure is said once");
+    apply::sweep(&d, &d, &mut st);
+    assert_eq!(st.clean_left, apply::CLEAN_STARTS - 2);
+    assert!(st.clean_said, "and not said again on every start");
+
+    // A later start finds them free and ends it.
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(apply::sweep(&d, &d, &mut st), apply::Clean::Done);
+    assert_eq!(st.clean_left, 0);
+    assert!(!st.clean_said);
+    for n in apply::ASIDES {
+        assert!(!d.join(n).exists(), "{n} went");
+    }
+    assert!(d.join("citylive.exe").exists(), "the program itself stays");
+}
+
+#[test]
+fn a_half_done_install_puts_the_moved_aside_program_back() {
+    let d = tmpdir("restore");
+    std::fs::write(d.join("citylive.exe.old"), b"the old program").unwrap();
+    std::fs::write(d.join("citylive-settings.exe.old"), b"the old settings").unwrap();
+    assert!(apply::clean_old_files_in(&d).is_empty());
+    assert_eq!(std::fs::read(d.join("citylive.exe")).unwrap(), b"the old program", "put back, not deleted");
+    assert!(!d.join("citylive.exe.old").exists());
+    assert!(!d.join("citylive-settings.exe.old").exists());
+}
+
+#[test]
+fn the_installers_of_this_version_and_older_go() {
+    let cur = Version::parse("0.4.1").unwrap();
+    let names: Vec<String> = [
+        "Citylive2-Setup-0.2.0.exe",
+        "Citylive2-Setup-0.4.0.exe",
+        "Citylive2-Setup-0.4.1.exe",
+        "Citylive2-Setup-0.4.2.exe",
+        "Citylive2-Setup-0.4.1.exe.part",
+        "Citylive2-Setup-oops.exe",
+        "Citylive2-0.4.1-windows-x64.zip",
+        "state.json",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(
+        apply::stale_installers(&names, &cur),
+        vec!["Citylive2-Setup-0.2.0.exe", "Citylive2-Setup-0.4.0.exe", "Citylive2-Setup-0.4.1.exe"],
+        "this version and older; a newer one, a partial download and other files stay"
+    );
+    assert_eq!(apply::installer_version("Citylive2-Setup-0.4.1.exe").unwrap().to_string(), "0.4.1");
+    assert!(apply::installer_version("citylive-2-0.4.1-x86_64.tar.gz").is_none());
+}
+
+#[test]
+fn a_confirmed_install_drops_the_older_installers_too() {
+    let d = tmpdir("stale-apply");
+    let new = d.join(format!("Citylive2-Setup-{VERSION}.exe"));
+    let old = d.join("Citylive2-Setup-0.1.0.exe");
+    let newer = d.join("Citylive2-Setup-9.9.9.exe");
+    for p in [&new, &old, &newer] {
+        std::fs::write(p, PAYLOAD).unwrap();
+    }
+    let mut st = State::default();
+    st.retry = Some(state::Retry {
+        version: VERSION.to_string(),
+        path: new.to_string_lossy().to_string(),
+        sha256: "0".repeat(64),
+        attempts: 1,
+    });
+    state::save(&d, &st);
+
+    apply::finish_pending_at(&d, &d);
+    assert!(!new.exists(), "the installer that took goes");
+    assert!(!old.exists(), "so does an older one still lying there");
+    assert!(newer.exists(), "a newer one is not this update's business");
+    let s = state::load(&d);
+    assert!(s.retry.is_none());
+    assert_eq!(s.clean_left, 0, "nothing was left aside here, so no retries to allow");
+}
+
+#[test]
+fn a_locked_aside_keeps_the_retries_coming_after_a_confirmed_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmpdir("stale-locked");
+    let progs = d.join("programs");
+    std::fs::create_dir_all(&progs).unwrap();
+    let new = d.join(format!("Citylive2-Setup-{VERSION}.exe"));
+    std::fs::write(&new, PAYLOAD).unwrap();
+    std::fs::write(progs.join("citylive.exe"), b"the new program").unwrap();
+    std::fs::write(progs.join("citylive.exe.old"), b"the old program").unwrap();
+    let mut st = State::default();
+    st.retry = Some(state::Retry {
+        version: VERSION.to_string(),
+        path: new.to_string_lossy().to_string(),
+        sha256: "0".repeat(64),
+        attempts: 1,
+    });
+    state::save(&d, &st);
+
+    // The start that confirms the update cannot delete the old program's file
+    // yet (this is the VM report): the state keeps the retries for later.
+    let mode = std::fs::metadata(&progs).unwrap().permissions().mode();
+    std::fs::set_permissions(&progs, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(progs.join("probe"), b"x").is_ok() {
+        std::fs::set_permissions(&progs, std::fs::Permissions::from_mode(mode)).unwrap();
+        return;
+    }
+    apply::finish_pending_at(&d, &progs);
+    let s = state::load(&d);
+    assert_eq!(s.clean_left, apply::CLEAN_STARTS - 1, "a few more starts will try");
+    assert!(s.clean_said);
+    assert!(progs.join("citylive.exe.old").exists());
+
+    // The next start (here, the confirmation) finds it free and it goes.
+    std::fs::set_permissions(&progs, std::fs::Permissions::from_mode(mode)).unwrap();
+    apply::finish_pending_at(&d, &progs);
+    let s = state::load(&d);
+    assert_eq!(s.clean_left, 0);
+    assert!(!progs.join("citylive.exe.old").exists(), "the 0.2.0 program is gone at last");
+    assert!(progs.join("citylive.exe").exists());
+}
+
 #[test]
 fn state_survives_garbage() {
     let d = tmpdir("garbage");
@@ -677,4 +916,21 @@ fn the_backup_has_the_tarball_layout() {
     assert!(prev2.join("bin/citylive-iso").is_file());
     assert_eq!(std::fs::read_to_string(prev2.join("VERSION")).unwrap().trim(), "0.0.2");
     assert!(trial::backup(&d.join("nothing-here"), &d.join("prev3"), false).is_err());
+}
+
+#[test]
+fn an_install_started_by_an_old_updater_still_loses_its_old_installers() {
+    // 0.2.0 starts the installer without leaving a retry record: the next start
+    // of the new version must still drop installers for itself and older.
+    let d = tmpdir("norecord");
+    let progs = tmpdir("norecord-progs");
+    state::save(&d, &State::default());
+    std::fs::write(d.join("Citylive2-Setup-0.0.1.exe"), PAYLOAD).unwrap();
+    std::fs::write(d.join(format!("Citylive2-Setup-{VERSION}.exe")), PAYLOAD).unwrap();
+    std::fs::write(d.join("Citylive2-Setup-99.0.0.exe"), PAYLOAD).unwrap();
+    apply::finish_pending_at(&d, &progs);
+    assert!(!d.join("Citylive2-Setup-0.0.1.exe").exists(), "an older installer goes");
+    assert!(!d.join(format!("Citylive2-Setup-{VERSION}.exe")).exists(), "this version's installer goes");
+    assert!(d.join("Citylive2-Setup-99.0.0.exe").exists(), "a newer, still-pending one stays");
+    assert!(!progs.join("update.log").exists(), "nothing is logged into the program folder");
 }

@@ -140,7 +140,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "artspike"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "png",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "buildkit"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "render",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "endfx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "render",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "fuelprice"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "serde",
@@ -1934,7 +1934,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "locate"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1960,7 +1960,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "map"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "memchr"
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "present"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "buildkit",
  "bytemuck",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "present_gnome"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "libc",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "present_x11"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "libc",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "render"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fuelprice",
  "map",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "eframe",
  "locate",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "sim"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fuelprice",
  "map",
@@ -3236,7 +3236,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sky"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "map",
@@ -3381,7 +3381,7 @@ dependencies = [
 
 [[package]]
 name = "spike"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "buildkit",
  "endfx",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "transitview"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "render",
@@ -3808,7 +3808,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "locate",
  "serde",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ksni",
  "libc",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "weather_fx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "render",
@@ -4259,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "wildlife"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "map",
  "render",
@@ -4594,7 +4594,7 @@ dependencies = [
 
 [[package]]
 name = "world"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "jiff",
  "rustls",

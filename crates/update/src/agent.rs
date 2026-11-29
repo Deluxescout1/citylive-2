@@ -79,6 +79,10 @@ impl Agent {
         if self.on_trial && self.started.elapsed() >= Duration::from_secs(trial::OK_SECS as u64) {
             self.on_trial = false;
             if trial::confirm(&self.dir).is_some() {
+                // B323 r2: the old program has long gone by now, so the
+                // programs the installer moved aside can be deleted even when
+                // the start of this version was too early for them.
+                crate::apply::sweep_asides(&self.dir);
                 let mut n = news::load(&self.dir);
                 crate::setup::queue_whats_new(&mut n, &self.dir);
                 news::save(&self.dir, &n);
