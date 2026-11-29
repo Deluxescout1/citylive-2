@@ -72,7 +72,12 @@ export default class CityLiveIsoExtension extends Extension {
                 this._origDashRedisplay();
                 for (const item of Main.overview.dash._box.get_children()) {
                     const app = item.child?._delegate?.app;
-                    if (app && (app.get_id() === 'org.citylive.Iso.desktop' || app.get_id() === 'org.citylive.Iso')) {
+                    // B238: without an org.citylive.Iso.desktop file the shell makes a
+                    // window-backed app ("window:N"), so match on its windows too.
+                    const ours = app && (app.get_id() === 'org.citylive.Iso.desktop'
+                        || app.get_id() === 'org.citylive.Iso'
+                        || (app.get_windows?.() || []).some(w => isWallpaperWindow(w)));
+                    if (ours) {
                         Main.overview.dash._box.remove_child(item);
                         item.destroy();
                     }

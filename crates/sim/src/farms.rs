@@ -118,8 +118,17 @@ fn profile(b: Biome) -> Option<Profile> {
             near_water: 4,
             keep_clear: KEEP_CLEAR,
         },
-        // Reindeer and nothing: the tundra grows no crop.
-        Biome::Tundra => return None,
+        // B302: the tundra grows no crop, but it is not empty: a steading with a
+        // pasture for the reindeer and a few sheep, sparse and wide apart, so a
+        // fresh tundra world starts with a small settlement like every other
+        // land (it used to be bare snow and trees and nobody).
+        Biome::Tundra => Profile {
+            crops: &[(Pasture, 1.0)],
+            density: 0.30,
+            leaf_max: 10,
+            near_water: 0,
+            keep_clear: KEEP_CLEAR,
+        },
     })
 }
 
@@ -142,7 +151,7 @@ fn open_ground(sim: &Sim, x: i32, y: i32, claim: &[u8]) -> bool {
     let t = m.at(x, y);
     // Only land the frame shows, and below the land line: a farm nobody sees is
     // wasted work.
-    let z = t.min_level() as i32 * map::iso_consts::HEIGHT_UNIT;
+    let z = t.min_level() as i32 * map::iso_consts::height_unit();
     if !sim.in_frame(x, y, z, 24) {
         return false;
     }
@@ -156,6 +165,8 @@ fn open_ground(sim: &Sim, x: i32, y: i32, claim: &[u8]) -> bool {
             || (sim.biome == Biome::Desert && t.kind == Kind::Sand))
         && t.aux & (map::AUX_TECH | map::AUX_BRIDGE | map::AUX_HIGHWAY | map::AUX_RAMP) == 0
         && !sim.lots.iter().any(|l| l.covers(x, y))
+        // B216: the airfield's grass is the runway strip, not a field.
+        && !sim.on_airfield(x, y)
 }
 
 fn water_within(m: &map::TileMap, x: i32, y: i32, r: i32) -> bool {
@@ -442,19 +453,24 @@ impl Sim {
                 self.fields.push(Field { x: r.x, y: r.y, w: r.w, h: r.h });
             }
         }
-        // ...the track...
+        // ...the track, out from the yard. B244: it stops at the first tile it
+        // cannot take (a step, water, another claim) instead of skipping it, so
+        // no piece of track lies cut off beyond a bank (temperate seed 5, after
+        // B171's rivers moved the ground: a lone track tile at 40,74).
         for t in &tracks {
-            for y in t.y..t.y + t.h {
-                for x in t.x..t.x + t.w {
-                    let tile = self.map.at(x, y);
-                    if matches!(tile.kind, Kind::Grass | Kind::Meadow | Kind::DryGrass | Kind::Upland)
-                        && tile.relief() <= 1
-                        && claim[(y * mw + x) as usize] <= 1
-                    {
-                        self.lay_field_tile(x, y, Crop::Track, tile.min_level());
-                        claim[(y * mw + x) as usize] = 3;
-                    }
+            let gap = |x: i32, y: i32| (yard.x - x).max(x - (yard.x + yard.w - 1)).max(0) + (yard.y - y).max(y - (yard.y + yard.h - 1)).max(0);
+            let mut run: Vec<(i32, i32)> = (t.y..t.y + t.h).flat_map(|y| (t.x..t.x + t.w).map(move |x| (x, y))).collect();
+            run.sort_by_key(|&(x, y)| gap(x, y));
+            for (x, y) in run {
+                let tile = self.map.at(x, y);
+                if !(matches!(tile.kind, Kind::Grass | Kind::Meadow | Kind::DryGrass | Kind::Upland)
+                    && tile.relief() <= 1
+                    && claim[(y * mw + x) as usize] <= 1)
+                {
+                    break;
                 }
+                self.lay_field_tile(x, y, Crop::Track, tile.min_level());
+                claim[(y * mw + x) as usize] = 3;
             }
         }
         // ...and the yard: packed earth, a farmhouse and a barn, on one level.
@@ -620,5 +636,43 @@ impl Sim {
         t.aux &= !map::AUX_CROP_MASK;
         self.write(x, y, t);
         self.drop_field(x, y);
+    }
+}
+
+/// B302 item 4: every land's day-0 world starts with a small settlement.
+#[cfg(test)]
+mod b302_tests {
+    use super::*;
+
+    /// A fresh tundra (and a lakes/tundra world, which is the same land) used to
+    /// have 0 lots and 0 people: the tundra's farm profile was `None` ("the
+    /// tundra grows no crop"), and the countryside farmsteads *are* the day-0
+    /// settlement. A steading with a pasture keeps the quiet, and the world is
+    /// inhabited from its first frame like every other land.
+    #[test]
+    fn a_fresh_tundra_starts_with_a_steading() {
+        // A world the size the product builds (162x162 tiles at the review
+        // kit's scale), where every other land has 2–30 day-0 lots.
+        for biome in [Biome::Tundra, Biome::Temperate] {
+            let mut s = Sim::with_focus_in(11, crate::Pace::Month, 162, 162, (81.0, 81.0), Some(biome));
+            s.seed_countryside();
+            assert!(
+                s.lots.len() >= 2,
+                "{biome:?}: a fresh world laid {} lots (the countryside makes the first village), map {}x{}",
+                s.lots.len(), s.map.w, s.map.h
+            );
+            assert!(
+                s.lots.iter().all(|l| matches!(l.kind, LotKind::Farmhouse | LotKind::Barn)),
+                "{biome:?}: the day-0 lots must be the farms"
+            );
+        }
+    }
+
+    /// The tundra grows no crop, so its fields are pasture only.
+    #[test]
+    fn the_tundra_grows_only_pasture() {
+        let p = profile(Biome::Tundra).expect("the tundra is farmed now");
+        assert!(p.crops.iter().all(|&(c, _)| c == Crop::Pasture), "{:?}", p.crops);
+        assert!(p.density < profile(Biome::Temperate).unwrap().density, "sparser than the fields");
     }
 }

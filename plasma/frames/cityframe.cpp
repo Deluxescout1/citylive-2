@@ -132,6 +132,16 @@ public:
     {
         if (!rhi || !updates || !m_bits || m_failed)
             return;
+        // B176 diagnostic: CITYLIVE_FRAMES_FULL_UPLOAD=1 sends the whole image on
+        // every render, so a picture that is only wrong with partial uploads
+        // (the owner: the mountains change under the cursor) can be told apart from
+        // one that is wrong in the image itself or in the compositor. Costs a
+        // whole-head upload per render: a test knob only.
+        static const bool forceFull = qEnvironmentVariableIsSet("CITYLIVE_FRAMES_FULL_UPLOAD");
+        if (forceFull) {
+            m_full = true;
+            m_rects.clear();
+        }
         if (!m_tex) {
             if (!rhi->isTextureFormatSupported(QRhiTexture::BGRA8)) {
                 m_failed = true;
@@ -615,6 +625,69 @@ bool CityFrame::refresh()
         return false;
     }
 
+    // B176 diagnostic: CITYLIVE_FRAMES_CHECK=1 compares the image this item
+    // keeps with the writer's buffer every 30th accepted frame and logs the
+    // difference (0 = the reader's incremental copy is exact; anything else is
+    // a pixel the damage table did not name). With CITYLIVE_FRAMES_DUMP=<dir>
+    // the first four differing pairs are written there as PPMs. The buffer is
+    // re-checked after the compare, so a writer that got in meanwhile voids the
+    // check instead of reporting a false difference.
+    static const bool check = qEnvironmentVariableIsSet("CITYLIVE_FRAMES_CHECK");
+    if (check) {
+        static std::atomic<quint64> accepted { 0 };
+        static std::atomic<int> dumps { 0 };
+        if (++accepted % 30 == 0) {
+            quint64 diff = 0;
+            int x0 = w, y0 = ht, x1 = -1, y1 = -1;
+            for (int y = 0; y < ht; ++y) {
+                const quint32 *a = reinterpret_cast<const quint32 *>(dst + static_cast<size_t>(y) * dstStride);
+                const quint32 *b = reinterpret_cast<const quint32 *>(src + static_cast<size_t>(y) * stride);
+                if (std::memcmp(a, b, static_cast<size_t>(w) * 4) == 0)
+                    continue;
+                for (int x = 0; x < w; ++x) {
+                    if (a[x] != b[x]) {
+                        ++diff;
+                        x0 = qMin(x0, x);
+                        x1 = qMax(x1, x);
+                        y0 = qMin(y0, y);
+                        y1 = qMax(y1, y);
+                    }
+                }
+            }
+            if (loadAcquire(&h->buf[published].seq) == want) {
+                qInfo("citylive frames check %s seq %llu: image vs buffer %llu px differ (box %d,%d..%d,%d), "
+                      "%s copy, %d rects",
+                      qPrintable(m_path), static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(diff), x0, y0, x1, y1,
+                      full ? "whole" : "rect", static_cast<int>(rects.size()));
+                const QByteArray dir = qgetenv("CITYLIVE_FRAMES_DUMP");
+                if (diff > 0 && !dir.isEmpty() && dumps.fetch_add(1) < 4) {
+                    const int k = dumps.load();
+                    for (int which = 0; which < 2; ++which) {
+                        QFile f(QString::fromLocal8Bit(dir) + QStringLiteral("/check-%1-%2.ppm")
+                                    .arg(k)
+                                    .arg(which == 0 ? QStringLiteral("image") : QStringLiteral("buffer")));
+                        if (!f.open(QIODevice::WriteOnly))
+                            continue;
+                        f.write(QByteArray("P6\n") + QByteArray::number(w) + ' ' + QByteArray::number(ht) + "\n255\n");
+                        QByteArray row(w * 3, Qt::Uninitialized);
+                        for (int y = 0; y < ht; ++y) {
+                            const uchar *base = which == 0 ? dst + static_cast<size_t>(y) * dstStride
+                                                           : src + static_cast<size_t>(y) * stride;
+                            const quint32 *p = reinterpret_cast<const quint32 *>(base);
+                            for (int x = 0; x < w; ++x) {
+                                row[3 * x] = char((p[x] >> 16) & 0xFF);
+                                row[3 * x + 1] = char((p[x] >> 8) & 0xFF);
+                                row[3 * x + 2] = char(p[x] & 0xFF);
+                            }
+                            f.write(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Hand the frame over to the GUI thread's bookkeeping. No signals from here:
     // updatePaintNode runs on the render thread, and `status` is a GUI property.
     {
@@ -678,6 +751,16 @@ QSGNode *CityFrame::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
             node->setTexture(tex);
         }
 #endif
+    }
+    // B238: no node until there is a texture. A QSGSimpleTextureNode rendered
+    // without one ("No QSGTexture provided from updateSampledImage()") stayed
+    // black for good on Qt 6.10 / Mesa llvmpipe once its texture arrived: a
+    // plasmashell that started before the wallpaper never showed the city.
+    // Returning null drops the node; the first frame then builds a fresh one
+    // that has its texture from its very first render.
+    if (!node->texture()) {
+        delete node;
+        return nullptr;
     }
     node->setRect(boundingRect());
     return node;

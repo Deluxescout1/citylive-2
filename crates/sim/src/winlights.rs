@@ -16,7 +16,8 @@
 //! All of it is a pure function of the sim's state and the hour: the same save
 //! at the same hour gives the same windows.
 
-use crate::people::{schedule_at, Act, AgeGroup};
+use crate::people::{schedule_at, Act, AgeGroup, People};
+use crate::trips::LightState;
 use crate::{Lot, LotKind, Sim};
 use std::collections::HashMap;
 
@@ -94,7 +95,12 @@ fn in_bed(kind: AgeGroup, phase: f32, hour: f64) -> bool {
 /// schedule with a person's own homecoming and habits on top: the town fills from
 /// about a quarter to six, each house at its own time, and by nine nearly
 /// everyone is in.
-fn resident_home(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32, id: usize) -> bool {
+fn resident_home(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32, id: usize, pl: Option<&People>) -> bool {
+    // B120b: the plan says who is in: a night worker's flat is dark by day, a
+    // commuter's on the road, a child's at school.
+    if let Some(st) = pl.and_then(|p| p.light_state(id, at.hour as f32)) {
+        return st == LightState::Home;
+    }
     let h = at.hour;
     let act = schedule_at(kind, job, h, at.weekend, phase);
     let out = match act {
@@ -132,8 +138,8 @@ fn resident_home(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32
 }
 
 /// Would this resident's room be lit: are they in the house, and up?
-fn resident_lit(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32, id: usize) -> bool {
-    if !resident_home(kind, job, at, phase, id) {
+fn resident_lit(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32, id: usize, pl: Option<&People>) -> bool {
+    if !resident_home(kind, job, at, phase, id, pl) {
         return false;
     }
     !in_bed(kind, phase, at.hour)
@@ -145,11 +151,30 @@ fn resident_lit(kind: AgeGroup, job: crate::people::JobKind, at: At, phase: f32,
 /// people who live in them: the children's rooms go dark at eight, the adults'
 /// later, and one in five rooms is not in use at all. A house nobody is up in is
 /// dark; a house with someone up is never *all* lit.
+
+/// B104f: how much the evening lifts the window count, 0..=1.
+///
+/// At the blue hour the planner's read of the wallpaper was right: a mid-rise
+/// showed one or two lit panes. The per-building rules are *shifts* (arrive by
+/// their own minute, leave by their own), so at 18:00 most of the town had
+/// already gone home and the leftovers were a couple of late desks. But the
+/// blue hour is the hour when people are *in* — cooking, shopping, working
+/// late — so the counts are lifted here and only here: nothing before 17:00,
+/// a peak across 18:00-20:30, gone again by 22:00 (the night keeps its own,
+/// sparser, rules).
+fn evening_boost(at: At) -> f32 {
+    let h = at.hour;
+    let up = ((h - 16.8) / 1.2).clamp(0.0, 1.0);
+    let down = ((22.2 - h) / 1.7).clamp(0.0, 1.0);
+    (up * down) as f32
+}
+
 fn home_slots(
     residents: &[(AgeGroup, crate::people::JobKind, usize)],
     at: At,
     lot_seed: u32,
     storeys: u8,
+    pl: Option<&People>,
 ) -> u64 {
     let n = residents.len();
     if n == 0 {
@@ -172,13 +197,24 @@ fn home_slots(
             hour: slot_hour(at, lot_seed, j),
             weekend: at.weekend,
         };
-        if !resident_lit(kind, job, slot, phase, id) {
+        if !resident_lit(kind, job, slot, phase, id, pl) {
             continue;
         }
         // A person lights the room they are in, not every window they own: two
         // rooms in three stay dark, so a home shows **one to three** lit rooms
         // (B72 round 2) instead of every pane it has.
-        if hash(lot_seed as u64 ^ 0x51, j as u64) < 0.66 {
+        //
+        // B104f: in the evening more of the flat is in use at once — the
+        // kitchen, the front room, a bedroom — so the dark share drops from
+        // 0.66 to 0.42 at the peak of the blue hour.
+        //
+        // B165 r2: and it thins with the night — a flat is 30-60 % lit in the
+        // evening, about a fifth at eleven, 10-15 % after midnight, and the
+        // morning brings it back at dawn.
+        let h24 = if at.hour < 12.0 { at.hour + 24.0 } else { at.hour };
+        let late = (((h24 - 21.5) / 2.5).clamp(0.0, 1.0) * (1.0 - ((h24 - 29.5) / 1.5).clamp(0.0, 1.0))) as f32;
+        let dark_share = 0.66 - 0.24 * evening_boost(at) + 0.22 * late;
+        if hash(lot_seed as u64 ^ 0x51, j as u64) < dark_share {
             continue;
         }
         bits |= 1 << j;
@@ -202,7 +238,7 @@ fn home_slots(
                 hour: slot_hour(at, lot_seed, j),
                 weekend: at.weekend,
             };
-            if resident_lit(kind, job, slot, phase_of(id), id) {
+            if resident_lit(kind, job, slot, phase_of(id), id, pl) {
                 bits |= 1 << j;
                 any = true;
                 break;
@@ -231,10 +267,20 @@ fn office_slots(
     at: At,
     lot_seed: u32,
     storeys: u8,
+    pl: Option<&People>,
 ) -> u64 {
     let n = staff.len();
     let floors = storeys.max(1) as u32;
     let per_floor = (SLOTS / floors).max(1);
+    // B252 (D209): the staff in the order they reach their desks (their plans'
+    // arrival), and each floor a run of that order from the ground up, so an
+    // office fills floor by floor in the morning instead of a scatter of panes.
+    let mut order: Vec<(f32, usize)> = staff
+        .iter()
+        .enumerate()
+        .map(|(k, &(_, id))| (pl.and_then(|p| p.work_arrival(id)).unwrap_or(7.85 + 1.2 * phase_of(id)), k))
+        .collect();
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut bits = 0u64;
     for j in 0..SLOTS {
         let floor_of = j / per_floor;
@@ -262,7 +308,10 @@ fn office_slots(
             }
             continue;
         }
-        let pick = (hash(lot_seed as u64 ^ 0x0F, j as u64) * n as f32) as usize % n;
+        let band = n as f32 / floors as f32;
+        let lo = (floor_of.min(floors - 1) as f32 * band) as usize;
+        let span = (band.ceil() as usize).max(1);
+        let pick = order[(lo + (hash(lot_seed as u64 ^ 0x0F, j as u64) * span as f32) as usize).min(n - 1)].1;
         let (_job, id) = staff[pick];
         let phase = phase_of(id);
         // This worker's own day at the desk: in by their own minute, out by
@@ -270,17 +319,20 @@ fn office_slots(
         // stroke of the clock.
         let arrive = 7.85 + 1.2 * phase as f64;
         let leave = 16.5 + 2.6 * phase as f64;
-        let mut lit = floor_let
-            && !at.weekend
-            && at.hour >= arrive
-            && at.hour < leave
-            && hash(lot_seed as u64 ^ 0x33, j as u64) < 0.62;
+        // B120b: at the desk when the plan has them at work.
+        let present = match pl.and_then(|p| p.light_state(id, at.hour as f32)) {
+            Some(st) => st == LightState::Work,
+            None => !at.weekend && at.hour >= arrive && at.hour < leave,
+        };
+        let mut lit = floor_let && present && hash(lot_seed as u64 ^ 0x33, j as u64) < 0.62;
         // A late worker: a few desks stay on into the evening.
+        // B104f: the evening shift's desks — more of them, and later.
+        let evening = evening_boost(at) as f64;
         if !lit
             && floor_let
             && at.hour >= 16.5
-            && at.hour < 17.6 + 2.9 * phase as f64
-            && hash(lot_seed as u64 ^ 0x31, j as u64) < 0.18
+            && at.hour < 17.6 + 2.9 * phase as f64 + 1.6 * evening
+            && hash(lot_seed as u64 ^ 0x31, j as u64) < 0.18 + 0.26 * evening as f32
         {
             lit = true;
         }
@@ -302,7 +354,23 @@ fn office_slots(
 
 /// A shop: open by its own hours (staggered by the keeper's phase), a few lights
 /// while it is being cleaned up, a security light all night.
-fn shop_slots(staff: &[(crate::people::JobKind, usize)], at: At, lot_seed: u32) -> u64 {
+fn shop_slots(staff: &[(crate::people::JobKind, usize)], at: At, lot_seed: u32, pl: Option<&People>) -> u64 {
+    // B120b: open while the staff the plans put at the counter are there.
+    let present = |h: f64| -> Option<bool> {
+        let p = pl?;
+        let mut any = false;
+        for &(_, id) in staff.iter().take(6) {
+            if id >= 0x4000_0000 {
+                return None; // a placeholder crew: the trade's own hours
+            }
+            match p.light_state(id, h.rem_euclid(24.0) as f32) {
+                Some(LightState::Work) => any = true,
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        if staff.is_empty() { None } else { Some(any) }
+    };
     let phase = staff
         .first()
         .map(|&(_, id)| phase_of(id))
@@ -312,13 +380,16 @@ fn shop_slots(staff: &[(crate::people::JobKind, usize)], at: At, lot_seed: u32) 
     let mut bits = 0u64;
     for j in 0..SLOTS {
         let h = slot_hour(at, lot_seed, j);
-        let trading = h >= open && h < close;
-        let tidying = h >= close && h < close + 0.9;
+        let (trading, tidying) = match present(h) {
+            Some(now) => (now, !now && present(h - 0.5) == Some(true)),
+            None => (h >= open && h < close, h >= close && h < close + 0.9),
+        };
+        let evening = evening_boost(at);
         let lit = if trading {
             // The window displays, not every pane.
-            hash(lot_seed as u64 ^ 0x11, j as u64) < 0.72
+            hash(lot_seed as u64 ^ 0x11, j as u64) < 0.72 + 0.12 * evening
         } else if tidying {
-            hash(lot_seed as u64 ^ 0x12, j as u64) < 0.35
+            hash(lot_seed as u64 ^ 0x12, j as u64) < 0.35 + 0.25 * evening
         } else {
             // One small light on inside, all night.
             j == 0 && hash(lot_seed as u64 ^ 0x13, 0) < 0.55
@@ -331,7 +402,7 @@ fn shop_slots(staff: &[(crate::people::JobKind, usize)], at: At, lot_seed: u32) 
 }
 
 /// A works: the shift that is on, which changes three times a day.
-fn works_slots(at: At, lot_seed: u32, day: u64) -> u64 {
+fn works_slots(at: At, lot_seed: u32, day: u64, staff: &[(crate::people::JobKind, usize)], pl: Option<&People>) -> u64 {
     let shift = ((day + (hash(lot_seed as u64, 9) * 3.0) as u64) % 3) as u8;
     let mut bits = 0u64;
     for j in 0..SLOTS {
@@ -339,10 +410,20 @@ fn works_slots(at: At, lot_seed: u32, day: u64) -> u64 {
             hour: slot_hour(at, lot_seed, j),
             weekend: at.weekend,
         };
-        let on = match shift {
-            0 => at.hour >= 6.0 && at.hour < 14.0,
-            1 => at.hour >= 14.0 && at.hour < 22.0,
-            _ => at.hour >= 22.0 || at.hour < 6.0,
+        // B120b: a shift is on while the plans have hands at the works.
+        let crew = match pl {
+            Some(p) if !staff.is_empty() => Some(
+                staff.iter().take(8).any(|&(_, id)| p.light_state(id, at.hour as f32) == Some(LightState::Work)),
+            ),
+            _ => None,
+        };
+        let on = match crew {
+            Some(c) => c,
+            None => match shift {
+                0 => at.hour >= 6.0 && at.hour < 14.0,
+                1 => at.hour >= 14.0 && at.hour < 22.0,
+                _ => at.hour >= 22.0 || at.hour < 6.0,
+            },
         };
         let lit = if on {
             // A factory works with its lights on, but not in every room: the
@@ -451,6 +532,7 @@ pub fn plan(sim: &Sim, at: At) -> Vec<u64> {
         }
     }
     let day = sim.time as u64 / 86400;
+    let pl = if sim.people.plans_ready() { Some(&sim.people) } else { None };
     for (i, l) in lots.iter().enumerate() {
         if !l.finished() {
             continue;
@@ -476,10 +558,10 @@ pub fn plan(sim: &Sim, at: At) -> Vec<u64> {
             | LotKind::Townhouse
             | LotKind::Apartment
             | LotKind::LogCabin
-            | LotKind::Motel => home_slots(&residents[i], at, l.seed, l.storeys),
-            LotKind::Office | LotKind::Tower => office_slots(&staff[i], at, l.seed, l.storeys),
-            LotKind::Shop | LotKind::Store => shop_slots(&staff[i], at, l.seed),
-            LotKind::Industry | LotKind::Barn => works_slots(at, l.seed, day),
+            | LotKind::Motel => home_slots(&residents[i], at, l.seed, l.storeys, pl),
+            LotKind::Office | LotKind::Tower => office_slots(&staff[i], at, l.seed, l.storeys, pl),
+            LotKind::Shop | LotKind::Store => shop_slots(&staff[i], at, l.seed, pl),
+            LotKind::Industry | LotKind::Barn => works_slots(at, l.seed, day, &staff[i], pl),
             LotKind::Church
             | LotKind::Farmhouse
             | LotKind::Hall
@@ -507,6 +589,19 @@ impl Sim {
     pub fn window_plan(&self, hour: f64, weekend: bool) -> Vec<u64> {
         plan(self, At::new(hour, weekend))
     }
+
+    /// B252 stage C (D209): who is inside each lot at `hour` by the plans,
+    /// indexed by lot: (customers in a shop, cafe or hall; guests at a home).
+    /// The renderer shows them through the window: customers at the counter,
+    /// company at the table.
+    pub fn window_company(&self, hour: f64) -> Vec<(u8, u8)> {
+        let w = crate::people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        let by_door = self.people.company(&w, hour as f32);
+        self.lots
+            .iter()
+            .map(|l| if by_door.is_empty() { (0, 0) } else { by_door.get(&crate::people::door_tile(l)).copied().unwrap_or((0, 0)) })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -525,7 +620,96 @@ mod tests {
 
     #[test]
     fn an_empty_house_has_no_lights() {
-        let bits = home_slots(&[], At { hour: 21.0, weekend: false }, 7, 2);
+        let bits = home_slots(&[], At { hour: 21.0, weekend: false }, 7, 2, None);
         assert_eq!(bits, 0);
+    }
+}
+
+#[cfg(test)]
+mod evening_tests {
+    use super::*;
+
+    fn grown() -> crate::Sim {
+        let mut sim = crate::Sim::with_focus_in(3, crate::Pace::Month, 82, 82, (41.0, 41.0), None);
+        // B256: an ordinary town's test (see `theme_tests::pin`).
+        crate::theme_tests::pin(&mut sim);
+        sim.run_to(45.0 * 86400.0);
+        sim
+    }
+
+    fn lit(sim: &crate::Sim, hour: f64) -> u64 {
+        sim.window_plan(hour, sim.is_weekend())
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    }
+
+    /// B104f: the blue hour is the hour when people are *in*. Far more windows
+    /// are lit at 18:00-21:00 than the plain shift rules give, and the late
+    /// night is untouched.
+    #[test]
+    fn the_blue_hour_lights_more_windows() {
+        let sim = grown();
+        let dusk = lit(&sim, 19.0);
+        let late = lit(&sim, 23.0);
+        eprintln!("lit panes: 19:00 {dusk}, 23:00 {late}, 20:00 {}, 21:30 {}", lit(&sim, 20.0), lit(&sim, 21.5));
+        assert!(
+            dusk > 5_000,
+            "19:00 has only {dusk} lit panes over the town (the blue hour needs more)"
+        );
+        assert!(dusk > 3 * late, "19:00 {dusk} vs 23:00 {late}: evening not much fuller than night");
+        // And it is the evening only: midnight and the afternoon are unchanged.
+        assert!(lit(&sim, 23.5) < 2_500, "23:30 is not the blue hour");
+    }
+}
+
+#[cfg(test)]
+mod b240_share_tests {
+    use super::*;
+
+    /// The lit share of each use's slots at `hour`: (offices, homes).
+    fn shares(sim: &crate::Sim, hour: f64) -> (f32, f32) {
+        let plan = sim.window_plan(hour, false);
+        let (mut on_o, mut n_o, mut on_h, mut n_h) = (0u32, 0u32, 0u32, 0u32);
+        for (l, bits) in sim.lots.iter().zip(&plan) {
+            if !l.finished() {
+                continue;
+            }
+            match l.kind {
+                LotKind::Office | LotKind::Tower => {
+                    on_o += bits.count_ones();
+                    n_o += SLOTS;
+                }
+                LotKind::Apartment | LotKind::Townhouse | LotKind::House => {
+                    on_h += bits.count_ones();
+                    n_h += SLOTS;
+                }
+                _ => {}
+            }
+        }
+        (on_o as f32 / n_o.max(1) as f32, on_h as f32 / n_h.max(1) as f32)
+    }
+
+    /// B240 round 2 (the art bible): offices 15-30 % lit at 19:30 and under 10 %
+    /// after 22:00; homes 30-50 % in the evening. A downtown at dusk is dark walls
+    /// with some lit floors, not a patchwork of gold.
+    #[test]
+    fn the_lit_share_follows_the_use_and_the_hour() {
+        let mut sim = crate::Sim::with_focus_in(7, crate::Pace::Month, 82, 82, (41.0, 41.0), None);
+        // B256: an ordinary town's test (see `theme_tests::pin`).
+        crate::theme_tests::pin(&mut sim);
+        sim.run_to(45.0 * 86400.0);
+        let offices = sim.lots.iter().filter(|l| l.finished() && matches!(l.kind, LotKind::Office | LotKind::Tower)).count();
+        let homes = sim.lots.iter().filter(|l| l.finished() && matches!(l.kind, LotKind::Apartment | LotKind::Townhouse | LotKind::House)).count();
+        eprintln!("{offices} offices/towers, {homes} homes finished by day 45");
+        for h in [18.5, 19.5, 21.0, 23.0] {
+            let (o, m) = shares(&sim, h);
+            eprintln!("{h:5.2}: offices {:.1} %, homes {:.1} %", o * 100.0, m * 100.0);
+        }
+        let (o, m) = shares(&sim, 19.5);
+        assert!((0.15..=0.30).contains(&o), "offices at 19:30: {:.1} %", o * 100.0);
+        assert!((0.30..=0.50).contains(&m), "homes at 19:30: {:.1} %", m * 100.0);
+        let (o, _) = shares(&sim, 23.0);
+        assert!(o < 0.10, "offices at 23:00: {:.1} %", o * 100.0);
     }
 }

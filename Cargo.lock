@@ -140,7 +140,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "artspike"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "map",
  "png",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "buildkit"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "map",
  "render",
@@ -1089,11 +1089,12 @@ dependencies = [
 
 [[package]]
 name = "endfx"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "map",
  "render",
  "sim",
+ "world",
 ]
 
 [[package]]
@@ -1283,6 +1284,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fuelprice"
+version = "0.4.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "world",
 ]
 
 [[package]]
@@ -1716,6 +1727,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff"
+version = "0.2.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "0.2.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1881,7 +1934,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "locate"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1907,7 +1960,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "map"
-version = "0.2.0"
+version = "0.4.0"
 
 [[package]]
 name = "memchr"
@@ -2597,6 +2650,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2607,11 +2669,12 @@ dependencies = [
 
 [[package]]
 name = "present"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "buildkit",
  "bytemuck",
  "endfx",
+ "fuelprice",
  "libc",
  "locate",
  "log",
@@ -2636,15 +2699,13 @@ dependencies = [
 
 [[package]]
 name = "present_gnome"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
- "endfx",
  "libc",
  "log",
- "map",
+ "present",
  "render",
- "sim",
  "smithay-client-toolkit 0.19.2",
  "wayland-client",
  "wayland-protocols",
@@ -2652,16 +2713,13 @@ dependencies = [
 
 [[package]]
 name = "present_x11"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
- "buildkit",
  "bytemuck",
- "endfx",
  "libc",
  "log",
- "map",
+ "present",
  "render",
- "sim",
  "x11rb",
 ]
 
@@ -2797,8 +2855,9 @@ dependencies = [
 
 [[package]]
 name = "render"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
+ "fuelprice",
  "map",
  "world",
 ]
@@ -3098,11 +3157,12 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "locate",
  "present",
+ "sim",
  "update",
  "world",
 ]
@@ -3146,8 +3206,9 @@ dependencies = [
 
 [[package]]
 name = "sim"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
+ "fuelprice",
  "map",
 ]
 
@@ -3175,8 +3236,10 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sky"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
+ "libc",
+ "map",
  "render",
  "world",
 ]
@@ -3318,7 +3381,7 @@ dependencies = [
 
 [[package]]
 name = "spike"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "buildkit",
  "endfx",
@@ -3670,8 +3733,9 @@ dependencies = [
 
 [[package]]
 name = "transitview"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
+ "map",
  "render",
  "sim",
 ]
@@ -3744,7 +3808,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "locate",
  "serde",
@@ -3809,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "ksni",
  "libc",
@@ -4029,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "weather_fx"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "map",
  "render",
@@ -4195,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "wildlife"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "map",
  "render",
@@ -4530,8 +4594,9 @@ dependencies = [
 
 [[package]]
 name = "world"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
+ "jiff",
  "rustls",
  "rustls-rustcrypto",
  "serde",

@@ -68,7 +68,7 @@ pub fn holiday_lights(month: u8, day: u8) -> f32 {
 
 /// The order the *buildings* dress in (first active wins), verbatim from the
 /// JS `order` array.
-const DECOR_ORDER: [Holiday; 8] = [
+pub(crate) const DECOR_KEYS: [Holiday; 8] = [
     Holiday::Xmas,
     Holiday::Halloween,
     Holiday::July4,
@@ -80,7 +80,7 @@ const DECOR_ORDER: [Holiday; 8] = [
 ];
 
 /// Canonical emission order (matches the JS object-literal key order).
-const CANON: [Holiday; 15] = [
+pub(crate) const CANON_KEYS: [Holiday; 15] = [
     Holiday::Xmas,
     Holiday::Halloween,
     Holiday::July4,
@@ -159,14 +159,14 @@ fn flag(h: Holiday, d: &Date) -> bool {
 
 /// All active holidays / personal days for a local date, in canonical order.
 pub fn holidays(date: &Date) -> Vec<Holiday> {
-    CANON.iter().filter(|h| flag(**h, date)).copied().collect()
+    CANON_KEYS.iter().filter(|h| flag(**h, date)).copied().collect()
 }
 
 /// Which holiday the buildings are currently dressed for (first match in
 /// `DECOR_ORDER`), or `None`.
 pub fn decorated(date: &Date) -> Option<Holiday> {
     let set: std::collections::HashSet<_> = holidays(date).into_iter().collect();
-    DECOR_ORDER.iter().find(|h| set.contains(h)).copied()
+    DECOR_KEYS.iter().find(|h| set.contains(h)).copied()
 }
 
 /// Per-holiday decoration data (garland palette / prop / window tint), ported

@@ -574,6 +574,7 @@ pub fn run_selftest(mut cfg: WallpaperConfig, args: Args) -> i32 {
     let started = Instant::now();
     let mut shot_done = false;
     let mut shot_info = String::new();
+    let mut clock_info = String::new();
     let mut first_frame_ms: Option<f64> = None;
     let out_for_shot = out_dir.clone();
     let secs = args.secs;
@@ -586,6 +587,18 @@ pub fn run_selftest(mut cfg: WallpaperConfig, args: Args) -> i32 {
             }
             if !shot_done && started.elapsed().as_secs_f64() > secs * 0.8 && st.current_union.is_some() {
                 shot_done = true;
+                {
+                    let lt = plat::local_time();
+                    let ms = sky::clock_ms(st.config.time_override.as_deref(), st.config.date_override.as_deref(), st.config.lon);
+                    let ss = sky::state(ms, st.config.lat, st.config.lon);
+                    let phase = if ss.sun_alt > 6.0 { "day" } else if ss.sun_alt > -6.0 { "twilight" } else { "night" };
+                    let mins = (lt.utc_offset_ms / 60_000).abs();
+                    clock_info = format!(
+                        "local {:02}:{:02} zone {}{:02}:{:02}, location {:.2}/{:.2} ({}), sun elevation {:.1} deg, solar hour {:.2}, light phase {}",
+                        lt.hour, lt.minute, if lt.utc_offset_ms < 0 { '-' } else { '+' }, mins / 60, mins % 60,
+                        st.config.lat, st.config.lon, st.place_source, ss.sun_alt, sky::local_hour(ms, st.config.lon), phase
+                    );
+                }
                 let (w, h) = (st.current_fb.w, st.current_fb.h);
                 let px = st.current_fb.px();
                 let n = px.len().max(1);
@@ -668,6 +681,9 @@ pub fn run_selftest(mut cfg: WallpaperConfig, args: Args) -> i32 {
             }
         }
         Err(e) => r.fail("render loop", format!("error: {e}")),
+    }
+    if !clock_info.is_empty() {
+        r.info("clock", clock_info);
     }
     if shot_info.is_empty() {
         r.fail("picture", "no picture was taken");

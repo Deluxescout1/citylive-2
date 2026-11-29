@@ -1,0 +1,87 @@
+# B239 fixture: the settings file as Citylive 2 v0.2.0 wrote it (DEFAULT_TOML at 590af0de), edited by a user.
+# CityLive Iso settings
+# This file is watched: save it and the wallpaper applies the change live.
+# Delete it to get these defaults back.
+
+# Growth pace: "day", "week" or "month" (a month to a full city by default).
+pace = "month"
+# Sim speed multiplier (1.0 = real time at that pace).
+speed = 1.0
+# Zoom: "auto" (1x on a 1440p screen, D61) or 1, 2, 3, 4.
+zoom = "auto"
+# Sky amount: "small" (20 %), "medium" (30 %) or "large" (40 %).
+sky = "medium"
+
+# Outputs: names to force in or leave out, e.g. ["Virtual-Sunshine"].
+include_outputs = []
+ignore_outputs = []
+
+# Weather: "live" (Open-Meteo), "off", or "fixed" with weather_fixed below.
+weather = "live"
+# Used when weather = "fixed": clear, partly, rain, snow, fog, storm, overcast.
+weather_fixed = "clear"
+
+# Public holidays (Christmas lights, fireworks on New Year's Eve and the 4th).
+holidays = true
+
+# How busy the streets are: "calm" or "lively".
+density = "lively"
+
+# Frame cap for the wallpaper.
+fps = 12
+
+# Layer: "bottom", "background" or "plasma-plugin" (D49).
+layer = "bottom"
+
+# Seed for the NEXT new world (0 = a fresh random one each time).
+seed = 0
+
+# Ambient sound (D26) is reserved: always off for now.
+sound = false
+
+# The city's name (D68): what the tray and the chronicle call it.
+# Empty = the name the founders chose when the camp was struck.
+city_name = ""
+# "Just watch" (D65): keep the story feed out of the tray. The name stays.
+just_watch = false
+
+# Buffalo Bills gameday (B53): flags, tailgating, the live score in the tray and
+# fireworks after a win. Uses the live sports feed.
+bills_gameday = false
+
+# Quieter while away (B53, D68): while the desktop is idle the city runs a
+# calmer pace (down to 0.6x after 30 minutes away). Off by default.
+quiet_when_away = false
+
+# The living sky (B47, D67), each one switchable:
+# the aurora when the real Kp index puts one over this latitude,
+aurora = true
+# the real ISS on a visible pass,
+iss = true
+# and live aircraft from the ADS-B feed (a sparse schedule stands in when the
+# feed is empty or offline).
+flights = false
+
+# Updates (B97): look for a newer Citylive 2 release on GitHub at start and every
+# six hours, download it in the background (checked against the release's
+# SHA256SUMS) and install it the next time the program starts. Only the
+# release list and the download are requested; nothing about you is sent.
+auto_update = true
+
+# Where the city is (D16). Used for the sky, weather, sun, moon and seasons.
+[location]
+# true: find the place by the operating system's location service, then a free
+# IP lookup, and keep the last answer (lat/lon/name below are the fallback until
+# the first one). false: use exactly the place below and never detect.
+auto = true
+lat = 51.48
+lon = 0.0
+name = "Old Town"
+
+# Personal dates (B53), added in the settings app or by hand. Each one:
+#   [[dates]]
+#   name = "Anniversary"
+#   month = 6
+#   day = 14
+#   style = "balloons"     # "balloons", "banner", "fireworks" or "flowers"
+#   year = 2027            # optional: leave out to repeat every year

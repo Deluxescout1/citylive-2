@@ -43,6 +43,60 @@ pub fn needs_parking(l: &Lot) -> bool {
     l.kind == LotKind::Apartment
 }
 
+/// B120b: a workplace that has its own parking: offices, towers, works and big
+/// shops. A low-rise one parks its staff along its own kerb (the same row an
+/// apartment block gets); a tower digs a garage under itself, sized to staff.
+pub fn is_workplace(l: &Lot) -> bool {
+    l.finished() && matches!(l.kind, LotKind::Office | LotKind::Tower | LotKind::Industry | LotKind::Store)
+}
+
+/// A car in `staff` workers' hundreds: the share of a workplace's staff that
+/// the parking is sized for (the rest walk, ride or share).
+pub const STAFF_CAR_SHARE: f32 = 0.35;
+
+/// One bay of a workplace and, for a space inside the building, the street tile
+/// its car comes and goes by.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkBay {
+    pub bay: Bay,
+    pub mouth: Option<(i32, i32)>,
+}
+
+/// The bays a workplace offers, sized to its staff: the kerb row outside it
+/// (what the frontage really has, at most a space per three staff) and, for a
+/// building of five storeys or more, a garage under it (a space per three staff,
+/// at least four). Empty while the building is going up.
+pub fn work_bays_with(l: &Lot, staff: u32, streetlike: impl Fn(i32, i32) -> bool + Copy) -> Vec<WorkBay> {
+    if !is_workplace(l) {
+        return Vec::new();
+    }
+    let want = ((staff as f32 * STAFF_CAR_SHARE).ceil() as usize).max(2);
+    let mut out: Vec<WorkBay> = Vec::new();
+    let kerb: Vec<Bay> = carplaces::apt_kerb_bays(l.x, l.y, l.w, l.h, l.front, streetlike)
+        .into_iter()
+        .map(|(x, y, _)| Bay { x, y, dir: (1.0, 0.0), lift: 0.0 })
+        .collect();
+    let garage = carplaces::apt_style(l.storeys) == AptParking::Undercroft;
+    for b in kerb.iter().take(if garage { kerb.len() } else { want }) {
+        out.push(WorkBay { bay: *b, mouth: None });
+    }
+    if garage {
+        let mouth = kerb.first().map(|b| b.tile()).unwrap_or_else(|| crate::people::door_tile(l));
+        let n = want.saturating_sub(out.len()).max(4);
+        let (cx, cy) = (l.x as f32 + l.w as f32 * 0.5, l.y as f32 + l.h as f32 * 0.5);
+        for i in 0..n {
+            // Spaces under the building: distinct points inside the footprint,
+            // never drawn (a negative deck height marks them as covered).
+            let (a, b) = ((i % 8) as f32, (i / 8) as f32);
+            out.push(WorkBay {
+                bay: Bay { x: cx + (a - 3.5) * 0.06, y: cy + (b - 1.0) * 0.06, dir: (1.0, 0.0), lift: -1.0 },
+                mouth: Some(mouth),
+            });
+        }
+    }
+    out
+}
+
 /// The bays a block offers, given the caller's answer to "is this tile street?".
 /// Empty while the block is still going up.
 pub fn bays_with(l: &Lot, streetlike: impl Fn(i32, i32) -> bool + Copy) -> Vec<Bay> {
@@ -145,6 +199,30 @@ impl Sim {
     /// A block's parking bays, in tile space.
     pub fn parking_bays(&self, l: &Lot) -> Vec<Bay> {
         bays_with(l, |x, y| self.tile_is_street(x, y))
+    }
+
+    /// A workplace's bays (see [`work_bays_with`]).
+    pub fn work_bays(&self, l: &Lot, staff: u32) -> Vec<WorkBay> {
+        let mut v = work_bays_with(l, staff, |x, y| self.tile_is_street(x, y));
+        // A commuter's car stops at its bay: never in a junction or beside one
+        // (the arriving car would cross the others' ground for nothing).
+        let quiet = |x: i32, y: i32| -> bool {
+            if !self.map.in_bounds(x, y) || !self.map.at(x, y).kind.is_lane() {
+                return true;
+            }
+            [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dy)| {
+                let (qx, qy) = (x + dx, y + dy);
+                !self.map.in_bounds(qx, qy) || !self.map.at(qx, qy).kind.is_lane() || crate::sidewalks::degree(&self.map, qx, qy) <= 2
+            })
+        };
+        v.retain(|wb| wb.bay.lift < 0.0 || quiet(wb.bay.tile().0, wb.bay.tile().1));
+        // The garage opens on the first kerb bay left (or not at all).
+        let mouth = v.iter().find(|wb| wb.bay.lift >= 0.0).map(|wb| wb.bay.tile());
+        match mouth {
+            Some(m) => v.iter_mut().filter(|wb| wb.bay.lift < 0.0).for_each(|wb| wb.mouth = Some(m)),
+            None => v.retain(|wb| wb.bay.lift >= 0.0),
+        }
+        v
     }
 
     /// A block's parking capacity.

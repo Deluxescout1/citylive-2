@@ -45,9 +45,64 @@ pub const EQUIP_SIDE: u8 = 8;
 pub const FOLIAGE: u8 = 9;
 
 /// Cold white: the colour a full load takes in the open.
-const SNOW: Color = 0xFFF4F8FF;
+const SNOW_WHITE: Color = 0xFFF4F8FF;
 /// The shaded side of a drift (a lip's underside, an edge in shadow).
-const SNOW_SHADE: Color = 0xFFDCE6F2;
+const SNOW_SHADE_WHITE: Color = 0xFFDCE6F2;
+/// B153a: what lies on roofs, trees and wires is not always snow: glaze ice is
+/// a pale glassy blue, slush a wet grey, rime a frosted grey-white. The tone is
+/// process-wide (one scene per process), set by `Scene::set_weather`.
+static TONE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// B153a: glaze standing thick enough to build icicles on the eaves (0..1
+/// freezing rain, else from a wet roof freezing). Also process-wide, set by
+/// `Scene::set_weather`.
+static ICICLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_tone(l: crate::terrain::Lying) {
+    use crate::terrain::Lying::*;
+    TONE.store(
+        match l {
+            Snow => 0,
+            Ice => 1,
+            Slush => 2,
+            Rime => 3,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// D140: how much hanging ice the eaves can grow, 0..1 (`glaze` from the
+/// weather).
+pub fn set_icicles(glaze: f32) {
+    ICICLES.store((glaze.clamp(0.0, 1.0) * 255.0) as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The icicle level in force, 0..1.
+#[inline]
+pub fn icicles() -> f32 {
+    ICICLES.load(std::sync::atomic::Ordering::Relaxed) as f32 / 255.0
+}
+
+/// The colour a full load takes now.
+#[inline]
+pub fn snow_colour() -> Color {
+    match TONE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => 0xFFC4DDEE,
+        2 => 0xFFB4B8B6,
+        3 => 0xFFE4ECF0,
+        _ => SNOW_WHITE,
+    }
+}
+
+/// The shaded side of a drift now.
+#[inline]
+pub fn shade_colour() -> Color {
+    match TONE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => 0xFF9EC0DA,
+        2 => 0xFF8E9290,
+        3 => 0xFFC4D2DA,
+        _ => SNOW_SHADE_WHITE,
+    }
+}
 /// Wet paving showing through a melted patch.
 const WET: Color = 0xFF5C6166;
 
@@ -117,16 +172,16 @@ pub fn on_tag(tag: u8, base: Color, cover: f32, heat: f32, x: i32, y: i32) -> Op
                 return None;
             }
             let t = (0.55 + 0.45 * cover).min(0.97);
-            Some(palette::mix(base, SNOW, t))
+            Some(palette::mix(base, snow_colour(), t))
         }
         RIDGE => {
             // The crest keeps its own line (a darker grey than the load around
             // it), so a gable still reads as a gable under snow.
-            Some(palette::mix(base, SNOW, 0.30 + 0.25 * cover))
+            Some(palette::mix(base, snow_colour(), 0.30 + 0.25 * cover))
         }
         EQUIP_TOP => {
             let t = share(tag) * cover;
-            Some(palette::mix(base, SNOW, (t * 0.96).min(0.96)))
+            Some(palette::mix(base, snow_colour(), (t * 0.96).min(0.96)))
         }
         _ => {
             // A thin load is patchy: right after it starts, the deck shows
@@ -145,7 +200,7 @@ pub fn on_tag(tag: u8, base: Color, cover: f32, heat: f32, x: i32, y: i32) -> Op
             }
             // The load is nearly even, with a cold-grey drift line here and
             // there, so it reads as snow rather than as a white wash or static.
-            let shade = if g < 0.16 { SNOW_SHADE } else { SNOW };
+            let shade = if g < 0.16 { shade_colour() } else { snow_colour() };
             let t = (c * (0.96 + 0.04 * g)).clamp(0.0, 0.98);
             Some(palette::mix(base, shade, t))
         }
@@ -178,7 +233,7 @@ pub fn heat_of(o: &crate::city::CityObj) -> f32 {
 /// edge that reads as snow itself.
 pub fn drift(base: Color, cover: f32, heat: f32) -> Color {
     let t = (0.20 + 0.28 * cover) * (1.0 - 0.5 * heat);
-    palette::mix(palette::with_alpha(base, 0xFF), SNOW, t.clamp(0.0, 0.55))
+    palette::mix(palette::with_alpha(base, 0xFF), snow_colour(), t.clamp(0.0, 0.55))
 }
 
 /// Pack a tag plane two pixels to a byte (four bits each).

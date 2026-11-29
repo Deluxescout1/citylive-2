@@ -1,6 +1,6 @@
 [package]
 name = "present_gnome"
-description = "CityLive Iso GNOME Wayland desktop presentation backend"
+description = "CityLive Iso GNOME Wayland presentation backend (a thin reader of the main pipeline, B245)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,10 @@ name = "citylive-iso-gnome"
 path = "src/main.rs"
 
 [dependencies]
-endfx = { path = "../endfx" }
+# B245: the frames, the heads file and the child pipeline. The pipeline itself
+# (sim, render, weather, updates) runs in the `citylive-iso` child.
+present = { path = "../present" }
 render = { path = "../render" }
-map = { path = "../map" }
-sim = { path = "../sim" }
 smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }

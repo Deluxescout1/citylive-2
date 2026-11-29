@@ -3,7 +3,7 @@
 //! scene's static layer (like the harbour), one pass per jetty.
 
 use crate::framebuffer::Framebuffer;
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::palette::{self, rgb, Color};
 use map::TileMap;
 
@@ -39,7 +39,7 @@ pub fn draw_jetty(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, j: &JettyLo
         _ => 0.42,
     };
     let lift = 3;
-    let z_at = |x: f32, y: f32| (map.surface_level_at(x, y) * HEIGHT_UNIT as f32).round() as i32 + lift;
+    let z_at = |x: f32, y: f32| (map.surface_level_at(x, y) * height_unit() as f32).round() as i32 + lift;
     let p = |u: f32, v: f32, z: i32| cam.project(u, v, z);
     let n = j.deck.len();
     // From the shore edge of the first tile to the end of the last.

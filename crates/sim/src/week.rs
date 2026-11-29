@@ -16,7 +16,7 @@
 //! system, only more actors (D71).
 
 use crate::landmarks::LandmarkKind;
-use crate::people::{door_tile, AgeGroup, Figure, Pose, Prop, TONES};
+use crate::people::{door_tile, AgeGroup, Figure, Gait, JobKind, Pose, Prop, TONES};
 use crate::traffic::{Vehicle, VehicleKind};
 use crate::{District, Lot, LotKind, Sim};
 use map::Kind as TileKind;
@@ -71,6 +71,8 @@ impl Sim {
     /// default for a world that is not tied to a real month.
     pub fn set_calendar_date(&mut self, year: i32, month: u8, day: u8) {
         self.calendar = Some((year, month, day));
+        // B252 stage C: the parks' activities follow the season.
+        self.people.month = month;
     }
 
     /// Is the school in session today? Weekends and the school holidays are out
@@ -79,6 +81,9 @@ impl Sim {
         let dow = self.week_day();
         if dow == SUNDAY || dow == SATURDAY {
             return false;
+        }
+        if let Some(r) = &self.day_rules {
+            return !r.school_off;
         }
         match self.calendar {
             Some((y, m, d)) => !school_holiday(y, m, d),
@@ -123,29 +128,7 @@ impl Sim {
     /// else a car park, else the largest green (D84 says a square or a car park;
     /// an early town has neither and uses its green).
     pub fn market_place(&self) -> Option<&Lot> {
-        let plaza = self
-            .lots
-            .iter()
-            .find(|l| l.finished() && matches!(l.kind, LotKind::Landmark(LandmarkKind::Plaza)));
-        if plaza.is_some() {
-            return plaza;
-        }
-        let mut parks: Vec<&Lot> = self
-            .lots
-            .iter()
-            .filter(|l| l.finished() && l.kind == LotKind::CarPark && l.w >= 4 && l.h >= 3)
-            .collect();
-        parks.sort_by_key(|l| std::cmp::Reverse(l.w * l.h));
-        if let Some(l) = parks.first() {
-            return Some(l);
-        }
-        let mut greens: Vec<&Lot> = self
-            .lots
-            .iter()
-            .filter(|l| l.finished() && l.kind == LotKind::Park && l.w >= 4 && l.h >= 4)
-            .collect();
-        greens.sort_by_key(|l| std::cmp::Reverse(l.w * l.h));
-        greens.first().copied()
+        market_lot(&self.lots)
     }
 
     /// Is the market on today, at this hour? Saturday only — stalls go up from
@@ -158,6 +141,10 @@ impl Sim {
     /// number as the vans unload, a shrinking one as they pack up).
     pub fn market_stalls(&self, hour: f64) -> usize {
         if !self.market_hours(hour) {
+            return 0;
+        }
+        // B153a: the stallholders do not open in hail, a whiteout or a gale.
+        if self.people.shelter >= 0.55 {
             return 0;
         }
         let Some(l) = self.market_place() else {
@@ -219,6 +206,7 @@ impl Sim {
                     dir,
                     open: false,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -275,7 +263,15 @@ impl Sim {
         let f = ((hour - start) / (end - start)).clamp(0.0, 1.0) as f32;
 
         // The warden at the crossing: hi-vis on the kerb, one arm up.
-        if (7.4..9.2).contains(&hour) || (14.8..16.3).contains(&hour) {
+        // B252 stage C (D209): one of the school's own staff, on duty by
+        // their plan for the whole run (no member of staff in, no warden).
+        let warden_ok = !self.people.plans_ready() || {
+            let (a, span) = if hour < 12.0 { (7.4, 1.8) } else { (14.8, 1.5) };
+            self.people
+                .on_duty(&[JobKind::School], school.seed, a as f32, span, &[], |_, p| p.kind == AgeGroup::Adult && p.job == Some((sx, sy)))
+                .is_some()
+        };
+        if warden_ok && ((7.4..9.2).contains(&hour) || (14.8..16.3).contains(&hour)) {
             out.push(Figure {
                 x: sx as f32 + 0.5,
                 y: sy as f32 + 1.1,
@@ -286,6 +282,7 @@ impl Sim {
                 dir: 1,
                 open: false,
                 lift: 0,
+                gait: Gait::NONE,
             });
         }
 
@@ -302,7 +299,9 @@ impl Sim {
             (school.x as f32 - 0.8, school.y as f32 + school.h as f32 + 1.7),
         ];
         let mut kids: Vec<u8> = Vec::new();
-        for p in self.people.list.iter() {
+        // B120b: with day plans the children walking to school are the real
+        // pupils on their trips (and their parents' walks); the warden stays.
+        for p in self.people.list.iter().filter(|_| !self.people.plans_ready()) {
             if !p.alive() || p.kind != AgeGroup::Child {
                 continue;
             }
@@ -339,6 +338,7 @@ impl Sim {
                 dir,
                 open: true,
                 lift: 0,
+                gait: Gait::NONE,
             });
             // Every third child is walked in by a parent, half a tile behind.
             if i % 3 == 0 {
@@ -352,6 +352,7 @@ impl Sim {
                     dir,
                     open: true,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -372,6 +373,7 @@ impl Sim {
                     dir: school.front,
                     open: false,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -390,23 +392,62 @@ impl Sim {
         if !brk {
             return;
         }
-        let n = 10 + (school.seed % 5) as usize;
+        // B252 stage C (D209): the children in the yard are the school's own
+        // pupils, in by their plans (their coats; as many as are in).
+        let mut pupils: Vec<u8> = Vec::new();
+        let n = if self.people.plans_ready() {
+            let door = door_tile(school);
+            let mut taken: Vec<u32> = Vec::new();
+            let want = 10 + (school.seed % 5) as usize;
+            for k in 0..want as u32 {
+                let Some(id) = self.people.on_duty(&[JobKind::School], school.seed ^ k.wrapping_mul(0x9E37), hour as f32, 0.0, &taken, |_, p| {
+                    p.kind == AgeGroup::Child && p.job == Some(door)
+                }) else {
+                    break;
+                };
+                taken.push(id);
+                pupils.push(crate::people::tone_of(&self.people.list[id as usize]));
+            }
+            pupils.len()
+        } else {
+            10 + (school.seed % 5) as usize
+        };
+        // B277: the yard is the ground round the school, not the school: the old
+        // ring ran inside the lot, so two children stood on the hall's wall.
+        let world = crate::people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: false };
+        let (hw, hh) = (school.w as f32 * 0.5, school.h as f32 * 0.5);
         for k in 0..n {
             let a = 0.6 + 6.283 * k as f32 / n as f32;
-            let r = 0.28 + ((k % 3) as f32) * 0.11;
-            let cx = school.x as f32 + school.w as f32 * 0.5 + a.cos() * r * school.w as f32 * 0.5;
-            let cy = school.y as f32 + school.h as f32 * 0.5 + a.sin() * r * school.h as f32 * 0.45;
+            let (c, sn) = (a.cos(), a.sin());
             let run = ((time as f32 * 3.0 + k as f32 * 1.7).sin() * 0.3) as f32;
+            let cx0 = school.x as f32 + hw;
+            let cy0 = school.y as f32 + hh;
+            // Out along the ray from the centre to just past the lot's edge, then
+            // further if that spot is walled, a road or water.
+            let edge = (hw / c.abs().max(1e-3)).min(hh / sn.abs().max(1e-3));
+            let mut spot = None;
+            for extra in [0.5f32, 0.8, 1.1, 1.4] {
+                let d = edge + extra / c.abs().max(sn.abs());
+                let (x, y) = (cx0 + c * d + run * sn.abs(), cy0 + sn * d);
+                if crate::people::clear_ground(&world, x, y)
+                    && !self.map.at(x.floor() as i32, y.floor() as i32).kind.is_lane()
+                {
+                    spot = Some((x, y));
+                    break;
+                }
+            }
+            let Some((x, y)) = spot else { continue };
             out.push(Figure {
-                x: cx + run,
-                y: cy,
+                x,
+                y,
                 pose: if k % 3 == 0 { Pose::Play } else { Pose::Walk },
-                tone: ((k * 5 + school.seed as usize) % 8) as u8,
+                tone: pupils.get(k).copied().unwrap_or(((k * 5 + school.seed as usize) % 8) as u8),
                 child: true,
                 prop: if k % 4 == 1 { Prop::Ball } else { Prop::None },
                 dir: (k % 4) as u8,
-                open: true,
+                open: false,
                 lift: 0,
+                gait: Gait::NONE,
             });
         }
     }
@@ -426,6 +467,14 @@ impl Sim {
         };
         let along_x = l.w >= l.h;
         let (ox, oy) = if along_x { (0.0f32, 1.0f32) } else { (1.0, 0.0) };
+        // B252 stage C (D209): each stall is kept by a resident whose shop
+        // works the Saturday, at work by their plan now (so seen nowhere
+        // else); a stall goes up when its keeper comes in and nobody keeps an
+        // empty one. The shoppers are
+        // the residents who come to the square (`People::planned_figure`), not
+        // a made-up crowd.
+        let planned = self.people.plans_ready();
+        let mut keepers: Vec<u32> = Vec::new();
         let span = if along_x { l.w } else { l.h };
         // Two facing rows down the square's two longest edges, with the aisle
         // between them and the fountain in the middle: the way a market fills a
@@ -444,6 +493,15 @@ impl Sim {
             if self.in_open_water(l, x, y) {
                 continue;
             }
+            let mut keeper_tone = ((k * 5 + 2) % TONES) as u8;
+            if planned {
+                let Some(id) = self.people.on_duty(&[JobKind::Shop], l.seed ^ (k as u32).wrapping_mul(0x51A1), hour as f32, 0.25, &keepers, |id, p| p.kind == AgeGroup::Adult && self.market_trader(id, p))
+                else {
+                    continue;
+                };
+                keepers.push(id);
+                keeper_tone = crate::people::tone_of(&self.people.list[id as usize]);
+            }
             // The stall itself.
             out.push(Figure {
                 x,
@@ -456,6 +514,7 @@ impl Sim {
                 dir,
                 open: true,
                 lift: 0,
+                gait: Gait::NONE,
             });
             // Its stallholder behind the counter, and the crates at the side.
             let back = if k % 2 == 0 { 0.45 } else { -0.45 };
@@ -464,12 +523,13 @@ impl Sim {
                 x: x + ox * back,
                 y: y + oy * back + bob,
                 pose: if k % 3 == 0 { Pose::Wave } else { Pose::Stand },
-                tone: ((k * 5 + 2) % TONES) as u8,
+                tone: keeper_tone,
                 child: false,
                 prop: Prop::None,
                 dir: if along_x { 1 } else { 3 },
                 open: true,
                 lift: 0,
+                gait: Gait::NONE,
             });
             if k % 3 == 1 {
                 out.push(Figure {
@@ -482,10 +542,11 @@ impl Sim {
                     dir,
                     open: true,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
             // Shoppers between the stalls: a slow drift, so the crowd moves.
-            let shoppers = if hour > 7.6 && hour < 16.4 { 7 } else { 1 };
+            let shoppers = if planned { 0 } else if hour > 7.6 && hour < 16.4 { 7 } else { 1 };
             for m in 0..shoppers {
                 let h = hash3(k as u32, m as u32, l.seed);
                 let su = (t + (h % 100) as f32 / 600.0) % 1.0;
@@ -508,9 +569,20 @@ impl Sim {
                     tone: ((h >> 16) as usize % TONES) as u8,
                     child: m == 2 && h % 5 == 0,
                     prop: if h % 4 == 0 { Prop::Bag } else { Prop::None },
-                    dir: ((h >> 4) % 4) as u8,
+                    // B158: a stroller faces the way it drifts (the walk cycle
+                    // follows the ground, so it must not face backwards).
+                    dir: {
+                        let fwd = (time as f32 * 0.32 + m as f32 * 2.1 + k as f32).cos() >= 0.0;
+                        match (along_x, fwd) {
+                            (true, true) => 0,
+                            (true, false) => 2,
+                            (false, true) => 1,
+                            (false, false) => 3,
+                        }
+                    },
                     open: true,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -535,27 +607,44 @@ impl Sim {
             })
             .collect();
         // Joggers and dog walkers, first light: round the park, on the grass.
+        // B158b: they *run* the ring now — the angle advances with the clock, as
+        // many laps as the morning lasts, at a jogging pace (B158b: about two and
+        // a half times a walk), and the ground they cover rides on the figure so
+        // the legs cycle on distance instead of on nothing.
         if (6.2..9.2).contains(&hour) && !parks.is_empty() {
             let jog = 6usize;
             for k in 0..jog {
                 let p = parks[k % parks.len()];
-                let a = 1.1 + 6.283 * (k as f32 / jog as f32);
                 let r = 0.34;
-                let pace = time as f32 * 0.55 + k as f32;
-                let (x, y) = (
-                    p.x as f32 + p.w as f32 * (0.5 + a.cos() * r * (0.9 + 0.06 * pace.sin())),
-                    p.y as f32 + p.h as f32 * (0.5 + a.sin() * r * 0.8),
-                );
+                // The ring, in tiles: an ellipse inside the lot.
+                let (rx, ry) = (p.w as f32 * r, p.h as f32 * r * 0.8);
+                let (mx, my) = (p.x as f32 + p.w as f32 * 0.5, p.y as f32 + p.h as f32 * 0.5);
+                // A lap runs at a jog; each runner starts where their own lap is,
+                // so six of them are spread round the ring, not in one clump.
+                let speed = JOG_TILES_S;
+                let rate = speed / ((rx + ry) * 0.5).max(0.5);
+                // The ring reads the clock inside the day: an `f32` at day 40
+                // steps by a quarter second, and a jog that stepped a quarter
+                // second at a time would stutter. Midnight is six hours before
+                // the joggers are out, so the day's own wrap is never seen.
+                let t = time.rem_euclid(86_400.0) as f32;
+                let a = 1.1 + 6.283 * (k as f32 / jog as f32) + t * rate;
+                // A little in and out, so the ring is not a drawn ellipse.
+                let wobble = 0.94 + 0.05 * (2.0 * a + k as f32).sin();
+                let (x, y) = (mx + a.cos() * rx * wobble, my + a.sin() * ry * wobble);
+                // The way they face is the way the ring is going.
+                let into = dir_of(-rx * a.sin(), ry * a.cos());
                 out.push(Figure {
                     x,
                     y,
-                    pose: Pose::Walk,
+                    pose: Pose::Run,
                     tone: ((k * 3 + 1) % 8) as u8,
                     child: false,
                     prop: if k % 2 == 0 { Prop::Dog } else { Prop::None },
-                    dir: dir_of(-a.sin(), a.cos()),
+                    dir: into,
                     open: true,
                     lift: 0,
+                    gait: Gait::along(t * speed + k as f32 * 0.7),
                 });
             }
         }
@@ -616,6 +705,7 @@ impl Sim {
                             dir: dir_of(dx * (gate as f32 - pos), dy * (gate as f32 - pos)),
                             open: false,
                             lift: 0,
+                            gait: Gait::NONE,
                         });
                     }
                 }
@@ -633,6 +723,7 @@ impl Sim {
                         dir: c.front,
                         open: false,
                         lift: 0,
+                        gait: Gait::NONE,
                     });
                 }
             }
@@ -655,6 +746,7 @@ impl Sim {
                         dir: (k % 4) as u8,
                         open: true,
                         lift: 0,
+                        gait: Gait::NONE,
                     });
                 }
             }
@@ -683,6 +775,7 @@ impl Sim {
                     dir: bk.front,
                     open: false,
                     lift: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -704,7 +797,42 @@ impl Sim {
     /// The same into a caller-owned buffer (the wallpaper calls this at the
     /// display rate, so it must not allocate once the buffer is warm).
     pub fn weekly_vehicles_into(&self, out: &mut Vec<Vehicle>) {
-        let hour = (self.time / 3600.0).rem_euclid(24.0);
+        // B176 (D168): posed off the smooth clock like every other mover. On
+        // the planning-step clock (`self.time`) the bin lorry, the vans and
+        // the buses below jumped 10-20 tiles every 20 s.
+        let start = out.len();
+        self.weekly_vehicles_raw(out);
+        // B202/D182: the week's vehicles are scripted, so two can be scripted
+        // onto the same spot (the bin lorry's round and the school bus's stop).
+        // One that would stand in another's body (or in a car's, when the
+        // traffic is in `out` too) holds back along its own route, a length
+        // and a bit behind: it queues instead of driving through.
+        let mut gone = Vec::new();
+        for i in start..out.len() {
+            for _ in 0..6 {
+                let b = out[i].footprint();
+                let Some(d) = out[..i].iter().enumerate().filter(|(k, o)| !o.wreck && !gone.contains(k)).map(|(_, o)| {
+                    let c = o.footprint();
+                    (b.x1.min(c.x1) - b.x0.max(c.x0)).min(b.y1.min(c.y1) - b.y0.max(c.y0))
+                }).filter(|&d| d > 0.0).reduce(f32::max) else { break };
+                if out[i].travelled <= 0.0 {
+                    // Nowhere left to queue (both at the start of their
+                    // run): it has not come out yet.
+                    gone.push(i);
+                    break;
+                }
+                out[i].travelled = (out[i].travelled - d - 0.15).max(0.0);
+                out[i].vel = 0.0;
+            }
+        }
+        for i in gone.into_iter().rev() {
+            out.remove(i);
+        }
+    }
+
+    fn weekly_vehicles_raw(&self, out: &mut Vec<Vehicle>) {
+        let now = self.motion_smooth();
+        let hour = ((now + self.clock_offset) / 3600.0).rem_euclid(24.0);
         let today = self.week_day();
 
         // 1. The bin lorry: one district a day, 06:45 to half past one.
@@ -712,7 +840,7 @@ impl Sim {
             for (k, d) in bin_districts(today).iter().enumerate() {
                 if let Some(run) = self.district_run(*d, 0x814 + k as u64) {
                     let span = run_len(&run);
-                    let travelled = pingpong(self.time + k as f64 * 700.0, span, 0.55, 2.6);
+                    let travelled = pingpong(now + k as f64 * 700.0, span, 0.55, 2.6);
                     out.push(sched_vehicle(
                         VehicleKind::Truck,
                         crate::traffic::style::BIN_LORRY,
@@ -791,12 +919,15 @@ impl Sim {
                         VehicleKind::Van,
                         crate::traffic::style::DELIVERY_VAN,
                         run,
-                        pingpong(self.time, span, 0.7, 3.5),
+                        pingpong(now, span, 0.7, 3.5),
                         self.seed ^ 0x9E45,
                     ));
                 }
             }
         }
+
+        // B81: the courier's van at the kerb and the car being washed.
+        self.little_vehicles_into(out);
 
         // 5. The small hours: a night bus, the sweeper, two taxis home from the
         //    bars.
@@ -807,7 +938,7 @@ impl Sim {
                     VehicleKind::Bus,
                     crate::traffic::style::COACH,
                     run.clone(),
-                    pingpong(self.time, span, 1.1, 6.0),
+                    pingpong(now, span, 1.1, 6.0),
                     self.seed ^ 0xB05,
                 ));
             }
@@ -819,7 +950,7 @@ impl Sim {
                     VehicleKind::Van,
                     crate::traffic::style::SWEEPER,
                     run,
-                    pingpong(self.time + 90.0, span, 0.45, 1.2),
+                    pingpong(now + 90.0, span, 0.45, 1.2),
                     self.seed ^ 0x5EE,
                 ));
             }
@@ -834,7 +965,7 @@ impl Sim {
                             VehicleKind::Taxi,
                             crate::traffic::style::TAXI,
                             run,
-                            pingpong(self.time + 40.0 * k as f64, span, 0.9, 4.0),
+                            pingpong(now + 40.0 * k as f64, span, 0.9, 4.0),
                             self.seed ^ (0x7A81 + k as u64),
                         ));
                     }
@@ -855,17 +986,38 @@ impl Sim {
         if (6.75..13.5).contains(&hour) {
             let mut vans = Vec::new();
             self.weekly_vehicles_into(&mut vans);
-            for v in vans.iter() {
+            let mut crew: Vec<u32> = Vec::new();
+            for (vi, v) in vans.iter().enumerate() {
                 if v.style != crate::traffic::style::BIN_LORRY {
                     continue;
                 }
                 let ((x, y), d) = v.pose();
                 let (lx, ly) = (-d.1, d.0);
+                // B202: on the kerb bands either side of the street the lorry
+                // is on (its own lane offset aside), never out past the kerb
+                // into the gardens and walls.
+                let (rx, ry) = (x - d.0 * 1.1, y - d.1 * 1.1);
+                let (cx, cy) = (rx.floor() + 0.5, ry.floor() + 0.5);
                 for k in 0..2 {
-                    let off = 0.55 - k as f32 * 1.1;
+                    // B252 stage D: the crew are residents at work (the
+                    // sanitation trade, else a works or building hand), the
+                    // same two for the round; nobody spare, nobody drawn.
+                    if self.people.plans_ready() {
+                        let key = 0xB1_0000 ^ (vi as u32).wrapping_mul(0x9E37) ^ k as u32;
+                        let adult = |_: u32, p: &crate::people::Person| p.kind == AgeGroup::Adult;
+                        let id = self
+                            .people
+                            .on_duty(&[JobKind::Sanitation], key, hour as f32, 0.25, &crew, adult)
+                            .or_else(|| self.people.on_duty(&[JobKind::Construction, JobKind::Factory], key, hour as f32, 0.25, &crew, adult));
+                        let Some(id) = id else { continue };
+                        crew.push(id);
+                    }
+                    let off = if k == 0 { 0.40 } else { -0.40 };
+                    // The rear point, its offset across the street replaced.
+                    let across = (rx - cx) * lx + (ry - cy) * ly;
                     out.push(Figure {
-                        x: x - d.0 * 1.1 + lx * off,
-                        y: y - d.1 * 1.1 + ly * off,
+                        x: rx + lx * (off - across),
+                        y: ry + ly * (off - across),
                         pose: Pose::Walk,
                         tone: 8,
                         child: false,
@@ -873,6 +1025,7 @@ impl Sim {
                         dir: dir_of(-d.0, -d.1),
                         open: false,
                         lift: 0,
+                        gait: Gait::NONE,
                     });
                 }
             }
@@ -1032,6 +1185,30 @@ impl Sim {
     }
 }
 
+/// The square the market goes up on (see `Sim::market_place`).
+pub fn market_lot(lots: &[Lot]) -> Option<&Lot> {
+    let plaza = lots
+        .iter()
+        .find(|l| l.finished() && matches!(l.kind, LotKind::Landmark(LandmarkKind::Plaza)));
+    if plaza.is_some() {
+        return plaza;
+    }
+    let mut parks: Vec<&Lot> = lots
+        .iter()
+        .filter(|l| l.finished() && l.kind == LotKind::CarPark && l.w >= 4 && l.h >= 3)
+        .collect();
+    parks.sort_by_key(|l| std::cmp::Reverse(l.w * l.h));
+    if let Some(l) = parks.first() {
+        return Some(l);
+    }
+    let mut greens: Vec<&Lot> = lots
+        .iter()
+        .filter(|l| l.finished() && l.kind == LotKind::Park && l.w >= 4 && l.h >= 4)
+        .collect();
+    greens.sort_by_key(|l| std::cmp::Reverse(l.w * l.h));
+    greens.first().copied()
+}
+
 /// The districts whose bins go out on `dow` (0 = Sunday). The round works the
 /// town from its industrial edge on Monday to the high end on Friday.
 fn bin_districts(dow: i32) -> &'static [District] {
@@ -1060,6 +1237,10 @@ fn lateral(front: u8) -> (f32, f32) {
     let (ox, oy) = outward(front);
     (-oy, ox)
 }
+
+/// B158b: a jogger's ground speed, in tiles per sim second. A walk is 0.2
+/// (`people::WALK_TILES_S`), so this is two and a half times a walk.
+pub const JOG_TILES_S: f32 = 0.5;
 
 fn dir_of(dx: f32, dy: f32) -> u8 {
     if dx.abs() >= dy.abs() {
@@ -1109,7 +1290,7 @@ fn run_len(route: &[(i32, i32)]) -> f32 {
 
 /// A vehicle the week places on the road: everything the traffic layer needs to
 /// pose and draw it, and nothing that the traffic step will move.
-fn sched_vehicle(
+pub(crate) fn sched_vehicle(
     kind: VehicleKind,
     style: u8,
     route: Vec<(i32, i32)>,
@@ -1136,6 +1317,13 @@ fn sched_vehicle(
         stopped: false,
         hw: (0.0, 0.0),
         vel: 0.0,
+        wreck: false,
+        ignore: 0.0,
+        scene: false,
+        rerouted: false,
+        jn: Default::default(),
+        person: None,
+        em: Default::default(),
     }
 }
 

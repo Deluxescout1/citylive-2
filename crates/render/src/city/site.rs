@@ -9,7 +9,7 @@
 //! repaints exactly the plot's own tiles.
 
 use super::{walls, CityObj, Finish, Stage};
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{Framebuffer, TAG_SITE_STEEL, TAG_WORK_LIGHT};
 use crate::palette::{self, pal, Color};
 
 pub type Proj<'a> = &'a dyn Fn(f32, f32, i32) -> (f32, f32);
@@ -41,7 +41,7 @@ impl Geo {
             foot,
             h: o.wall_height(),
             steel: massing,
-            floor,
+            floor: floor * map::iso_consts::art_v(),
             front: o.front,
             seed: o.seed,
         }
@@ -229,9 +229,29 @@ pub fn excavation(fb: &mut Framebuffer, p: Proj, g: &Geo) {
     let (x0, y0, x1, y1) = (fx0 + i, fy0 + i, fx1 - i, fy1 - i);
     let d = 9;
     // Raw earth rim, a little wider than the hole.
+    //
+    // B109c item 5: it used to be one flat fill of `DIRT[6]`, the palest earth in
+    // the palette (lum 147 against grass at 110-125). At the 1x tile that read as
+    // a dug plot; at 2x a 2x2 lot is 256x128 px of it and the plot showed up as a
+    // pale plate lying on the town, which is what the review saw left of centre.
+    // The pad is *ground*: turned soil, mottled with the darker and lighter earth
+    // the rest of the site art is made of, so it reads as dug ground at any scale.
     let m = 0.09;
     let rim = [p(x0 - m, y0 - m, 0), p(x1 + m, y0 - m, 0), p(x1 + m, y1 + m, 0), p(x0 - m, y1 + m, 0)];
-    fb.fill_poly(&rim, pal::DIRT[6]);
+    fb.fill_poly(&rim, palette::shade(pal::DIRT[4], 0.97));
+    let n = ((x1 - x0) * (y1 - y0) * 30.0) as u32;
+    for k in 0..n {
+        let u = x0 - m + hash(g.seed, 200 + k * 3) * (x1 - x0 + 2.0 * m);
+        let v = y0 - m + hash(g.seed, 201 + k * 3) * (y1 - y0 + 2.0 * m);
+        let c = match (hash(g.seed, 202 + k * 3) * 4.0) as u32 {
+            0 => pal::DIRT[3],
+            1 => pal::DIRT[5],
+            2 => palette::shade(pal::DIRT[2], 0.94),
+            _ => palette::shade(pal::DIRT[4], 1.04),
+        };
+        let (sx, sy) = pt(p, u, v, 0);
+        fb.put(sx, sy, c);
+    }
     let floor = [p(x0, y0, -d), p(x1, y0, -d), p(x1, y1, -d), p(x0, y1, -d)];
     fb.fill_poly(&floor, pal::DIRT[0]);
     // Far walls: the one facing +y is lit, the one facing +x in shade.
@@ -376,6 +396,15 @@ fn columns(g: &Geo) -> (Vec<f32>, Vec<f32>) {
 }
 
 fn frame_steel(fb: &mut Framebuffer, p: Proj, g: &Geo, from: i32, hf: i32) {
+    // B109c item 4: everything on the frame is tagged as the site's steel, so the
+    // night grade can draw it as dark steel instead of a pale lattice. Nothing
+    // about the drawing changes by day.
+    let solid = std::mem::replace(&mut fb.solid, TAG_SITE_STEEL);
+    frame_steel_body(fb, p, g, from, hf);
+    fb.solid = solid;
+}
+
+fn frame_steel_body(fb: &mut Framebuffer, p: Proj, g: &Geo, from: i32, hf: i32) {
     let (x0, y0, x1, y1) = g.foot;
     let (cx, cy) = columns(g);
     let steel = pal::STEEL;
@@ -423,8 +452,11 @@ fn frame_steel(fb: &mut Framebuffer, p: Proj, g: &Geo, from: i32, hf: i32) {
     for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
         fb.line(p(x, y, hf), p(x, y, hf + 8), steel);
         let (sx, sy) = pt(p, x, y, hf + 8);
-        fb.put(sx - 1, sy, dark);
-        fb.put(sx + 1, sy, dark);
+        // B109c item 4: the two pixels are the frame's own; tagged as work
+        // lights, they are the only thing lit on it at night.
+        let lit = palette::with_alpha(dark, TAG_WORK_LIGHT);
+        fb.put(sx - 1, sy, lit);
+        fb.put(sx + 1, sy, lit);
     }
 }
 
@@ -612,5 +644,58 @@ pub fn glazing(fb: &mut Framebuffer, p: Proj, g: &Geo, glow: f32) {
                 fb.fill_rect(sx - 1, sy - 2, 3, 3, c);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// B109c item 5: a graded plot's pad is ground, not a pale plate. Measured on
+    /// the plot itself: the rim band between the dug hole and the edge of the foot.
+    #[test]
+    fn a_graded_pad_is_ground_coloured() {
+        let g = Geo {
+            lot: (0.0, 0.0, 4.0, 4.0),
+            foot: (0.0, 0.0, 4.0, 4.0),
+            h: 40,
+            steel: false,
+            floor: 8,
+            front: 0,
+            seed: 7,
+        };
+        let p = |x: f32, y: f32, z: i32| -> (f32, f32) {
+            (200.0 + (x - y) * 64.0, 40.0 + (x + y) * 32.0 - z as f32)
+        };
+        let mut fb = Framebuffer::new(400, 400);
+        excavation(&mut fb, &p, &g);
+        // A point in the rim band, a little inside the outer edge and clear of the
+        // hole (which starts 0.2 tiles in) and of the spoil heap.
+        let lum = |c: Color| {
+            0.30 * palette::r(c) as f32 + 0.59 * palette::g(c) as f32 + 0.11 * palette::b(c) as f32
+        };
+        let mut seen = Vec::new();
+        for t in [1.0f32, 1.5, 2.0, 2.5, 3.0] {
+            for u in [0.10f32, 0.14, 0.18] {
+                let (sx, sy) = p(u, t, 0);
+                let c = fb.px()[(sy as usize) * fb.w + sx as usize];
+                if crate::palette::alpha(c) != 0 {
+                    seen.push(lum(c));
+                }
+            }
+        }
+        assert!(!seen.is_empty(), "the rim band is painted");
+        seen.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pad_l = seen[seen.len() / 2];
+        let earth = lum(palette::shade(pal::DIRT[4], 0.97));
+        let plate = lum(pal::DIRT[6]);
+        assert!(
+            (pad_l - earth).abs() < 10.0,
+            "the pad reads as turned earth (lum {pad_l:.0}, earth {earth:.0})"
+        );
+        assert!(
+            plate - pad_l > 8.0,
+            "and not as the pale plate it used to be (lum {pad_l:.0}, plate {plate:.0})"
+        );
     }
 }

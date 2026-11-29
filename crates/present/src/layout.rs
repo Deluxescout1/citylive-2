@@ -72,10 +72,19 @@ pub fn layout(
     ignore: &[String],
     scale_override: Option<u32>,
 ) -> Option<Layout> {
-    let live: Vec<&OutputSpec> = outputs
+    let mut live: Vec<&OutputSpec> = outputs
         .iter()
         .filter(|o| o.size.0 > 0 && o.size.1 > 0 && included(&o.name, include, ignore))
         .collect();
+    if live.is_empty() {
+        // If every attached display is virtual (e.g. a VM or headless rig) and
+        // was not explicitly ignored, show the wallpaper on it rather than
+        // idling with zero outputs.
+        live = outputs
+            .iter()
+            .filter(|o| o.size.0 > 0 && o.size.1 > 0 && !ignore.iter().any(|n| n == &o.name))
+            .collect();
+    }
     if live.is_empty() {
         return None;
     }
@@ -99,7 +108,11 @@ pub fn layout(
     let (scale, fb_w, fb_h) = match scale_override {
         Some(s) => {
             let s = s.max(1);
-            (s, (union_w / s).max(1) as usize, (union_h / s).max(1) as usize)
+            (
+                s,
+                map::iso_consts::screen_to_fb(union_w as i32, s).max(1) as usize,
+                map::iso_consts::screen_to_fb(union_h as i32, s).max(1) as usize,
+            )
         }
         None => {
             let (s, w, h) = map::pick_scale(union_w as i32, tallest as i32);
@@ -189,6 +202,16 @@ mod tests {
         // D61: 1440 rows of 64-px art at 1x — the whole union, no upscale.
         assert_eq!(l.scale, 1);
         assert_eq!((l.fb_w, l.fb_h), (7040, 1440));
+    }
+
+    #[test]
+    fn a_vm_with_only_a_virtual_output_still_gets_the_wallpaper() {
+        // QEMU virtio-gpu and VirtualBox name their only head "Virtual-1" (B238).
+        let vm = [OutputSpec::new("Virtual-1", 0, 0, 1920, 1080)];
+        let l = layout(&vm, &[], &[], None).unwrap();
+        assert_eq!((l.union_w, l.union_h), (1920, 1080));
+        // ...unless the user ignored it by name.
+        assert!(layout(&vm, &[], &["Virtual-1".into()], None).is_none());
     }
 
     #[test]

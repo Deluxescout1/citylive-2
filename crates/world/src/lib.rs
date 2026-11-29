@@ -13,14 +13,23 @@
 pub mod aurora;
 pub mod astro;
 pub mod calendar;
+pub mod civil;
+pub mod customs;
 pub mod dates;
+pub mod ephem;
 pub mod feeds;
 pub mod gameday;
 pub mod flights;
 pub mod geo;
+pub mod holiday_data;
+pub mod place;
+pub mod pubhol;
+pub mod school;
 pub mod http;
 pub mod iss;
 pub mod moon;
+pub mod phenology;
+pub mod recent;
 pub mod model;
 pub mod season;
 pub mod spectacle;
@@ -28,11 +37,13 @@ pub mod sports;
 pub mod starcat;
 pub mod sun;
 pub mod weather;
+pub mod zone_data;
 
 /// Local calendar stamp (year/month/day/hour).
 pub use model::Date;
 
 // Human-oriented top-level aliases so call sites read like the old CityLive API.
+pub use place::Region;
 pub use calendar::{decor, decorated, easter_date, holidays, season, Decor, Holiday, Season};
 pub use dates::{on_date, DateStyle, SpecialDate};
 pub use feeds::Feeds;

@@ -13,7 +13,33 @@ pub mod landmarks;
 
 use crate::types::{BuildingSpec, BuildingType, Light, Sprite};
 
+/// B109: the sprite box of the tallest tower at the real scale, in pixels.
+pub const REAL_TOWER_BOX: i32 = 860;
+
+/// The tallest pixel a spec may draw. At the real scale (B109) the generated
+/// families have their own boxes (`genkit::pick::crown_cap`); the hand-made art
+/// that is not re-routed through the generator grows by the storey's ratio.
 pub fn max_height(spec: &BuildingSpec) -> f32 {
+    let h = max_height_old(spec);
+    if !render::worldscale::is_real() {
+        return h;
+    }
+    use BuildingType as T;
+    match spec.resolved_type() {
+        T::TowerGenerated => REAL_TOWER_BOX as f32,
+        T::HouseGenerated => 140.0,
+        T::TownhouseGenerated => 185.0,
+        T::ShopGenerated => 195.0,
+        T::ApartmentGenerated => 285.0,
+        T::OfficeGenerated => 310.0,
+        T::IndustrialGenerated => 200.0,
+        T::CivicGenerated | T::CivicSchool | T::CivicLibrary | T::CivicFireStation | T::CivicTownHall | T::CivicHospital => 260.0,
+        T::CivicChurch => 280.0,
+        _ => (h * 2.0).min(REAL_TOWER_BOX as f32),
+    }
+}
+
+fn max_height_old(spec: &BuildingSpec) -> f32 {
     match spec.resolved_type() {
         BuildingType::TowerArtDecoSpire
         | BuildingType::TowerGlassCurtainWall
@@ -111,6 +137,16 @@ pub fn max_height(spec: &BuildingSpec) -> f32 {
         | BuildingType::SuburbanSplitLevel
         | BuildingType::SuburbanCraftsman
         | BuildingType::SuburbanContemporary => 65.0,
+    }
+}
+
+/// B109: draw hand-made art with its heights stretched by `k` at the real scale,
+/// unchanged at the old one.
+fn stretched(sprite: &mut Sprite, k: f32, f: impl FnOnce(&mut Sprite)) {
+    if render::worldscale::is_real() {
+        crate::geom::zscaled(sprite, k, f);
+    } else {
+        f(sprite);
     }
 }
 
@@ -225,16 +261,16 @@ pub fn draw_building(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox
         BuildingType::CivicChurch => civic::draw_school(spec, light, sprite, ox, oy),
 
         // Landmarks (10)
-        BuildingType::LandmarkStadium => landmarks::draw_stadium(spec, light, sprite, ox, oy),
+        BuildingType::LandmarkStadium => stretched(sprite, 2.0, |s| landmarks::draw_stadium(spec, light, s, ox, oy)),
         BuildingType::LandmarkTrainStation => landmarks::draw_train_station(spec, light, sprite, ox, oy),
         BuildingType::LandmarkMuseum => landmarks::draw_museum(spec, light, sprite, ox, oy),
         BuildingType::LandmarkTownHall => landmarks::draw_town_hall(spec, light, sprite, ox, oy),
         BuildingType::LandmarkCathedral => landmarks::draw_cathedral(spec, light, sprite, ox, oy),
         BuildingType::LandmarkSignatureTower => landmarks::draw_signature_tower(spec, light, sprite, ox, oy),
-        BuildingType::LandmarkLighthouse => landmarks::draw_lighthouse(spec, light, sprite, ox, oy),
-        BuildingType::LandmarkContainerPort => landmarks::draw_container_port(spec, light, sprite, ox, oy),
+        BuildingType::LandmarkLighthouse => stretched(sprite, 2.0, |s| landmarks::draw_lighthouse(spec, light, s, ox, oy)),
+        BuildingType::LandmarkContainerPort => stretched(sprite, 2.0, |s| landmarks::draw_container_port(spec, light, s, ox, oy)),
         BuildingType::LandmarkFerrisWheel => landmarks::draw_ferris_wheel(spec, light, sprite, ox, oy),
-        BuildingType::LandmarkBridgePylon => landmarks::draw_bridge_pylon(spec, light, sprite, ox, oy),
+        BuildingType::LandmarkBridgePylon => stretched(sprite, 2.0, |s| landmarks::draw_bridge_pylon(spec, light, s, ox, oy)),
     }
     false
 }

@@ -186,6 +186,7 @@ fn an_old_save_gets_birthdays_not_a_massacre() {
     // Version 9 has the roster and the story but no lives behind it: the
     // reader never touches the v10 trailer.
     bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+    crate::save::drop_recipe_block(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
     let mut old = Sim::load(&path).unwrap();
     assert_eq!(old.people.list.len(), a.people.list.len());
@@ -299,7 +300,7 @@ fn the_dead_and_the_departed_draw_nothing() {
 #[test]
 fn street_names_are_stable_per_street() {
     let s = grown(3, 30.0);
-    let w = World { map: &s.map, lots: &s.lots, fields: &s.fields, seed: s.seed };
+    let w = World { map: &s.map, lots: &s.lots, fields: &s.fields, seed: s.seed, motor: false };
     let l = s
         .lots
         .iter()
@@ -389,12 +390,12 @@ fn cost() {
         t0.elapsed().as_secs_f64() * 1000.0 / steps as f64
     );
     let (homes, _jobs) = s.people_slots();
-    let world = World { map: &s.map, lots: &s.lots, fields: &s.fields, seed: s.seed };
+    let world = World { map: &s.map, lots: &s.lots, fields: &s.fields, seed: s.seed, motor: false };
     let mut p = s.people.clone();
     let t0 = std::time::Instant::now();
     for d in 0..30 {
         p.last_day = 0;
-        p.life_pass(&world, &homes, (d + 100) as f64 * 86400.0);
+        p.life_pass(&world, &homes, (d + 100) as f64 * 86400.0, (d + 100) as f64 * 86400.0);
     }
     println!("one life pass over {} people: {:.2} ms", p.list.len(), t0.elapsed().as_secs_f64() * 1000.0 / 30.0);
 }

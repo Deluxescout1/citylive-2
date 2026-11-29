@@ -74,7 +74,16 @@ fn is_litter(c: render::palette::Color, turn: &[[u8; 3]; 3]) -> bool {
         ((c >> 8) & 0xFF) as u8,
         (c & 0xFF) as u8,
     );
-    turn.iter().any(|t| t[0] == r && t[1] == g && t[2] == b)
+    // B298 r2: the frame goes through the look's grade (the grove's ambient is
+    // 1.0), so a litter colour is matched as the LUT hands it out.
+    let lut = render::light::lut([1.0; 3]);
+    turn.iter().any(|t| {
+        let o = render::light::apply(render::palette::rgb(t[0], t[1], t[2]), &lut);
+        (t[0] == r && t[1] == g && t[2] == b)
+            || ((render::palette::r(o) as i32 - r as i32).abs() <= 1
+                && (render::palette::g(o) as i32 - g as i32).abs() <= 1
+                && (render::palette::b(o) as i32 - b as i32).abs() <= 1)
+    })
 }
 
 #[test]

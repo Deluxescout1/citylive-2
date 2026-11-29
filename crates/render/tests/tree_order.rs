@@ -6,7 +6,7 @@
 //! This file holds one test on purpose: it switches the draw-time tree cleaning
 //! off (a big tree beside a wall is normally skipped), and that is process-wide.
 
-use map::{Prop, TreeSpecies, generate, world_for_viewport};
+use map::{Biome, Prop, TreeSpecies, WorldRecipe, try_generate_recipe, world_for_viewport};
 use render::framebuffer::Framebuffer;
 use render::scene::KitSprite;
 use render::{CityObj, ObjKind, Scene, SceneConfig, SceneMode};
@@ -18,7 +18,12 @@ const HOUSE_RGB: u32 = 0x00c03030;
 
 fn scene(seed: u64) -> Scene {
     let vp = world_for_viewport(W as i32, (H as f32 * (1.0 - SKY)) as i32);
-    let map = generate(seed, vp.w, vp.h);
+    // B302 r2: pinned to the pre-B302 ground (the legacy recipe does not mix
+    // the land into the terrain seed). The land mix moved this seed's world
+    // (seed 5 rolls a savanna; its new ground put the test tile in a lake),
+    // so this keeps the test on the ground it was written for.
+    let recipe = WorldRecipe::legacy(Biome::pick(seed));
+    let map = try_generate_recipe(seed, vp.w, vp.h, &recipe, true).expect("world size");
     let cfg = SceneConfig {
         width: W,
         height: H,
@@ -53,12 +58,16 @@ fn house() -> KitSprite {
         h,
         ox,
         oy,
-        px: std::sync::Arc::new(px),
+        px: std::sync::Arc::new(render::scene::KitPixels::from_colors(&px)),
         top: 60,
         foot: [0.0, 0.0, 1.0, 1.0],
         roof: None,
+        deck: None,
+        lights: Vec::new(),
         panes: Vec::new(),
         surf: Vec::new(),
+        fences: Vec::new(),
+        face_top: [0, 0],
     }
 }
 
@@ -78,6 +87,8 @@ fn lot(x: i32, y: i32, level: u8) -> CityObj {
         t: 0.0,
         kit: 1,
         wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 
@@ -113,7 +124,7 @@ fn trees_and_buildings_are_painted_in_order() {
     let level = s.map.at(cx, cy).corner[0];
     s.set_city_with_sprites(vec![house()], vec![lot(cx, cy, level)]);
     let cam = *s.camera();
-    let (ax, ay) = cam.project(cx as f32, cy as f32, level as i32 * render::iso::HEIGHT_UNIT);
+    let (ax, ay) = cam.project(cx as f32, cy as f32, level as i32 * render::iso::height_unit());
     let (ax, ay) = (ax as i32, ay as i32);
 
     // Where the house is, with no trees near it: the baseline.

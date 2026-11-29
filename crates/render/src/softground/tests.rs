@@ -58,7 +58,7 @@ fn tiles_share_corners_and_hard_tiles_stay_put() {
                 let heights: Vec<f32> = tiles
                     .iter()
                     .map(|&(tx, ty, i, d)| {
-                        m.at(tx, ty).corner[i] as f32 + d as f32 / crate::iso::HEIGHT_UNIT as f32
+                        m.at(tx, ty).corner[i] as f32 + d as f32 / crate::iso::height_unit() as f32
                     })
                     .collect();
                 for h in &heights {

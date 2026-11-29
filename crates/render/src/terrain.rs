@@ -23,7 +23,10 @@ use crate::tex;
 
 /// Art detail multiplier (2 at 64-px tiles): hand-tuned pixel sizes from the
 /// 32-px art are multiplied by this.
-const S: i32 = map::iso_consts::DETAIL;
+#[inline]
+fn dd() -> i32 {
+    map::iso_consts::detail()
+}
 
 /// B83: the carriageway's own asphalt, a shade darker and cooler than the
 /// palette's road grey so a kerb and a pavement read against it.
@@ -340,6 +343,14 @@ struct WaterBake {
     coast: Option<Coast>,
     /// A pond or lake: still water that carries lily pads.
     still: bool,
+    /// B171: a river's current (tile-space unit vector, speed 0..1) at the
+    /// 3x3 tiles round this one, read bilinearly so the streaks of the water
+    /// bend with the channel and never jump at a tile edge. Speed 0 = none.
+    flow: Option<[[(f32, f32, f32); 3]; 3]>,
+    /// B171: the land's ice (cold biomes): rivers grow a rim of it at the banks.
+    ice: Option<[Color; 2]>,
+    /// B171: swamp water: murky green over a dark bed.
+    murk: bool,
 }
 
 /// Distance in tiles from each corner of tile `(x, y)` to the nearest land
@@ -404,12 +415,20 @@ pub(crate) struct Coast {
 const COAST_SELF: f32 = 0.66;
 
 /// Land that the coast may reshape: open soft ground at (or one level above)
-/// the water.
+/// the water (B171, B175 #9: mud/rock/dirt banks and sloping edges take the soft shore pass).
 fn soft_low(t: &Tile, wl: u8) -> bool {
     matches!(
         t.kind,
-        Kind::Grass | Kind::Meadow | Kind::Upland | Kind::DryGrass | Kind::Sand
-    ) && t.max_level() <= wl.saturating_add(1)
+        Kind::Grass
+            | Kind::Meadow
+            | Kind::Upland
+            | Kind::DryGrass
+            | Kind::Sand
+            | Kind::Dirt
+            | Kind::Gravel
+            | Kind::Scree
+            | Kind::Rock
+    ) && (t.max_level() <= wl.saturating_add(2) || (t.min_level() <= wl.saturating_add(1) && t.relief() <= 4))
 }
 
 /// The coast field around tile `(x, y)`; `None` when the nine tiles are all
@@ -528,6 +547,20 @@ fn water_bake(map: &TileMap, x: i32, y: i32, base: Color, wl: &WaterLook) -> Opt
         base,
         deep,
     ];
+    // B171: a river's mid-channel runs darker and bluer than its shallows, so
+    // the channel reads as deep with a lighter shelf at each bank.
+    if kind == map::WaterKind::River {
+        let n16 = 1.0 - 0.32 * n;
+        band[3] = palette::shade(band[3], 0.94);
+        band[4] = palette::shade(palette::mix(band[4], palette::rgb(0x16, 0x4c, 0x84), 0.40), 0.92 * n16);
+    }
+    // B171: swamp water is murky green-brown, not sky blue.
+    if map.biome == map::Biome::Swamp {
+        let murk = palette::rgb(0x4a, 0x5e, 0x3a);
+        for (i, c) in band.iter_mut().enumerate() {
+            *c = palette::mix(*c, murk, 0.38 + 0.08 * i as f32);
+        }
+    }
     // Overcast: the water goes grey and a little darker; a rough sea is darker too.
     let grey = (0.42 * wl.cloud).clamp(0.0, 0.5);
     let dark = 1.0 - 0.03 * wl.cloud - 0.10 * (wl.chop - 0.55).max(0.0);
@@ -540,6 +573,7 @@ fn water_bake(map: &TileMap, x: i32, y: i32, base: Color, wl: &WaterLook) -> Opt
     let (scale, swell) = match kind {
         map::WaterKind::Sea => (1.0, 1.0),
         map::WaterKind::Lagoon => (0.75, 0.7),
+        map::WaterKind::River => (3.3, 0.45),
         map::WaterKind::Lake => (1.7, 0.55),
         map::WaterKind::Pond => (2.2, 0.35),
         _ => (2.0, 0.4),
@@ -551,6 +585,17 @@ fn water_bake(map: &TileMap, x: i32, y: i32, base: Color, wl: &WaterLook) -> Opt
         swell,
         coast: coast_of(map, x, y).map(|c| c.0).filter(|c| !c.hard),
         still,
+        flow: map.river_flow(x, y).map(|_| {
+            let mut g = [[(0.0f32, 0.0f32, 0.0f32); 3]; 3];
+            for j in 0..3 {
+                for i in 0..3 {
+                    g[j][i] = map.river_flow(x - 1 + i as i32, y - 1 + j as i32).unwrap_or((0.0, 0.0, 0.0));
+                }
+            }
+            g
+        }),
+        ice: g.ice,
+        murk: map.biome == map::Biome::Swamp,
     })
 }
 
@@ -570,16 +615,49 @@ fn water_px(wb: &WaterBake, px: i32, py: i32, u: f32, v: f32) -> Color {
         let m = ((d0 - 0.9) / 0.6).clamp(0.0, 1.0);
         d0 = dn * (1.0 - m) + d0 * m;
     }
+    // B171: a river's current at this pixel, bilinear between the tile centres
+    // (so the streaks and the depth profile never jump at a tile edge).
+    let river: Option<(f32, f32, f32)> = wb.flow.as_ref().map(|g| {
+        let (tx, ty) = (u + 0.5, v + 0.5);
+        let (i0, j0) = ((tx as usize).min(1), (ty as usize).min(1));
+        let (ax, ay) = (tx - i0 as f32, ty - j0 as f32);
+        let (mut cx, mut cy, mut sp, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for (di, dj, w) in [(0, 0, (1.0 - ax) * (1.0 - ay)), (1, 0, ax * (1.0 - ay)), (0, 1, (1.0 - ax) * ay), (1, 1, ax * ay)] {
+            let f = g[j0 + dj][i0 + di];
+            if f.2 > 0.0 {
+                cx += f.0 * w;
+                cy += f.1 * w;
+                sp += f.2 * w;
+                sw += w;
+            }
+        }
+        let (cx, cy, sp) = if sw > 1e-3 { (cx / sw, cy / sw, sp / sw) } else { (g[1][1].0, g[1][1].1, g[1][1].2) };
+        // Tile space to the 2:1 screen, as a unit vector.
+        let (sx, sy) = ((cx - cy) * 2.0, cx + cy);
+        let sl = sx.hypot(sy).max(1e-3);
+        let (fx, fy) = (sx / sl, sy / sl);
+        (fx, fy, sp)
+    });
     let mut z = d0 * wb.scale;
-    if d0 < 5.0 {
+    if let Some((_, _, sp)) = river {
+        // A river's depth is its cross-channel profile (deepest mid-stream),
+        // cut off by the smooth bank where one is near.
+        z = ((sp - 0.2) / 0.8 * 3.6).min(3.5);
+        if let Some(c) = &wb.coast {
+            z = z.min(((-coast_s(c, u, v, px, py)).max(0.0)) * 3.6);
+        }
+        z += (vnoise(px, py, 26.0, 16.0, 0xD3AB) - 0.5) * 0.35;
+    } else if d0 < 5.0 {
         // The coast wanders: no band follows the tile diamonds.
         z += (vnoise(px, py, 26.0, 16.0, 0xD3AB) - 0.5) * 0.6;
     }
     // Far from any land: broad patches of open and deep water, two octaves so
     // their outlines wander instead of tracing one smooth blob.
     let patch = vnoise(px, py, 300.0, 150.0, 0xD4C1) * 0.7 + vnoise(px, py, 110.0, 55.0, 0xD4C2) * 0.3;
-    z = z.min(2.4 + 1.6 * patch);
-    let far = ((d0 - 1.5) / 2.5).clamp(0.0, 1.0);
+    if river.is_none() {
+        z = z.min(2.4 + 1.6 * patch);
+    }
+    let far = if river.is_some() { 0.0 } else { ((d0 - 1.5) / 2.5).clamp(0.0, 1.0) };
     let bay = bayer4(px, py) - 0.5;
     const T: [f32; 4] = [0.42, 1.3, 2.4, 3.7];
     let mut i = 0usize;
@@ -590,7 +668,51 @@ fn water_px(wb: &WaterBake, px: i32, py: i32, u: f32, v: f32) -> Color {
             i += 1;
         }
     }
-    let c = wb.band[i];
+    let mut c = wb.band[i];
+    // B171: the river's bed shows through the shallows (pebbles and sand
+    // flecks), and a cold river grows a rim of ice at its banks.
+    if let Some((fx, fy, sp)) = river {
+        // Mid-channel the water deepens in four dithered steps to the deep
+        // blue, a soft gradient, not a band with a diamond outline.
+        let tdeep = ((sp - 0.45) / 0.55).clamp(0.0, 1.0);
+        let lvl = ((tdeep * 3.0 + (bay + 0.5) * 0.99) as i32).clamp(0, 3);
+        if lvl > 0 {
+            c = palette::mix(c, wb.band[4], lvl as f32 / 3.0 * 0.85);
+        }
+        if i <= 1 && tex::hash2(px.div_euclid(2), py.div_euclid(2), 0x5B) > 0.90 - 0.06 * (1 - i) as f32 {
+            let stone = if tex::hash2(px.div_euclid(2), py.div_euclid(2), 0x5C) > 0.5 {
+                palette::rgb(0x9c, 0x94, 0x80)
+            } else {
+                palette::rgb(0x6a, 0x66, 0x5a)
+            };
+            c = palette::mix(c, stone, 0.42);
+        }
+        if let Some(ice) = wb.ice {
+            // A thin, clean rim of shore ice that follows the smooth bank:
+            // solid for a hand's width, a pale lip, then a dithered fringe.
+            let dn = match &wb.coast {
+                Some(cst) => (-coast_s(cst, u, v, px, py)).max(0.0),
+                None => d0,
+            };
+            if dn < 0.10 {
+                c = ice[0];
+            } else if dn < 0.135 {
+                c = palette::shade(ice[0], 1.06);
+            } else if dn < 0.20 && bay + 0.5 < (0.20 - dn) / 0.065 {
+                c = palette::mix(c, ice[0], 0.6);
+            }
+        }
+        // Long soft streaks lying along the current (never a dashed line).
+        let a = (px as f32 * fx + py as f32 * fy) as i32;
+        let cr = (py as f32 * fx - px as f32 * fy) as i32;
+        let n1 = vnoise(a, cr, 56.0, 6.0, 0xF1) * 0.6 + vnoise(a, cr, 26.0, 4.0, 0xF2) * 0.4;
+        let gain = 0.35 + 0.65 * sp;
+        if n1 > 0.60 + 0.12 * bay {
+            c = palette::shade(c, 1.0 + 0.075 * gain);
+        } else if n1 < 0.34 + 0.12 * bay {
+            c = palette::shade(c, 1.0 - 0.06 * gain);
+        }
+    }
     // B92: a pond or lake has a darker, muddier rim where the bank shelves, and
     // lily pads on its edge water (small green ellipses, the odd pink bloom).
     let mut c = c;
@@ -628,7 +750,9 @@ fn water_px(wb: &WaterBake, px: i32, py: i32, u: f32, v: f32) -> Color {
     let sw = (std::f32::consts::TAU * (0.5 * a + 2.4 * w1)).sin()
         * (std::f32::consts::TAU * (0.16 * b + 1.6 * w2)).sin();
     let mut c = c;
-    if sw > 0.45 + 0.4 * bay {
+    if wb.flow.is_some() {
+        // The river's lighting is the flow streaks above, not a swell.
+    } else if sw > 0.45 + 0.4 * bay {
         c = palette::shade(c, 1.0 + 0.03 * wb.swell);
     } else if sw < -0.55 + 0.4 * bay {
         c = palette::shade(c, 1.0 - 0.03 * wb.swell);
@@ -656,7 +780,17 @@ fn water_px(wb: &WaterBake, px: i32, py: i32, u: f32, v: f32) -> Color {
     let row = py.div_euclid(12);
     let off = (tex::hash2(row, 0, 0xD7) * 46.0) as i32;
     let cx = (px + off).div_euclid(46);
-    if tex::hash2(cx, row, 0xD8) < 0.30 * wb.swell + 0.40 * (gust - 0.52).max(0.0) * 3.0 {
+    // B171: a lake or pond has no rows of dashes: wind ripples are soft
+    // lens-shaped patches of lighter and darker water, dithered.
+    if wb.swell <= 0.6 && wb.flow.is_none() {
+        let r = vnoise(px, py, 22.0, 7.0, 0xE7) * 0.65 + vnoise(px, py, 11.0, 4.0, 0xE8) * 0.35;
+        if r > 0.70 + 0.12 * bay {
+            c = palette::shade(c, 1.0 + 0.07 * wb.swell);
+        } else if r < 0.27 + 0.12 * bay {
+            c = palette::shade(c, 1.0 - 0.05 * wb.swell);
+        }
+    }
+    if wb.swell > 0.6 && tex::hash2(cx, row, 0xD8) < 0.30 * wb.swell + 0.40 * (gust - 0.52).max(0.0) * 3.0 {
         let w = 6 + (tex::hash2(cx, row, 0xD9) * 10.0) as i32;
         let x0 = cx * 46 - off + (tex::hash2(cx, row, 0xDA) * (46 - w) as f32) as i32;
         let y0 = row * 12 + 1 + (tex::hash2(cx, row, 0xDB) * 8.0) as i32;
@@ -870,11 +1004,9 @@ fn shore_px(
     if water && coast.hard {
         // Built or steep land (or a bridge) beside this water: the coast keeps
         // the tile's straight edge, no beach is laid into the water.
-        let d = edge_dist(map, x, y, u, v, false)?;
-        s = -(d + (warp_noise(px, py, 0x5EED) - 0.5) * 0.30);
-        if s >= 0.0 {
-            return None;
-        }
+        // B171: a quay or bridge abutment is straight as in life, with no
+        // foam line drawn along it: the plain water meets the wall.
+        return None;
     }
     if s < 0.0 {
         let Some(wb) = wb else {
@@ -955,6 +1087,66 @@ fn blends(k: Kind) -> bool {
     )
 }
 
+/// B138d round 5: where two lands meet, the ground colour is chosen per pixel,
+/// not per tile. The tongue field the trees use (`TileMap::tongue_at`) is
+/// interpolated across the tile, wandered by noise and thresholded with a
+/// dither a few pixels wide, so the snow ends where snow ends and the edge is
+/// no staircase of tile diamonds. The same for every pair of lands.
+struct Seam {
+    t: [[f32; 3]; 3],
+    land_y: i32,
+}
+
+impl Seam {
+    fn of(map: &TileMap, g: &Pair, x: i32, y: i32, land_y: i32) -> Option<Seam> {
+        g.near?;
+        let mut t = [[0.0f32; 3]; 3];
+        let (mut lo, mut hi) = (false, false);
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let v = map.tongue_at(x + dx as i32 - 1, y + dy as i32 - 1);
+                t[dx][dy] = v;
+                lo |= v < 0.0;
+                hi |= v >= 0.0;
+            }
+        }
+        // All one side: the tile is plain host or plain neighbour ground.
+        if lo && hi {
+            return Some(Seam { t, land_y });
+        }
+        // The back rows of the map dissolve into the far plain, which is the
+        // host land's colour: a tongue there would be sampled into the haze as
+        // a pale mist. Near the horizon every tile counts as host ground.
+        if hi && land_y > 0 {
+            return Some(Seam { t, land_y });
+        }
+        None
+    }
+
+    /// 0 = host colour, 1 = neighbour colour, for the pixel at tile position (u, v).
+    fn side(&self, px: i32, py: i32, u: f32, v: f32) -> usize {
+        // B138d r5: the neighbour's ground retreats over the last ~150 rows
+        // before the horizon (the haze band), so the back rows match the plain.
+        let back = (1.0 - (py - self.land_y) as f32 / 150.0).clamp(0.0, 1.0);
+        let (fx, fy) = (u - 0.5, v - 0.5);
+        let (sx, sy) = (if fx >= 0.0 { 2 } else { 0 }, if fy >= 0.0 { 2 } else { 0 });
+        let (a, b) = (fx.abs(), fy.abs());
+        let t = &self.t;
+        let tv = (1.0 - a) * (1.0 - b) * t[1][1]
+            + a * (1.0 - b) * t[sx][1]
+            + (1.0 - a) * b * t[1][sy]
+            + a * b * t[sx][sy];
+        let lump = (vnoise(px, py, 110.0, 40.0, 0x7B33) - 0.5) * 1.4 + (vnoise(px, py, 30.0, 14.0, 0x7B34) - 0.5) * 0.5;
+        let tv = tv - 1.2 * back + lump * back.sqrt();
+        let grad = ((t[sx][1] - t[1][1]).abs() + (t[1][sy] - t[1][1]).abs()).clamp(0.08, 0.5);
+        // The contour wanders by up to a third of a tile, then the edge itself
+        // is dithered over about a tenth of a tile (a few pixels).
+        let wander = (vnoise(px, py, 24.0, 14.0, 0x7B31) - 0.5) * 0.70;
+        let cov = (0.5 + (tv + wander * grad) / (grad * 0.10)).clamp(0.0, 1.0);
+        if tex::hash2(px, py, 0x7B32) < cov { 1 } else { 0 }
+    }
+}
+
 /// A soft material edge (B58b item 6, widened by B70): two different grounds
 /// (scree against sand, meadow against dry grass, a rock hillside against
 /// anything) never meet in a stair-stepped tile boundary: both sides dither into
@@ -989,17 +1181,47 @@ fn material_edge_px(
     // supplies the fine ragged edge), a quarter the cost of `warp_noise`.
     let w = (vnoise(px, py, 26.0, 16.0, 0x5C12) - 0.5) * 0.60;
     let r = best + w;
-    if r > 0.40 {
+    // B138: the two grounds meet along a *line* that wanders, not through each
+    // other. This used to paint the neighbour's material over most of a third of
+    // a tile in a 2-px salt-and-pepper hash, which on a hillside of grass against
+    // scree read as a grey-green smear lying on the ground (the ground "beside
+    // the car parks" review saw). Now the warp field decides *which side* of the
+    // border a pixel is on, the neighbour owns everything past it, and only the
+    // boundary itself is broken up — one pixel of grain, as every other edge in
+    // this renderer.
+    if r > 0.52 {
         return None;
     }
-    // The other ground wins more and more towards the boundary, in a dither.
-    let f = (r / 0.40).clamp(0.0, 1.0);
-    let h = tex::hash2(px / 2, py / 2, 0x5C13);
-    if h < 0.85 - f * 0.80 {
+    let cov = ((0.30 - r) / 0.06).clamp(0.0, 1.0);
+    if cov <= 0.0 {
+        return None;
+    }
+    let h = tex::hash2(px, py, 0x5C13);
+    if h < cov {
         Some(colour(other))
     } else {
         None
     }
+}
+
+/// Smooth deterministic puddle factor 0..1 on wet streets and pavements (B189).
+#[inline]
+pub fn puddle_factor(px: i32, py: i32) -> f32 {
+    let v = map::rng::value_noise(px as f32 / 26.0, py as f32 / 13.0, 0x70D0_41CE);
+    ((v - 0.64) / 0.18).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn wet_puddle(c: Color, px: i32, py: i32, wx: &WeatherLook) -> Color {
+    if wx.wet <= 0.25 || wx.snow_cover >= 0.25 || wx.glaze >= 0.25 {
+        return c;
+    }
+    let w = ((wx.wet - 0.25) / 0.75).clamp(0.0, 1.0);
+    let p = puddle_factor(px, py) * w;
+    if p <= 0.01 {
+        return c;
+    }
+    palette::mix(c, palette::rgb(0x46, 0x58, 0x6e), 0.42 * p)
 }
 
 /// Texture for one tile-top pixel: `base` is the shaded material colour, `u, v`
@@ -1017,6 +1239,8 @@ fn top_texture(
     v: f32,
     field: Option<&crate::farmland::FieldTile>,
     look: &Ground,
+    wx: &WeatherLook,
+    season: &SeasonLook,
     light: f32,
     edges: Edges,
 ) -> Color {
@@ -1065,7 +1289,7 @@ fn top_texture(
         let idx = shade_index(light, t.max_level(), jitter);
         let snow = matches!(tex, GroundTex::Snow);
         let colour = |k: Kind| {
-            let c = pair.ground(map, x, y, k, idx.min(5));
+            let mut c = pair.ground(map, x, y, k, idx.min(5));
             // A snow world's borders are snow on both sides of the edge (see
             // `neighbour_snow`): the apron never shows bare sand.
             if (snow || neighbour_snow)
@@ -1074,10 +1298,20 @@ fn top_texture(
                     Kind::Grass | Kind::Meadow | Kind::Upland | Kind::DryGrass | Kind::Sand
                 )
             {
-                palette::mix(snow_c, c, 0.30)
-            } else {
-                c
+                c = palette::mix(snow_c, c, 0.30);
             }
+            // B153a round 3: the blended edge must pass through seasonise,
+            // weather_ground and weatherise just like the tile's own base,
+            // otherwise a snowfield leaks a speckled green dither band along
+            // every natural ground boundary.
+            let kt = Tile { kind: k, ..*t };
+            weatherise(
+                weather_ground(seasonise(c, &kt, season, look.season), &kt, wx, x, y, map),
+                &kt,
+                wx,
+                x,
+                y,
+            )
         };
         if let Some(c) = material_edge_px(&edges.other, u, v, px, py, &colour) {
             return grain(c, px, py, 0x5C14);
@@ -1156,13 +1390,13 @@ fn top_texture(
         Kind::Sand => sand_px(base, px, py, u, v),
         Kind::Dirt => soil_px(base, px, py),
         Kind::Gravel => gravel_px(base, px, py),
-        Kind::Sidewalk => paving_px(base, px, py, u, v),
+        Kind::Sidewalk => wet_puddle(paving_px(base, px, py, u, v), px, py, wx),
         Kind::Road | Kind::Paved => {
             // Tyre tracks only on a through lane, never across a junction.
             let along_x = map.at(x - 1, y).kind.is_lane() && map.at(x + 1, y).kind.is_lane();
             let along_y = map.at(x, y - 1).kind.is_lane() && map.at(x, y + 1).kind.is_lane();
             let across = if along_y && !along_x { u } else { v };
-            asphalt_px(base, px, py, across, along_x != along_y)
+            wet_puddle(asphalt_px(base, px, py, across, along_x != along_y), px, py, wx)
         }
         Kind::Field => match field {
             Some(f) => crate::farmland::field_px(f, base, px, py, x as f32 + u, y as f32 + v),
@@ -1234,6 +1468,10 @@ pub struct WaterLook {
     /// Colour of that glitter: warm white by day, orange at the horizon, pale
     /// blue for the moon.
     pub glint_c: Color,
+    /// B205: glitter path width vs a 5 m/s breeze (Cox & Munk 1954,
+    /// `light::glitter_width`): calm water a narrow sharp road, wind a broad
+    /// scatter. Quantised by the caller.
+    pub glint_w: f32,
     /// B89: how close the sun is to the horizon, 0..1 (1 at sunrise/sunset).
     /// The warm evening light multiplies a cyan sea down to slate grey, so at
     /// dusk the sea starts from a deeper, more violet blue.
@@ -1261,6 +1499,7 @@ impl Default for WaterLook {
             glint_x: 0.0,
             glint: 0.0,
             glint_c: palette::rgb(0xff, 0xf6, 0xdc),
+            glint_w: 1.0,
             dusk: 0.0,
         }
     }
@@ -1288,6 +1527,14 @@ pub struct SeasonLook {
     /// The green a deciduous canopy has, and the colour it turns to.
     pub green: [[u8; 3]; 3],
     pub turn: [[u8; 3]; 3],
+    /// B207: species timing. Magnolia/plum flower ahead of the cherry, apple
+    /// behind it; oak and beech turn and drop later than maple and birch.
+    pub blossom_early: f32,
+    pub blossom_late: f32,
+    pub autumn_late: f32,
+    pub bareness_late: f32,
+    /// B207: fallen blossom on paths and water, 0..1.
+    pub petals: f32,
 }
 
 impl Default for SeasonLook {
@@ -1302,6 +1549,11 @@ impl Default for SeasonLook {
             field_stage: 0.5,
             green: [[0x5a, 0xb4, 0x46], [0x3f, 0x94, 0x3c], [0x27, 0x69, 0x30]],
             turn: [[0xd8, 0xb0, 0x3a], [0xc8, 0x6e, 0x2c], [0x9a, 0x3a, 0x2c]],
+            blossom_early: 0.0,
+            blossom_late: 0.0,
+            autumn_late: 0.0,
+            bareness_late: 0.0,
+            petals: 0.0,
         }
     }
 }
@@ -1318,7 +1570,35 @@ impl SeasonLook {
         (self.bareness + (seed - 0.5) * 0.20).clamp(0.0, 1.0)
     }
 
-    pub fn buckets(&self) -> (i32, i32, i32, i32, i32) {
+    /// B207: the autumn turn for one tree of a species. Oak and beech turn and
+    /// drop about two weeks after the maples, birches and poplars.
+    pub fn turn_for_sp(&self, sp: TreeSpecies, seed: f32) -> f32 {
+        let a = if matches!(sp, TreeSpecies::Oak | TreeSpecies::Beech) { self.autumn_late } else { self.autumn };
+        (a + (seed - 0.5) * 0.30).clamp(0.0, 1.0)
+    }
+
+    /// B207: bareness for one tree of a species (oaks leaf out late and drop late).
+    pub fn bare_for_sp(&self, sp: TreeSpecies, seed: f32) -> f32 {
+        let b = if matches!(sp, TreeSpecies::Oak | TreeSpecies::Beech) { self.bareness_late } else { self.bareness };
+        (b + (seed - 0.5) * 0.20).clamp(0.0, 1.0)
+    }
+
+    /// B207: how much blossom a tree carries (D187: only the flowering
+    /// species flower). The Cherry prop stands for the spring-flowering
+    /// Prunus/Magnolia group and the Apple prop for the orchard pome fruit;
+    /// `bloomer` splits each by the tree's hash. Magnolia, plum and almond open
+    /// about a week ahead of the cherry, pear with it, apple ten days behind.
+    pub fn blossom_for_sp(&self, sp: TreeSpecies, seed: f32) -> f32 {
+        match bloomer(sp, seed) {
+            Some(Bloomer::Cherry) => self.blossom * (0.90 + 0.10 * seed),
+            Some(Bloomer::Pear) => self.blossom * 0.95,
+            Some(Bloomer::Plum | Bloomer::Almond | Bloomer::Magnolia) => self.blossom_early,
+            Some(Bloomer::Apple) => self.blossom_late * (0.90 + 0.10 * seed),
+            None => 0.0,
+        }
+    }
+
+    pub fn buckets(&self) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
         let q = |v: f32| (v.clamp(0.0, 1.0) * 24.0).round() as i32;
         (
             q(self.bareness),
@@ -1326,6 +1606,13 @@ impl SeasonLook {
             q(self.grass_dry),
             q(self.field_stage),
             q(self.fresh),
+            q(self.blossom_early),
+            q(self.blossom_late),
+            q(self.autumn_late),
+            q(self.bareness_late),
+            q(self.autumn),
+            q(self.litter),
+            q(self.petals),
         )
     }
 }
@@ -1359,6 +1646,9 @@ impl Cleared {
 pub struct WeatherLook {
     /// Cloud cover, 0..1: the sky's cloud count and the light's dimming.
     pub cloud: f32,
+    /// The air's temperature, °C (B153a round 2: the people breathe in the
+    /// bitter cold; the look carries the number the sim was told).
+    pub temp_c: f32,
     /// Rain intensity 0..1 (streaks, splashes).
     pub rain: f32,
     /// Snow intensity 0..1 (flakes).
@@ -1374,6 +1664,10 @@ pub struct WeatherLook {
     pub wet: f32,
     /// Snow lying on the ground and the roofs, 0..1.
     pub snow_cover: f32,
+    /// D140: the standing pack in cm, uncapped — what the edge band, the plough
+    /// bank, a half-buried car and a wading person are scaled against
+    /// (10.3 px/m vertical at the real scale, [`crate::worldscale::PX_PER_M`]).
+    pub depth_cm: f32,
     /// A dust storm (D66/D68), 0..1: the ambient light goes warm and dim, which
     /// is what a wall of sand does to a frame. It costs nothing per frame —
     /// unlike a full-frame veil, which measured 23 ms at 7040x1440.
@@ -1383,6 +1677,31 @@ pub struct WeatherLook {
     pub drought: f32,
     /// B76: frost on the grass, 0..1 (a cold, clear dawn).
     pub frost: f32,
+    /// B153a: a coat of glaze ice (freezing rain/drizzle), 0..1: roads, roofs,
+    /// trees and wires go glassy pale blue.
+    pub glaze: f32,
+    /// B153a: slush (snow melting on the ground), 0..1.
+    pub slush: f32,
+    /// B153a: hailstones lying about, 0..1 (white drifts in the gutters).
+    pub hail_cover: f32,
+    /// B153a: rime on trees, fences and wires (WMO 48), 0..1.
+    pub rime: f32,
+    /// B153a: dew on the grass of a calm clear morning, 0..1.
+    pub dew: f32,
+    /// B153a: gusts, km/h (trees bend to the gust, not the mean wind).
+    pub gust_kmh: f32,
+    /// B170: how mild the air is, 0..1 (0 = cold enough to keep every window
+    /// shut, 1 = warm). Only the windows read it.
+    pub warm: f32,
+}
+
+/// What lies on a thing's top: the material the snow module paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lying {
+    Snow,
+    Ice,
+    Slush,
+    Rime,
 }
 
 impl WeatherLook {
@@ -1393,7 +1712,14 @@ impl WeatherLook {
     pub fn tint(&self, tint: [f32; 3]) -> [f32; 3] {
         // B76: lying snow is a reflector. A snowy overcast noon was 34 % darker
         // than a clear one, which made a white world read as a grey fog bank.
-        let dim = (1.0 - 0.34 * self.cloud.clamp(0.0, 1.0) - 0.14 * self.fog.clamp(0.0, 1.0)
+        // B260: `tint` is the sky palette's ambient, which already takes up to
+        // 22 % off for the cover from 35 % up (B27). This took another 34 % on
+        // top of it (and the overcast wash a third time), so a cloudy morning was
+        // lit at half the light under a grey veil. The cover's own share here is
+        // now 18 %: enough that a grey day is darker than a sunny one (its softer
+        // shadows alone made it brighter), with the palette's share, about two
+        // thirds of the clear light at a full overcast.
+        let dim = (1.0 - 0.18 * self.cloud.clamp(0.0, 1.0) - 0.14 * self.fog.clamp(0.0, 1.0)
             + 0.46 * self.snow_cover.clamp(0.0, 1.0))
             .clamp(0.45, 1.15);
         let d = self.dust.clamp(0.0, 1.0);
@@ -1417,6 +1743,7 @@ impl Default for WeatherLook {
     fn default() -> Self {
         Self {
             cloud: 0.30,
+            temp_c: 12.0,
             rain: 0.0,
             snow: 0.0,
             fog: 0.0,
@@ -1425,14 +1752,50 @@ impl Default for WeatherLook {
             wind_dir: 250.0,
             wet: 0.0,
             snow_cover: 0.0,
+            depth_cm: 0.0,
             dust: 0.0,
             drought: 0.0,
             frost: 0.0,
+            glaze: 0.0,
+            slush: 0.0,
+            hail_cover: 0.0,
+            rime: 0.0,
+            dew: 0.0,
+            gust_kmh: 12.0,
+            warm: 0.7,
         }
     }
 }
 
 impl WeatherLook {
+    /// B153a: how much lies on roofs, trees, fences and wires: the most of
+    /// snow, glaze, rime and hail. D140: a rime fog frosts the branches as
+    /// thick as a snowfall does (0.85), not a skimming.
+    pub fn roof_cover(&self) -> f32 {
+        self.snow_cover
+            .max(0.92 * self.glaze)
+            .max(0.85 * self.rime)
+            .max(0.35 * self.hail_cover)
+            .clamp(0.0, 1.0)
+    }
+
+    /// B153a: what that cover is made of (decides its colour).
+    pub fn lying(&self) -> Lying {
+        if self.glaze > 0.05 && 0.92 * self.glaze >= self.snow_cover * 0.85 {
+            Lying::Ice
+        } else if self.slush > 0.35 && self.snow_cover > 0.02 && self.depth_cm < 5.0 {
+            // B207: a deep pack in a thaw keeps a white surface on the lawns,
+            // roofs and trees (the slush is on the hard ground, drawn by the
+            // lanes and paths); only a thin cover turns to grey mush. A look
+            // that does not know its depth (0) keeps the B153a tone.
+            Lying::Slush
+        } else if self.rime > 0.05 && 0.85 * self.rime > self.snow_cover {
+            Lying::Rime
+        } else {
+            Lying::Snow
+        }
+    }
+
     /// Clear weather costs nothing: no overlay pass, no extra dirty work.
     pub fn is_clear(&self) -> bool {
         self.rain < 0.02 && self.snow < 0.02 && self.fog < 0.02 && self.storm < 0.02
@@ -1440,15 +1803,46 @@ impl WeatherLook {
 
     /// A coarse bucket per visual knob, so the wallpaper only re-rasterises the
     /// ground when the look actually changes (not on every 1 % wobble).
-    pub fn buckets(&self) -> (i32, i32, i32, i32) {
+    pub fn buckets(&self) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32) {
         // B76: lying snow, a dry spell and frost are baked into the static
         // ground, so they are quantised coarsely — four steps of snow over its
         // six-hour build-up is one rebuild an hour and a half, which is the
         // brief's ceiling. Wet roads are *not* in the bucket: they never
         // re-rasterised before B76 either, and the tint carries the mood.
+        // D140: the standing pack gets its own bucket, because the edge band
+        // keeps growing after the cover saturated (8 cm).
         let q4 = |v: f32| (v.clamp(0.0, 1.0) * 4.0).round() as i32;
         let q = |v: f32| (v.clamp(0.0, 1.0) * 10.0).round() as i32;
-        (q4(self.snow_cover), q(self.cloud), q4(self.drought), q4(self.frost))
+        let qdepth = |cm: f32| (cm.clamp(0.0, 120.0) / 4.0).round() as i32;
+        (
+            q4(self.snow_cover),
+            q(self.cloud),
+            q4(self.drought),
+            q4(self.frost),
+            q4(self.glaze) | q4(self.rime) << 4,
+            q4(self.slush) | q4(self.hail_cover) << 4,
+            q4(self.dew),
+            0,
+            qdepth(self.depth_cm),
+        )
+    }
+
+    /// D140: the standing pack on the screen, in vertical px (the person's own
+    /// 10.3 px/m). 3 in reach an ankle, 12 in a shin, 24 in a knee.
+    pub fn depth_px(&self) -> f32 {
+        self.depth_cm.clamp(0.0, 200.0) / 100.0 * crate::worldscale::PX_PER_M
+    }
+
+    /// D140: the standing pack in inches (the weather-lab's labels and tests
+    /// speak the owner's units).
+    pub fn depth_in(&self) -> f32 {
+        self.depth_cm / 2.54
+    }
+
+    /// B153a round 2: how bitter the air is (0..1: -5 °C → 0, -20 °C → 1) —
+    /// breath plumes and the diamond dust ride on it. Anything milder is 0.
+    pub fn cold(&self) -> f32 {
+        ((5.0 - self.temp_c) / 15.0).clamp(0.0, 1.0)
     }
 }
 
@@ -1524,120 +1918,178 @@ fn draw_litter(
     if litter < 0.08 {
         return;
     }
-    let lane = |dx: i32, dy: i32| {
-        map.get(x + dx, y + dy)
-            .is_some_and(|n| n.kind.is_lane())
-    };
-    let (posx, posy) = (lane(1, 0), lane(0, 1));
-    // A windrow needs a kerb: this tile must touch a lane (or be a pavement
-    // beside one).
-    if !posx && !posy && !lane(-1, 0) && !lane(0, -1) {
-        // On open lawn: a drift under the nearest crowns, in clumps.
-        if !matches!(t.kind, map::Kind::Grass | map::Kind::Meadow) || litter < 0.35 {
-            return;
-        }
-        // Leaves lie where they fell: under a crown. A lawn in the open keeps
-        // none, which is also what stops a whole field reading as speckle.
-        let near_tree = [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
-            .iter()
-            .any(|(dx, dy)| map.at(x + dx, y + dy).prop.is_tree());
-        if !near_tree {
-            return;
-        }
-        let h = map.tile_hash(x, y);
-        // A drift is a few clumps of leaves, not one leaf per pixel.
-        let clumps = 3;
-        let per = (((litter * 10.0) / clumps as f32).round() as i32).max(1);
-        for k in 0..clumps {
-            let a = (h * 53.0 + k as f32 * 2.399).fract();
-            let b = (h * 91.0 + k as f32 * 1.618).fract();
-            // Bilinear *inside the diamond*: `p[0]` is the tile's top corner,
-            // `p[1]` its right and `p[3]` its left, so `u` runs down-right and
-            // `v` down-left. (B76 r3: this used `p[2].x - p[0].x` for both axes,
-            // and the top and bottom corners of a diamond share an x — so every
-            // mark in the tile landed on one vertical line, and a whole autumn
-            // forest read as columns of orange dashes.)
-            // Bilinear *inside the diamond*: `p[0]` is the tile's top corner,
-            // `p[1]` its right and `p[3]` its left, so `u` runs down-right and
-            // `v` down-left. (B76 r3: this used `p[2].x - p[0].x` for both axes,
-            // and a tile diamond's top and bottom corners share an x — so every
-            // mark in the tile landed on one vertical line, and a whole autumn
-            // forest read as columns of orange dashes.)
-            // One clump per strip of the diamond, so a tile's drift spreads
-            // across it instead of huddling in one corner.
-            let u = (k as f32 + 0.2 + 0.6 * ((a * 7.0).fract())) / clumps as f32;
-            let v = 0.12 + 0.76 * ((b * 7.0).fract());
-            let cx = p[0].0 + (p[1].0 - p[0].0) * u + (p[3].0 - p[0].0) * v;
-            let cy = p[0].1 + (p[1].1 - p[0].1) * u + (p[3].1 - p[0].1) * v;
-            for i in 0..per {
-                let ang = a * 21.0 + i as f32 * 2.1;
-                let dx = (ang.cos() * 4.0).round() as i32;
-                let dy = (ang.sin() * 2.0).round() as i32;
-                let c = season.turn[((k + i) as usize) % 3];
-                fb.put(cx as i32 + dx, cy as i32 + dy, palette::rgb(c[0], c[1], c[2]));
-            }
-        }
+    // Leaves lie where they fell: under a tree crown.
+    // D151 / D152: clean pixel art, no artificial geometric diamond outlines tracing tile borders.
+    if litter < 0.35 {
         return;
     }
-    // The kerb edges this tile owns, in screen space (the two faces the camera
-    // sees), and how deep the drift is (a corner gathers deeper).
-    let corner = (posx && posy) || (posx && lane(0, -1)) || (posy && lane(-1, 0));
-    let depth = if corner { 5.0 } else { 3.0 } * (0.5 + 0.5 * litter);
-    let mut edges: [(f32, f32, f32, f32); 2] = [(0.0, 0.0, 0.0, 0.0); 2];
-    let mut n_edges = 0;
-    if posx {
-        edges[n_edges] = (p[1].0, p[1].1, p[2].0, p[2].1);
-        n_edges += 1;
+    let near_tree = [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+        .iter()
+        .any(|(dx, dy)| map.at(x + dx, y + dy).prop.is_tree());
+    if !near_tree {
+        return;
     }
-    if posy {
-        edges[n_edges] = (p[3].0, p[3].1, p[2].0, p[2].1);
-        n_edges += 1;
+    let h = map.tile_hash(x, y);
+    // A drift is a few clumps of leaves, not one leaf per pixel.
+    let clumps = 3;
+    let per = (((litter * 10.0) / clumps as f32).round() as i32).max(1);
+    for k in 0..clumps {
+        let a = (h * 53.0 + k as f32 * 2.399).fract();
+        let b = (h * 91.0 + k as f32 * 1.618).fract();
+        let u = (k as f32 + 0.2 + 0.6 * ((a * 7.0).fract())) / clumps as f32;
+        let v = 0.12 + 0.76 * ((b * 7.0).fract());
+        let cx = p[0].0 + (p[1].0 - p[0].0) * u + (p[3].0 - p[0].0) * v;
+        let cy = p[0].1 + (p[1].1 - p[0].1) * u + (p[3].1 - p[0].1) * v;
+        for i in 0..per {
+            let ang = a * 21.0 + i as f32 * 2.1;
+            let dx = (ang.cos() * 4.0).round() as i32;
+            let dy = (ang.sin() * 2.0).round() as i32;
+            let c = season.turn[((k + i) as usize) % 3];
+            fb.put(cx as i32 + dx, cy as i32 + dy, palette::rgb(c[0], c[1], c[2]));
+        }
     }
-    // Also draw the gutter of a lane tile's *neighbour's* kerb on the far side.
-    if lane(-1, 0) && n_edges < 2 {
-        edges[n_edges] = (p[0].0, p[0].1, p[3].0, p[3].1);
-        n_edges += 1;
+}
+
+/// B207 r2: the flowering trees a Cherry or Apple prop stands for (D187).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bloomer {
+    /// Japanese / Yoshino cherry: clouds of soft pink.
+    Cherry,
+    /// Cherry plum and damson: white with a blush, early.
+    Plum,
+    /// Almond: pale pink, early.
+    Almond,
+    /// Saucer magnolia: big white goblets with a purple-pink base, on bare wood.
+    Magnolia,
+    /// Apple: white petals over pink buds, with the first leaves.
+    Apple,
+    /// Pear: pure white.
+    Pear,
+}
+
+/// Which flowering tree this is, from the species and the tree's hash.
+pub fn bloomer(sp: TreeSpecies, seed: f32) -> Option<Bloomer> {
+    let k = (seed * 13.0).fract();
+    match sp {
+        TreeSpecies::Cherry => Some(if k < 0.50 {
+            Bloomer::Cherry
+        } else if k < 0.70 {
+            Bloomer::Magnolia
+        } else if k < 0.88 {
+            Bloomer::Plum
+        } else {
+            Bloomer::Almond
+        }),
+        TreeSpecies::Apple => Some(if k < 0.62 { Bloomer::Apple } else { Bloomer::Pear }),
+        _ => None,
     }
-    if lane(0, -1) && n_edges < 2 {
-        edges[n_edges] = (p[0].0, p[0].1, p[1].0, p[1].1);
-        n_edges += 1;
+}
+
+/// Flower tones (light, mid, shade, accent) for a bloomer.
+fn bloom_tones(b: Bloomer) -> [Color; 4] {
+    let c = |v: [u8; 3]| palette::rgb(v[0], v[1], v[2]);
+    let t = match b {
+        Bloomer::Cherry => [[0xff, 0xe6, 0xf0], [0xf8, 0xb6, 0xd0], [0xe4, 0x88, 0xae], [0xff, 0xf6, 0xfa]],
+        Bloomer::Plum => [[0xff, 0xfa, 0xfa], [0xf6, 0xe0, 0xe8], [0xd6, 0xb2, 0xc2], [0xf2, 0x9c, 0xbc]],
+        Bloomer::Almond => [[0xff, 0xf0, 0xf4], [0xfa, 0xcc, 0xdc], [0xe4, 0xa2, 0xba], [0xff, 0xfa, 0xfc]],
+        Bloomer::Magnolia => [[0xff, 0xfb, 0xf6], [0xf6, 0xdc, 0xe8], [0xbe, 0x5a, 0x9c], [0xd8, 0x86, 0xc0]],
+        Bloomer::Apple => [[0xff, 0xfb, 0xf8], [0xfa, 0xe0, 0xe6], [0xe8, 0x9a, 0xb6], [0xd8, 0x6c, 0x92]],
+        Bloomer::Pear => [[0xff, 0xff, 0xf8], [0xf2, 0xf4, 0xe6], [0xc8, 0xd2, 0xba], [0xff, 0xff, 0xff]],
+    };
+    [c(t[0]), c(t[1]), c(t[2]), c(t[3])]
+}
+
+/// B207: fallen blossom. Petals lie under flowering trees and ride on any
+/// water beside them: pale pink on the path, a loose raft on a pond. Baked into
+/// the static layer like the leaf litter.
+fn draw_petals(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[(f32, f32); 4], season: &SeasonLook, derived: &[Option<Prop>]) {
+    let t = map.at(x, y);
+    let water = t.kind.is_water();
+    let soft = water
+        || matches!(
+            t.kind,
+            map::Kind::Sidewalk | map::Kind::Paved | map::Kind::Grass | map::Kind::Meadow | map::Kind::Dirt
+        );
+    if !soft {
+        return;
     }
-    let salt = ((x as u32) << 8) ^ (y as u32) ^ 0x1eaf;
-    for (ax, ay, bx, by) in edges[..n_edges].iter().copied() {
-        let dx = bx - ax;
-        let dy = by - ay;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        // Inward normal (the face looks at the camera; its normal points into
-        // the tile).
-        let (nx, ny) = (-dy / len, -dx / len).into();
-        let (nx, ny): (f32, f32) = if (nx, ny) == (0.0, 0.0) { (0.0, 1.0) } else { (nx, ny) };
-        let px_per = len as i32;
-        for k in 0..px_per {
-            let f = k as f32 / px_per as f32;
-            let px = ax + dx * f;
-            let py = ay + dy * f;
-            // The windrow: dense at the kerb, thinning into the pavement. A
-            // gap wherever the drift has thinned (`litter`).
-            let across = ((litter * depth).round() as i32).max(1);
-            for d in 0..across {
-                let h = tex::hash2(px as i32, (py as i32) + d * 2, salt);
-                if h > 0.25 + 0.7 * litter {
-                    continue;
-                }
-                let c = season.turn[((h * 7.0) as usize) % 3];
-                let shade = 0.85 + 0.3 * h;
-                fb.put(
-                    (px + nx * d as f32) as i32,
-                    (py + ny * d as f32) as i32,
-                    palette::shade(palette::rgb(c[0], c[1], c[2]), shade),
-                );
-            }
-            // The outermost line is continuous at full litter: that is what
-            // makes it a windrow and not a sprinkle.
-            if litter > 0.45 {
-                let c = season.turn[(k as usize) % 3];
-                fb.put(px as i32, py as i32, palette::rgb(c[0], c[1], c[2]));
-            }
+    // B207 r2: only under the flowering trees (cherry, apple and the trees they
+    // stand for), stored or planted by the town (garden and street trees are
+    // derived, not on the map: stage 1 missed them all).
+    let reach = if water { 2 } else { 1 };
+    let flowering = |tx: i32, ty: i32| {
+        let stored = map.at(tx, ty).prop;
+        let prop = if stored != Prop::None {
+            stored
+        } else if tx >= 0 && ty >= 0 && tx < map.w && ty < map.h {
+            derived.get((ty * map.w + tx) as usize).copied().flatten().unwrap_or(Prop::None)
+        } else {
+            Prop::None
+        };
+        matches!(prop, Prop::Tree { species: TreeSpecies::Cherry | TreeSpecies::Apple, .. })
+    };
+    let near_tree = (-reach..=reach).any(|dy| (-reach..=reach).any(|dx| flowering(x + dx, y + dy)));
+    if !near_tree {
+        return;
+    }
+    let h = map.tile_hash(x, y);
+    // Only some tiles, so the drift has gaps (a path is not carpeted evenly).
+    if (h * 13.0).fract() > 0.35 + 0.65 * season.petals {
+        return;
+    }
+    let n = ((3.0 + season.petals * if water { 6.0 } else { 12.0 }) * crate::worldscale::tree_k().max(1.0).powf(1.5)) as i32;
+    for i in 0..n {
+        let a = (h * 53.0 + i as f32 * 2.399).fract();
+        let b = (h * 91.0 + i as f32 * 1.618).fract();
+        let cx = p[0].0 + (p[1].0 - p[0].0) * a + (p[3].0 - p[0].0) * b;
+        let cy = p[0].1 + (p[1].1 - p[0].1) * a + (p[3].1 - p[0].1) * b;
+        let c = if i % 3 == 0 { palette::rgb(0xfa, 0xe6, 0xee) } else if i % 3 == 1 { palette::rgb(0xf4, 0xc0, 0xd2) } else { palette::rgb(0xe8, 0xa6, 0xc0) };
+        fb.put(cx as i32, cy as i32, c);
+        if water && i % 2 == 0 {
+            fb.put(cx as i32 + 1, cy as i32, c);
+        }
+    }
+}
+
+/// B207 stage 2: where people walk, the snow on a pavement is trodden into a
+/// grey compacted track down the middle, scuffed with footprints, with the
+/// fresh white left at both edges. It follows the pavement's run (the axis its
+/// neighbours continue along) and goes slushy in a thaw.
+fn draw_trodden(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[(f32, f32); 4], wx: &WeatherLook) {
+    let walk = |dx: i32, dy: i32| matches!(map.at(x + dx, y + dy).kind, Kind::Sidewalk | Kind::Paved);
+    let along_x = walk(1, 0) || walk(-1, 0);
+    let along_y = walk(0, 1) || walk(0, -1);
+    if !along_x && !along_y {
+        return;
+    }
+    let packed = palette::mix(palette::rgb(0xa4, 0xa8, 0xac), palette::rgb(0x7a, 0x7c, 0x78), (0.2 + 0.6 * wx.slush).min(0.85));
+    let print = palette::shade(packed, 0.80);
+    let white = crate::snow::snow_colour();
+    let h = map.tile_hash(x, y);
+    let n = 40;
+    let m = 13;
+    for i in 0..n {
+        for j in 0..m {
+            let a = (i as f32 + 0.5) / n as f32;
+            // The track wanders a little along the run; fresh snow is banked
+            // up at both edges of the pavement.
+            let mid = 0.5 + 0.05 * ((a * 6.0 + h * 9.0).sin());
+            let b = (j as f32 + 0.5) / m as f32;
+            let (u, v) = if along_x { (a, b) } else { (b, a) };
+            let px = p[0].0 + (p[1].0 - p[0].0) * u + (p[3].0 - p[0].0) * v;
+            let py = p[0].1 + (p[1].1 - p[0].1) * u + (p[3].1 - p[0].1) * v;
+            let r = tex::hash2(px as i32, py as i32, 0x7A0D);
+            let d = (b - mid).abs();
+            let c = if d < 0.17 {
+                if r < 0.12 { print } else { packed }
+            } else if d < 0.24 {
+                if r < 0.5 { packed } else { white }
+            } else if wx.slush < 0.5 || r < 0.6 {
+                white
+            } else {
+                continue;
+            };
+            fb.put(px as i32, py as i32, c);
         }
     }
 }
@@ -1667,27 +2119,110 @@ fn weather_ground(c: Color, t: &Tile, wx: &WeatherLook, x: i32, y: i32, map: &Ti
 }
 
 /// Rain darkens the asphalt, snow whitens what it can lie on. One function so
-/// the rule is the same for every tile (B27 item 2).
+/// the rule is the same for every tile (B27 item 2). B153a: glaze, slush, hail,
+/// rime and dew are their own materials, not whitened rain.
 #[inline]
-fn weatherise(c: Color, t: &Tile, wx: &WeatherLook) -> Color {
+fn weatherise(c: Color, t: &Tile, wx: &WeatherLook, x: i32, y: i32) -> Color {
     let mut out = c;
+    let soft = matches!(
+        t.kind,
+        map::Kind::Grass | map::Kind::Meadow | map::Kind::Upland | map::Kind::DryGrass
+    );
     if wx.wet > 0.01 && t.kind.is_lane() {
         // Wet asphalt: darker, and a touch cooler.
         out = palette::mix(out, palette::rgb(0x38, 0x3c, 0x44), 0.55 * wx.wet);
+    }
+    if wx.dew > 0.02 && soft {
+        let h = ((x.wrapping_mul(7) ^ y.wrapping_mul(13)) & 3) as f32 / 3.0;
+        out = palette::mix(out, palette::rgb(0xd6, 0xec, 0xe4), (0.30 + 0.22 * h) * wx.dew);
+        // B153a round 2: a few real glints — beads of water catch the sun
+        // (a flat wash read as wet paint, not as dew).
+        if wx.dew > 0.15 && ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 31) < 3 {
+            out = palette::shade(out, 1.75);
+        }
+    }
+    if wx.rime > 0.02 && !t.kind.is_water() {
+        let k = if soft { 0.60 } else if t.kind.is_lane() { 0.18 } else { 0.35 };
+        out = palette::mix(out, palette::rgb(0xe6, 0xee, 0xf2), k * wx.rime);
+    }
+    if wx.hail_cover > 0.01 && !t.kind.is_water() && t.kind != map::Kind::Bridge {
+        // White stones lie where water runs: pavements and verges thickest.
+        let h = ((x.wrapping_mul(11) ^ y.wrapping_mul(5)) & 3) as f32 / 3.0;
+        let k = if t.kind == map::Kind::Sidewalk {
+            0.92
+        } else if t.kind.is_lane() {
+            0.24 + 0.26 * h
+        } else {
+            0.42 + 0.28 * h
+        };
+        out = palette::mix(out, palette::rgb(0xf4, 0xf9, 0xfd), (k * wx.hail_cover).min(0.92));
+    }
+    if wx.slush > 0.01 && !t.kind.is_water() {
+        let k = if t.kind.is_lane() { 0.62 } else { 0.36 };
+        out = palette::mix(out, palette::rgb(0x7c, 0x80, 0x7c), k * wx.slush);
     }
     if wx.snow_cover > 0.01 {
         if t.kind.is_water() || t.kind == map::Kind::Bridge {
             return out;
         }
-        let lay = if t.kind.is_lane() {
-            // Ploughed-or-driven roads keep less of it.
-            0.35 * wx.snow_cover
-        } else if t.kind.is_rocky() {
-            0.55 * wx.snow_cover
+        if t.kind.is_lane() {
+            // B153a round 3: unploughed lanes take a grey slush/snow cover
+            // (ploughed lanes already had `wx.snow_cover` reduced in `draw_tile`).
+            let slush_grey = palette::mix(
+                palette::rgb(0xd4, 0xd8, 0xdc),
+                palette::rgb(0x9a, 0x9e, 0xa2),
+                (0.35 + 0.50 * wx.slush).min(0.85),
+            );
+            let lay = (0.78 * wx.snow_cover).min(0.85);
+            out = palette::mix(out, slush_grey, lay);
         } else {
-            0.88 * wx.snow_cover
+            let lay = if t.kind.is_rocky() {
+                0.55 * wx.snow_cover
+            } else {
+                0.88 * wx.snow_cover
+            };
+            // Slush is greyer than snow. B207 r3: on a deep pack the thaw
+            // greys only the top of it (a lawn under 7 cm on the third mild
+            // day is still white, wet and dull; the mush is on thin cover and
+            // the hard ground). A look that does not know its depth (0) keeps
+            // the B153a tone.
+            let thin = if wx.depth_cm > 0.0 { ((8.0 - wx.depth_cm) / 6.0).clamp(0.3, 1.0) } else { 1.0 };
+            let white = palette::mix(
+                palette::rgb(0xf2, 0xf7, 0xfb),
+                palette::rgb(0xb6, 0xba, 0xb6),
+                0.55 * wx.slush * thin,
+            );
+            out = palette::mix(out, white, lay.min(0.94));
+        }
+    }
+    if wx.glaze > 0.01 && !t.kind.is_water() {
+        // Glaze: a clear glassy coat. It is lit paler and bluer than what is
+        // under it (wet asphalt does not stay dark under ice), with bright sheen
+        // tiles where the sky is reflected in it.
+        // Sheen runs in diagonal bands along the street grid (a reflection of the
+        // sky), not as a random speckle that would show the tile edges.
+        let band = (x - y).rem_euclid(9);
+        let h = match band {
+            0 | 1 => 0,
+            4 => 6,
+            _ => 7,
         };
-        out = palette::mix(out, palette::rgb(0xf2, 0xf7, 0xfb), lay.min(0.94));
+        let (tone, k) = if t.kind.is_lane() {
+            (palette::rgb(0xb0, 0xd6, 0xee), 0.86)
+        } else if soft {
+            (palette::rgb(0xd2, 0xe9, 0xf6), 0.80)
+        } else {
+            (palette::rgb(0xc2, 0xdd, 0xee), 0.76)
+        };
+        out = palette::mix(out, tone, (k * wx.glaze).min(0.88));
+        if h == 0 {
+            // B153a round 2: the sheen is the reflection the eye reads — bright
+            // bands doubled, the dark ones a step deeper, so black ice on a wet
+            // road stops reading as a flat grey wash.
+            out = palette::mix(out, palette::rgb(0xf8, 0xfd, 0xff), 0.34 * wx.glaze);
+        } else if h == 6 {
+            out = palette::mix(out, palette::rgb(0x80, 0xaa, 0xcc), 0.22 * wx.glaze);
+        }
     }
     out
 }
@@ -1745,13 +2280,17 @@ fn water_colour(
     // The shallows are per *pixel* in `top_texture` (a smooth turquoise band
     // along the warped shore); the flat tile colour stays the open-water one.
     let _ = (x, y);
-    let k = match kind {
+    let k0: f32 = match kind {
         map::WaterKind::Sea => 0.34,
         map::WaterKind::Lagoon => 0.30,
         map::WaterKind::Lake => 0.26,
         map::WaterKind::Pond => 0.24,
         _ => 0.20,
     };
+    // B205 r2: halfway from the art's sky weight towards the physical one
+    // (Schlick at the iso camera's 63.4° incidence, ~7 %), so the water keeps
+    // more of its own colour and reads less like a wash of the sky.
+    let k = 0.5 * (k0 + water_fresnel());
     let _ = (x, y);
     let base = if look.dusk > 0.0 && matches!(kind, map::WaterKind::Sea | map::WaterKind::Lagoon) {
         palette::mix(base, palette::rgb(0x3a, 0x5c, 0xf0), 0.72 * look.dusk * (1.0 - look.cloud))
@@ -1845,6 +2384,51 @@ impl Stroke {
         }
     }
 
+    /// B171 r3: paint only the pixels where the static layer still shows the
+    /// water tile itself (its painter key `key`). The strokes are drawn over the
+    /// finished plane, so a tree crown, a wall or a bridge deck standing in
+    /// front of the water (a later, higher key) would otherwise be streaked.
+    /// Same pixels and blends as [`Self::paint`] everywhere else.
+    pub fn paint_open(&self, fb: &mut Framebuffer, depth: &[u16], w: usize, key: u16) {
+        let h = if w == 0 { 0 } else { depth.len() / w };
+        let mut put = |fb: &mut Framebuffer, x: i32, y: i32| {
+            if x < 0 || y < 0 || x as usize >= w || y as usize >= h || depth[y as usize * w + x as usize] != key {
+                return;
+            }
+            if self.dot || self.cov < 1.0 {
+                fb.put_blended(x, y, self.c, self.cov);
+            } else {
+                fb.put(x, y, self.c);
+            }
+        };
+        if self.dot {
+            put(fb, self.x0, self.y0);
+            return;
+        }
+        let (x0, y0, x1, y1) = (self.x0, self.y0, self.x1, self.y1);
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let (mut x, mut y) = (x0, y0);
+        loop {
+            put(fb, x, y);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
     pub fn bounds(&self) -> crate::framebuffer::Rect {
         crate::framebuffer::Rect::new(
             self.x0.min(self.x1),
@@ -1856,7 +2440,7 @@ impl Stroke {
 }
 
 /// The most strokes one tile draws (B89: crests, glitter, surf, a dimple).
-const MAX_STROKES: usize = 14;
+const MAX_STROKES: usize = 32;
 
 /// A tile's strokes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1973,7 +2557,7 @@ fn open_water<F: WaterInk>(
     rapids: Color,
     coast: Option<Coast>,
 ) {
-    let s = S as f32;
+    let s = dd() as f32;
     // A point of the tile diamond at (u, v).
     let pt = |u: f32, v: f32| -> (f32, f32) {
         (
@@ -1986,16 +2570,16 @@ fn open_water<F: WaterInk>(
     let c = match kind {
         map::WaterKind::Sea => 0.40 + 0.60 * chop,
         map::WaterKind::Lagoon => 0.30 + 0.30 * chop,
-        map::WaterKind::Lake => 0.16 + 0.34 * chop,
+        map::WaterKind::Lake => 0.30 + 0.34 * chop,
         _ => 0.10 + 0.20 * chop,
     };
     let veil = 1.0 - 0.40 * look.cloud;
     let amp = (0.50 + 0.50 * k) * veil;
     // Glitter: how much of the sun's (or moon's) path this tile is in.
     let dxs = (mid.0 - look.glint_x).abs();
-    let sigma = 150.0 + (mid.1 - 260.0).max(0.0) * 0.32;
+    let sigma = (150.0 + (mid.1 - 260.0).max(0.0) * 0.32) * look.glint_w.clamp(0.25, 2.0);
     let u0 = (1.0 - (dxs / (2.4 * sigma)).powi(2)).max(0.0);
-    let path = look.glint * u0 * u0;
+    let path = glint_path(look, mid);
     // B92: at night the lit quay and the lamps along it lie in the harbour
     // water as short broken amber streaks.
     if k < 0.40 && matches!(kind, map::WaterKind::Sea | map::WaterKind::Lagoon) {
@@ -2037,6 +2621,33 @@ fn open_water<F: WaterInk>(
     // Deep night: only the moon's path glitters; the rest of the sea is still.
     if k < 0.2 && path < 0.05 {
         return;
+    }
+    // B136: the path itself. Under the sun or the moon the surface carries a
+    // faint, broken sheet of light (three pale rows a tile, each wave-torn and
+    // twinkling on its own clock) so the sparkles read as one road of light, not
+    // confetti. Calm water keeps it nearly whole; a chop tears it up.
+    if path > 0.12 {
+        let half = (p[1].0 - p[3].0).abs() * 0.42;
+        // B136b: two broad rows a tile, not three hairs: each is two pixel rows
+        // (the lower one fainter), further apart and longer, so the path reads as
+        // a road of light at phone size.
+        for r in 0..2u32 {
+            if th(x, y, r, 0xC8) < 0.22 + 0.50 * chop {
+                continue;
+            }
+            let period = [9.0, 13.0][(th(x, y, r, 0xC9) * 2.0) as usize % 2];
+            let (phi, _) = life(f, period, th(x, y, r, 0xCA));
+            let q = glint_level(phi, 0.8);
+            if q <= 0.0 {
+                continue;
+            }
+            let cy = mid.1 + (r as f32 - 0.5) * 7.0 * s + (th(x, y, r, 0xCB) - 0.5) * 2.0 * s;
+            let w = half * (0.55 + 0.45 * u0 * th(x, y, r, 0xCC));
+            let cx = mid.0 + (th(x, y, r, 0xCD) - 0.5) * half * 0.6;
+            let ink = (0.16 + 0.22 * path) * q * veil.max(0.5);
+            fb.line_cov((cx - w, cy), (cx + w, cy), look.glint_c, ink * 1.15);
+            fb.line_cov((cx - w * 0.92, cy + 1.0), (cx + w * 0.92, cy + 1.0), look.glint_c, ink * 0.60);
+        }
     }
     // --- crests ---------------------------------------------------------
     const PERIODS: [f32; 6] = [12.0, 15.0, 20.0, 24.0, 30.0, 40.0];
@@ -2124,11 +2735,13 @@ fn open_water<F: WaterInk>(
         }
     }
     // --- surf: a foam line crawling in along the smooth coast -------------
-    if k > 0.2 && matches!(kind, map::WaterKind::Sea | map::WaterKind::Lagoon) {
+    if k > 0.2 && matches!(kind, map::WaterKind::Sea | map::WaterKind::Lagoon | map::WaterKind::Lake) {
         if let Some(coast) = coast {
             if !coast.hard {
                 let sc = |u: f32, v: f32| coast_raw(&coast, u, v);
-                for slot in 0..2u32 {
+                // A lake laps gently: one slow line a tile, a bit softer.
+                let (slots, lap) = if kind == map::WaterKind::Lake { (1u32, 0.65f32) } else { (2u32, 1.0f32) };
+                for slot in 0..slots {
                     let period = [20.0, 24.0, 30.0][(th(x, y, slot, 0xD0) * 3.0) as usize % 3];
                     let (phi, cyc) = life(f, period, th(x, y, slot, 0xD1));
                     // In from the open water to the wash line, fading in then out.
@@ -2168,7 +2781,7 @@ fn open_water<F: WaterInk>(
                     let half = 0.10 + 0.12 * hh(0xD4);
                     let (p0, p1) = (pt(u + gv * half, v - gu * half), pt(u - gv * half, v + gu * half));
                     let col = palette::mix(rapids, hi, 0.30);
-                    fb.line_cov(p0, p1, col, 0.80 * q * (0.55 + 0.45 * k));
+                    fb.line_cov(p0, p1, col, 0.80 * lap * q * (0.55 + 0.45 * k));
                 }
             }
         }
@@ -2182,6 +2795,51 @@ fn open_water<F: WaterInk>(
             fb.line_cov((cx - r, cy), (cx + r, cy), hi, 0.55 * veil);
         }
     }
+}
+
+/// B136: every standing field edge (hedge, rail fence, dry-stone wall) as
+/// shadow-casting posts `(screen x, screen y, height px, solidity)`, one every
+/// two pixels along it, in the order the shadow plane wants them.
+pub fn field_edge_posts(map: &TileMap, cam: &Camera, out: &mut Vec<(f32, f32, f32, f32)>) {
+    let pair = Pair::of(map);
+    for y in 0..map.h as i32 {
+        for x in 0..map.w as i32 {
+            if map.at(x, y).kind != Kind::Field {
+                continue;
+            }
+            let biome = pair.at(map, x, y).biome;
+            let edges = crate::farmland::shadow_edges(map, x, y, biome);
+            if edges.is_empty() {
+                continue;
+            }
+            let t = map.at(x, y);
+            let dz = map.soft_dz(x, y);
+            let lv = [0, 1, 2, 3].map(|i| t.corner[i] as f32 + dz[i] as f32 / crate::iso::height_unit() as f32);
+            let p = cam.corners(x, y, lv);
+            for (a, b, h, solid) in edges {
+                let (pa, pb) = (p[a], p[b]);
+                let len = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt();
+                let n = (len / 2.0).ceil().max(1.0) as i32;
+                for k in 0..=n {
+                    let t = k as f32 / n as f32;
+                    out.push((pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t, h, solid));
+                }
+            }
+        }
+    }
+}
+
+/// B136: how much of the sun's (or moon's) glitter path a point at screen
+/// `mid` lies in, 0..=1 (`look.glint` already folds in the body's height, the
+/// moon's phase and the cloud cover: zero when the moon is down or overcast).
+pub fn glint_path(look: &WaterLook, mid: (f32, f32)) -> f32 {
+    if look.glint <= 0.0 {
+        return 0.0;
+    }
+    let dxs = (mid.0 - look.glint_x).abs();
+    let sigma = (150.0 + (mid.1 - 260.0).max(0.0) * 0.32) * look.glint_w.clamp(0.25, 2.0);
+    let u0 = (1.0 - (dxs / (2.4 * sigma)).powi(2)).max(0.0);
+    look.glint * u0 * u0
 }
 
 /// The flowing surface on top of the static water, drawn per visible water tile
@@ -2255,8 +2913,8 @@ pub(crate) fn water_overlay_c<F: WaterInk>(
             if hsh > 0.45 {
                 let a = (hsh * 9.0).fract() * std::f32::consts::TAU;
                 let len = 7.0 + 9.0 * (1.0 - hsh);
-                let cx = mx + (hsh - 0.5) * 14.0 * S as f32;
-                let cy = my + ((hsh * 3.0).fract() - 0.5) * 6.0 * S as f32;
+                let cx = mx + (hsh - 0.5) * 14.0 * dd() as f32;
+                let cy = my + ((hsh * 3.0).fract() - 0.5) * 6.0 * dd() as f32;
                 fb.line(
                     (cx, cy),
                     (cx + a.cos() * len, cy + a.sin() * len * 0.5),
@@ -2275,52 +2933,164 @@ pub(crate) fn water_overlay_c<F: WaterInk>(
     }
     match kind {
         map::WaterKind::River => {
-            // Downhill direction from the neighbouring water levels, in tile
-            // space, then to the screen (2:1 iso).
-            let mut best = (0.0f32, 0.0f32);
-            let mut lowest = level;
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let n = map.at(x + dx, y + dy);
-                if n.is_water() && (n.corner[0] as f32) < lowest {
-                    lowest = n.corner[0] as f32;
-                    best = (dx as f32, dy as f32);
+            // B171: the current. The map knows each tile's downstream
+            // direction and speed (fast mid-channel, slow at the banks); an
+            // old map without it falls back to the downhill neighbour.
+            let fl = map.river_flow(x, y).unwrap_or_else(|| {
+                let mut best = (0.0f32, 0.0f32);
+                let mut lowest = level;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let n = map.at(x + dx, y + dy);
+                    if n.is_water() && (n.corner[0] as f32) < lowest {
+                        lowest = n.corner[0] as f32;
+                        best = (dx as f32, dy as f32);
+                    }
                 }
-            }
-            if best == (0.0, 0.0) {
-                best = (1.0, 0.0);
-            }
-            // B92: flow lines that follow the river's own direction: long,
-            // thin streaks sliding downstream across the tile at their own
-            // speeds and lanes, fading in and out at the ends, each with a
-            // darker line under it.
+                if best == (0.0, 0.0) {
+                    best = (1.0, 0.0);
+                }
+                (best.0, best.1, 0.8)
+            });
             let pt = |u: f32, v: f32| -> (f32, f32) {
                 (
                     p[0].0 * (1.0 - u) * (1.0 - v) + p[1].0 * u * (1.0 - v) + p[2].0 * u * v + p[3].0 * (1.0 - u) * v,
                     p[0].1 * (1.0 - u) * (1.0 - v) + p[1].1 * u * (1.0 - v) + p[2].1 * u * v + p[3].1 * (1.0 - u) * v,
                 )
             };
-            let (fx, fy) = best;
+            let (fx, fy, speed) = fl;
             let (qx, qy) = (-fy, fx);
-            let bright = palette::mix(hi, rapids, 0.35);
+            let bright = palette::mix(hi, rapids, 0.6);
             let dark = palette::shade(pair.water(map, x, y, 1), 0.70 * dim);
             let veil = 1.0 - 0.40 * look.cloud;
-            for i in 0..4u32 {
-                let period = [12.0, 15.0, 20.0, 24.0][(th(x, y, i, 0x61) * 4.0) as usize % 4];
+            let fast = speed > 0.62;
+            // Streaks of light slide downstream and *bend with the channel*:
+            // a head carried along this tile's current, then a tail traced
+            // back through the neighbouring tiles' currents. Fast water in
+            // mid-channel gets brisk streaks, the slow banks lazy ones.
+            let streaks = if fast { 3 } else { 2 };
+            // Two tones: a pale core with a bluer halo a pixel below it.
+            let core = palette::mix(bright, palette::rgb(0xff, 0xff, 0xff), 0.5);
+            for i in 0..streaks as u32 {
+                let period = if fast { [10.0, 13.0, 17.0][i as usize % 3] } else { [24.0, 32.0][i as usize % 2] };
                 let (phi, _) = life(f, period, th(x, y, i, 0x62));
-                let lane = (th(x, y, i, 0x63) - 0.5) * 0.62;
+                let lane = (th(x, y, i, 0x63) - 0.5) * 0.7;
                 let t = (phi - 0.5) * 1.5;
-                let half = 0.10 + 0.10 * th(x, y, i, 0x64);
                 let fade = (std::f32::consts::PI * phi).sin().max(0.0);
-                let c = |a: f32| pt(0.5 + fx * a + qx * lane, 0.5 + fy * a + qy * lane);
-                let (p0, p1) = (c(t - half), c(t + half));
-                fb.line_cov((p0.0, p0.1 + 1.0), (p1.0, p1.1 + 1.0), dark, 0.30 * fade * veil);
-                fb.line_cov(p0, p1, bright, 0.80 * fade * veil * (0.5 + 0.5 * k));
+                let (mut u, mut v) = (0.5 + fx * t + qx * lane, 0.5 + fy * t + qy * lane);
+                // Strokes stay inside their own tile: two tiles' translucent
+                // strokes never overlap, so the draw order cannot matter.
+                if !(0.03..0.97).contains(&u) || !(0.03..0.97).contains(&v) {
+                    continue;
+                }
+                let seg = 0.16 + 0.05 * th(x, y, i, 0x64);
+                let mut prev = pt(u, v);
+                let mut here = river_at(map, x as f32 + u, y as f32 + v);
+                for si in 0..3 {
+                    let Some((dx, dy, sp)) = here else { break };
+                    u -= dx * seg;
+                    v -= dy * seg;
+                    if !(0.03..0.97).contains(&u) || !(0.03..0.97).contains(&v) {
+                        break;
+                    }
+                    let nxt = pt(u, v);
+                    let nw = river_at(map, x as f32 + u, y as f32 + v);
+                    if nw.is_none() {
+                        break;
+                    }
+                    let taper = 1.0 - 0.25 * si as f32;
+                    let cov = taper * fade * veil * (0.25 + 0.75 * k) * (0.75 + 0.25 * sp);
+                    fb.line_cov((prev.0, prev.1 + 1.0), (nxt.0, nxt.1 + 1.0), hi, 0.60 * cov);
+                    fb.line_cov(prev, nxt, if si == 0 { core } else { bright }, 0.95 * cov);
+                    if si == 0 {
+                        // The head is two pixels thick: a crest, not a hair.
+                        fb.line_cov((prev.0 + 1.0, prev.1), (nxt.0 + 1.0, nxt.1), core, 0.5 * cov);
+                    }
+                    prev = nxt;
+                    here = nw;
+                }
+            }
+            // Eddies: a pier or bridge stands in the stream; behind it the
+            // water curls into a slow swirl of foam, with a short wake trailing.
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                if map.at(x + dx, y + dy).kind != Kind::Bridge {
+                    continue;
+                }
+                // The downstream side of the bridge only.
+                if (dx as f32 * fx + dy as f32 * fy) > -0.2 {
+                    continue;
+                }
+                let (cu, cv) = (0.5 + dx as f32 * 0.16 + fx * 0.14, 0.5 + dy as f32 * 0.16 + fy * 0.14);
+                let (phi, _) = life(f, 30.0, 0.0);
+                for j in 0..7u32 {
+                    let a = (phi + j as f32 / 7.0) * std::f32::consts::TAU;
+                    // A swirl: the ring tightens toward its tail.
+                    let r = 0.20 * (1.0 - 0.55 * j as f32 / 7.0);
+                    let (eu, ev) = (cu + a.cos() * r, cv + a.sin() * r);
+                    if !(0.03..0.97).contains(&eu) || !(0.03..0.97).contains(&ev) {
+                        continue;
+                    }
+                    let q = pt(eu, ev);
+                    let fade = 1.0 - 0.6 * j as f32 / 7.0;
+                    fb.put_blended(q.0.round() as i32, q.1.round() as i32, rapids, 0.85 * fade * veil * (0.3 + 0.7 * k));
+                    fb.put_blended(q.0.round() as i32 + 1, q.1.round() as i32, rapids, 0.45 * fade * veil * (0.3 + 0.7 * k));
+                }
+                // The wake: a pale V streaming away downstream.
+                let w0 = (0.5 + dx as f32 * 0.30, 0.5 + dy as f32 * 0.30);
+                let (qa, qb) = (-(dy as f32), dx as f32);
+                for side in [-1.0f32, 1.0] {
+                    let (u1, v1) = (w0.0 + fx * 0.30 + qa * 0.12 * side, w0.1 + fy * 0.30 + qb * 0.12 * side);
+                    if (0.03..0.97).contains(&u1) && (0.03..0.97).contains(&v1) && (0.03..0.97).contains(&w0.0) && (0.03..0.97).contains(&w0.1) {
+                        fb.line_cov(pt(w0.0, w0.1), pt(u1, v1), rapids, 0.55 * veil * (0.3 + 0.7 * k));
+                    }
+                }
+            }
+            // Where the river runs into a lake or the sea the water churns:
+            // pale foam flecks drifting out over the meeting.
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nk = map.water_kind(x + dx, y + dy);
+                if !matches!(nk, map::WaterKind::Lake | map::WaterKind::Sea | map::WaterKind::Lagoon) {
+                    continue;
+                }
+                for j in 0..4u32 {
+                    let (phi, n) = life(f, 18.0, th(x, y, j, 0x91));
+                    let fade = (std::f32::consts::PI * phi).sin().max(0.0);
+                    let hh = |salt: u32| tex::hash2(x.wrapping_mul(7).wrapping_add(j as i32 * 29), y.wrapping_mul(5).wrapping_add(n * 13), salt);
+                    let (qa, qb) = (-(dy as f32), dx as f32);
+                    let along = 0.5 + 0.1 * phi;
+                    let side = (hh(0x92) - 0.5) * 0.9;
+                    let q = pt(0.5 + dx as f32 * 0.5 * along + qa * side * 0.5 + 0.0, 0.5 + dy as f32 * 0.5 * along + qb * side * 0.5);
+                    fb.put_blended(q.0.round() as i32, q.1.round() as i32, rapids, 0.6 * fade * veil * (0.4 + 0.6 * k));
+                }
+            }
+            // B136: a river under the moon (or the sun) catches a few broken
+            // glints too, as a pond does. B136b: broad ones (two pixel rows),
+            // not 1 px hairs.
+            let path = glint_path(look, (mx, my));
+            let s = dd() as f32;
+            if path > 0.08 {
+                for i in 0..2u32 {
+                    if th(x, y, i, 0x71) > path * 0.9 {
+                        continue;
+                    }
+                    let period = [7.0, 10.0][(th(x, y, i, 0x72) * 2.0) as usize % 2];
+                    let (phi, n) = life(f, period, th(x, y, i, 0x73));
+                    let q = glint_level(phi, 0.55);
+                    if q <= 0.0 {
+                        continue;
+                    }
+                    let hh = |salt: u32| tex::hash2(x.wrapping_mul(7).wrapping_add(i as i32 * 43), y.wrapping_mul(5).wrapping_add(n * 19), salt);
+                    let (cx, cy) = pt(0.15 + 0.7 * hh(0x74), 0.15 + 0.7 * hh(0x75));
+                    let w = 3.0 * s + 9.0 * path * (0.4 + 0.6 * hh(0x76));
+                    let ink = (0.55 + 0.4 * q) * veil.max(0.5);
+                    fb.line_cov((cx - w * 0.5, cy), (cx + w * 0.5, cy), look.glint_c, ink);
+                    fb.line_cov((cx - w * 0.45, cy + 1.0), (cx + w * 0.45, cy + 1.0), look.glint_c, ink * 0.55);
+                }
             }
             // A waterfall: white water down the face where the surface steps.
             if map.is_rapid(x, y) && (h * 5.0 + f) as i32 % 2 == 0 {
                 fb.line(
-                    (mx - 4.0 * S as f32, my - 2.0 * S as f32),
-                    (mx + 4.0 * S as f32, my + 2.0 * S as f32),
+                    (mx - 4.0 * dd() as f32, my - 2.0 * dd() as f32),
+                    (mx + 4.0 * dd() as f32, my + 2.0 * dd() as f32),
                     rapids,
                 );
             }
@@ -2340,6 +3110,37 @@ pub(crate) fn water_overlay_c<F: WaterInk>(
 }
 
 
+/// B171: the river's current at a point in tile space (bilinear between the
+/// tile centres that carry one), or `None` off the river. `(dx, dy)` is the
+/// downstream unit vector, the third value the speed 0..1.
+fn river_at(map: &TileMap, fx: f32, fy: f32) -> Option<(f32, f32, f32)> {
+    if map.water_kind(fx.floor() as i32, fy.floor() as i32) != map::WaterKind::River {
+        return None;
+    }
+    let (gx, gy) = (fx - 0.5, fy - 0.5);
+    let (x0, y0) = (gx.floor() as i32, gy.floor() as i32);
+    let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
+    let (mut sx, mut sy, mut sp, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (dx, dy, w) in [
+        (0, 0, (1.0 - tx) * (1.0 - ty)),
+        (1, 0, tx * (1.0 - ty)),
+        (0, 1, (1.0 - tx) * ty),
+        (1, 1, tx * ty),
+    ] {
+        if let Some((ax, ay, a)) = map.river_flow(x0 + dx, y0 + dy) {
+            sx += ax * w;
+            sy += ay * w;
+            sp += a * w;
+            sw += w;
+        }
+    }
+    if sw <= 1e-3 {
+        return None;
+    }
+    let len = sx.hypot(sy).max(1e-3);
+    Some((sx / len, sy / len, sp / sw))
+}
+
 /// A 4×4 ordered Bayer threshold in `[0, 1)`. Two adjacent ramp steps resolved
 /// through it read as a smooth gradient instead of a band.
 #[inline]
@@ -2352,8 +3153,45 @@ fn bayer4(px: i32, py: i32) -> f32 {
 /// The look that owns the tile at `(x, y)` (the neighbour where its tongue of
 /// land is strongest). Used where the ground's *cliff* ramp is needed.
 #[inline]
-fn look_for_tile(map: &TileMap, x: i32, y: i32) -> &'static Ground {
-    let host = crate::biome::look(map.biome);
+/// `B138_PROBE=x,y`: name every tile whose top diamond covers that screen pixel,
+/// with its level and soft offsets. Diagnosis only; silent unless set.
+fn probe_tile(x: i32, y: i32, t: &Tile, dz: [i8; 4], p: &[(f32, f32); 4]) {
+    use std::sync::OnceLock;
+    static PROBE: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    let Some((px, py)) = *PROBE.get_or_init(|| {
+        std::env::var("B138_PROBE").ok().and_then(|v| {
+            let q: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            (q.len() == 2).then(|| (q[0], q[1]))
+        })
+    }) else {
+        return;
+    };
+    let (x0, x1) = (
+        p.iter().map(|q| q.0).fold(f32::MAX, f32::min),
+        p.iter().map(|q| q.0).fold(f32::MIN, f32::max),
+    );
+    let (y0, y1) = (
+        p.iter().map(|q| q.1).fold(f32::MAX, f32::min),
+        p.iter().map(|q| q.1).fold(f32::MIN, f32::max),
+    );
+    if px < x0 || px > x1 || py < y0 || py > y1 {
+        return;
+    }
+    // Inside the diamond, not just its box: |dx|/half_w + |dy|/half_h <= 1 about
+    // the centre.
+    let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    let hw = ((x1 - x0) * 0.5).max(0.5);
+    let hh = ((y1 - y0) * 0.5).max(0.5);
+    if (px - cx).abs() / hw + (py - cy).abs() / hh > 1.05 {
+        return;
+    }
+    eprintln!(
+        "TILE {x},{y} {:?} lv {:?} soft {dz:?} rows {y0:.0}..{y1:.0} cols {x0:.0}..{x1:.0}",
+        t.kind, t.corner
+    );
+}
+
+fn look_for_tile(map: &TileMap, x: i32, y: i32) -> &'static Ground {    let host = crate::biome::look(map.biome);
     match map.neighbour {
         Some(n) if map.biome_at(x, y) == n => crate::biome::look(n),
         _ => host,
@@ -2394,6 +3232,8 @@ fn top_shade(
                 weather_ground(seasonise(c, t, season, g.at(map, x, y).season), t, wx, x, y, map),
                 t,
                 wx,
+                x,
+                y,
             );
             (c, c, 0.0)
         }
@@ -2425,11 +3265,15 @@ fn top_shade(
                     weather_ground(seasonise(lo, t, season, g.host.season), t, wx, x, y, map),
                     t,
                     wx,
+                    x,
+                    y,
                 ),
                 weatherise(
                     weather_ground(seasonise(hi, t, season, g.host.season), t, wx, x, y, map),
                     t,
                     wx,
+                    x,
+                    y,
                 ),
                 frac,
             )
@@ -2451,6 +3295,7 @@ fn draw_riser(
     d: Pt,
     step: i32,
     t: &Tile,
+    works: u8,
     x: i32,
     y: i32,
     look: &Ground,
@@ -2458,6 +3303,35 @@ fn draw_riser(
     map: &TileMap,
     dir: Dir,
 ) {
+    // B175 (#8): a retaining wall is coursed stone; an embankment is earth/stone in tundra/snow.
+    if works >= 2 {
+        let base = look.wall_stone[2];
+        tex::quad_px(fb, a, b, c, d, |px, py, u, v| {
+            let course = (v * 5.0).floor();
+            let cf = (v * 5.0).fract();
+            let stagger = if course as i32 % 2 == 0 { 0.0 } else { 0.25 };
+            let joint = ((u + stagger) * 4.0).fract();
+            let mut col = palette::jitter(base, tex::hash2(course as i32, (u * 4.0) as i32, 0xc1), 0.10);
+            if cf < 0.14 || joint < 0.06 {
+                col = palette::shade(col, 0.80);
+            }
+            grain(col, px, py, 0xc2)
+        });
+        fb.line(a, b, look.wall_stone[0]);
+        return;
+    }
+    if works == 1 {
+        let in_snow = look.biome == map::Biome::Tundra;
+        if in_snow {
+            let base = look.earth[2];
+            tex::quad_px(fb, a, b, c, d, |px, py, _u, _v| grain(base, px, py, 0xc2));
+        } else {
+            let base = palette::shade(look.grass[2], 0.95);
+            tex::quad_px(fb, a, b, c, d, |px, py, _u, _v| grass_px(base, px, py));
+        }
+        return;
+    }
+
     let salt = ((x as u32) << 8) ^ (y as u32) ^ 0x2f;
     let (base, light) = if t.is_water() {
         (look.water_bank, look.rapids)
@@ -2501,6 +3375,172 @@ fn draw_riser(
 }
 
 /// Draw one tile: faces, two shaded triangles, water/road detail, then props.
+/// B173: per-tile driveway paving and dropped-kerb cuts built from `CityObj`s.
+#[derive(Clone, Copy, Debug)]
+pub struct DrivewayTile {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub surface: map::driveways::Surface,
+    pub along_y: bool,
+    /// The lot's level: the sprite lawn, the garage and the parked cars stand on
+    /// this plane, while the drawing map may pull the ground under a lot on a
+    /// hillside down to a lower, sloped one. The paving is drawn on the lot plane.
+    pub level: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KerbCut {
+    /// Per closed edge `0..4` (`0=-y, 1=+x, 2=+y, 3=-x`), optional `(lo, hi, surface)`.
+    pub edges: [Option<(f32, f32, map::driveways::Surface)>; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DrivewayLayer {
+    pub w: i32,
+    pub h: i32,
+    pub tile_idx: Vec<u16>,
+    pub tiles: Vec<DrivewayTile>,
+    pub kerb_idx: Vec<u16>,
+    pub kerbs: Vec<KerbCut>,
+}
+
+impl DrivewayLayer {
+    pub fn build(map: &TileMap, city: &[crate::city::CityObj]) -> Self {
+        let (w, h) = (map.w, map.h);
+        let n = (w.max(0) * h.max(0)) as usize;
+        let mut out = Self {
+            w,
+            h,
+            tile_idx: vec![0; n],
+            tiles: Vec::new(),
+            kerb_idx: vec![0; n],
+            kerbs: Vec::new(),
+        };
+        for o in city {
+            if o.kind != crate::city::ObjKind::House
+                || o.stage != crate::city::Stage::Finished
+                || o.driveway == 0
+            {
+                continue;
+            }
+            let spec = map::driveways::DrivewaySpec::decode(o.driveway);
+            if !spec.has_driveway() {
+                continue;
+            }
+            let Some((mut x0, mut y0, mut x1, mut y1)) =
+                map::driveways::drive_world_rect(o.x, o.y, o.w, o.h, o.front, spec)
+            else {
+                continue;
+            };
+            let along_y = (o.front % 2) == 1;
+            // Extend across a 1-tile verge gap between lot edge and street lane if present.
+            if let Some((mouth_in, face)) =
+                map::driveways::mouth_tile_and_dir(o.x, o.y, o.w, o.h, o.front, spec)
+            {
+                let mx = mouth_in.0 + face.0;
+                let my = mouth_in.1 + face.1;
+                if map.in_bounds(mx, my)
+                    && !map.at(mx, my).kind.is_lane()
+                    && map.in_bounds(mx + face.0, my + face.1)
+                    && map.at(mx + face.0, my + face.1).kind.is_lane()
+                {
+                    if face.0 > 0 {
+                        x1 = (mx + 1) as f32;
+                    } else if face.0 < 0 {
+                        x0 = mx as f32;
+                    } else if face.1 > 0 {
+                        y1 = (my + 1) as f32;
+                    } else if face.1 < 0 {
+                        y0 = my as f32;
+                    }
+                }
+            }
+
+            let tx0 = (x0.floor() as i32).max(0);
+            let ty0 = (y0.floor() as i32).max(0);
+            let tx1 = ((x1 - 1e-4).floor() as i32).min(w - 1);
+            let ty1 = ((y1 - 1e-4).floor() as i32).min(h - 1);
+            let dtile = DrivewayTile { x0, y0, x1, y1, surface: spec.surface, along_y, level: o.level };
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if map.at(tx, ty).kind.is_lane() {
+                        continue;
+                    }
+                    let idx = (ty * w + tx) as usize;
+                    if out.tile_idx[idx] == 0 && out.tiles.len() < u16::MAX as usize - 1 {
+                        out.tiles.push(dtile);
+                        out.tile_idx[idx] = out.tiles.len() as u16;
+                    }
+                }
+            }
+
+            // Stamp dropped-kerb cuts onto adjacent street tile(s).
+            for sy in (o.y - 2).max(0)..=(o.y + o.h + 1).min(h - 1) {
+                for sx in (o.x - 2).max(0)..=(o.x + o.w + 1).min(w - 1) {
+                    if !map.at(sx, sy).kind.is_lane() {
+                        continue;
+                    }
+                    let Some((edge, lo, hi, surf)) = map::driveways::dropped_kerb_for_street_tile(
+                        o.x, o.y, o.w, o.h, o.front, spec, sx, sy,
+                    ) else {
+                        continue;
+                    };
+                    // If there is a 2-tile gap and no lane right next to the lot, check
+                    // whether the tile between the lot and this street tile is a lane.
+                    let (nx, ny) = match edge {
+                        0 => (sx, sy - 1),
+                        1 => (sx + 1, sy),
+                        2 => (sx, sy + 1),
+                        _ => (sx - 1, sy),
+                    };
+                    if map.in_bounds(nx, ny) && map.at(nx, ny).kind.is_lane() {
+                        continue;
+                    }
+                    let idx = (sy * w + sx) as usize;
+                    if out.kerb_idx[idx] == 0 {
+                        if out.kerbs.len() >= u16::MAX as usize - 1 {
+                            continue;
+                        }
+                        out.kerbs.push(KerbCut::default());
+                        out.kerb_idx[idx] = out.kerbs.len() as u16;
+                    }
+                    let k = out.kerb_idx[idx] as usize - 1;
+                    out.kerbs[k].edges[edge] = Some((lo, hi, surf));
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn tile(&self, x: i32, y: i32) -> Option<&DrivewayTile> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        let i = self.tile_idx[(y * self.w + x) as usize];
+        if i == 0 { None } else { self.tiles.get(i as usize - 1) }
+    }
+
+    #[inline]
+    pub fn kerb(&self, x: i32, y: i32) -> Option<&KerbCut> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        let i = self.kerb_idx[(y * self.w + x) as usize];
+        if i == 0 { None } else { self.kerbs.get(i as usize - 1) }
+    }
+
+    pub fn contains_point(&self, fx: f32, fy: f32) -> bool {
+        let (tx, ty) = (fx.floor() as i32, fy.floor() as i32);
+        let Some(t) = self.tile(tx, ty) else {
+            return false;
+        };
+        fx >= t.x0 - 0.08 && fx <= t.x1 + 0.08 && fy >= t.y0 - 0.08 && fy <= t.y1 + 0.08
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tile(
     fb: &mut Framebuffer,
@@ -2519,6 +3559,7 @@ pub fn draw_tile(
     plots: &[u16],
     claims: &[u8],
     derived: &[Option<Prop>],
+    driveways: &DrivewayLayer,
 ) {
     let t0 = map.at(x, y);
     // B80: a pasture, an orchard and a vineyard are grass with a fence and
@@ -2531,10 +3572,14 @@ pub fn draw_tile(
     // B76 r2: a cleared lane keeps much less of its snow (and its kerb keeps a
     // heap of what was pushed aside).
     let clear_here = cleared.at(x, y);
+    let wx_orig = wx;
     let wx_local;
     let wx = if clear_here > 0.01 && t.kind.is_lane() {
         wx_local = WeatherLook {
             snow_cover: wx.snow_cover * (1.0 - 0.92 * clear_here),
+            // the gritters' salt takes the glaze and the slush too
+            glaze: wx.glaze * (1.0 - 0.85 * clear_here),
+            slush: wx.slush * (1.0 - 0.6 * clear_here),
             ..*wx
         };
         &wx_local
@@ -2556,9 +3601,10 @@ pub fn draw_tile(
     // height (smooth slopes); `soft` is zero everywhere else.
     let dz = map.soft_dz(x, y);
     let lv = |c: &[u8; 4], d: [i8; 4]| -> [f32; 4] {
-        [0, 1, 2, 3].map(|i| c[i] as f32 + d[i] as f32 / crate::iso::HEIGHT_UNIT as f32)
+        [0, 1, 2, 3].map(|i| c[i] as f32 + d[i] as f32 / crate::iso::height_unit() as f32)
     };
     let p = cam.corners(x, y, lv(&t.corner, dz));
+    probe_tile(x, y, &t, dz, &p);
     // --- the two visible faces (x = x+1 and y = y+1) ---------------------
     for dir in [Dir::PosX, Dir::PosY] {
         let (dx, dy) = dir.delta();
@@ -2588,6 +3634,8 @@ pub fn draw_tile(
             // in our own material — which is what such a step looks like.
             let taller = nb.corner[theirs[0]] > t.corner[mine[0]]
                 || nb.corner[theirs[1]] > t.corner[mine[1]];
+            let edge = if dir == Dir::PosX { 0 } else { 1 };
+            let works = map::edge_works(t.aux, edge).max(map::edge_works(nb.aux, edge ^ 2));
             if taller {
                 // How far up the neighbour stands above us: a one-level step is
                 // a cut bank, a deeper one is a cliff face and takes strata.
@@ -2601,6 +3649,7 @@ pub fn draw_tile(
                     p[mine[1]],
                     step,
                     &t,
+                    works,
                     x,
                     y,
                     look,
@@ -2667,18 +3716,31 @@ pub fn draw_tile(
     let soft_lit = if soft_kind(t.kind) { map.soft_lit(x, y) } else { None };
     if let Some(lit) = soft_lit {
         // The ramp steps are worked out on first use: a tile touches two or three.
-        let mut ramp: [Option<Color>; 7] = [None; 7];
-        let mut step = |i: usize| -> Color {
-            *ramp[i].get_or_insert_with(|| {
+        // B138d r5: side 0 = host ground, 1 = neighbour ground, 2 = the tile mix.
+        let pair_h = Pair { host: g.host, near: None };
+        let pair_n = Pair { host: g.near.unwrap_or(g.host), near: None };
+        let mut ramp: [[Option<Color>; 7]; 3] = [[None; 7]; 3];
+        let mut step = |i: usize, side: usize| -> Color {
+            *ramp[side][i].get_or_insert_with(|| {
+                let gp = match side {
+                    0 => &pair_h,
+                    1 => &pair_n,
+                    _ => g,
+                };
                 weatherise(
                     weather_ground(
-                        seasonise(g.ground(map, x, y, t.kind, i), &t, season, look.season),
+                        seasonise(gp.ground(map, x, y, t.kind, i), &t, season, look.season),
                         &t, wx, x, y, map,
                     ),
-                    &t, wx,
+                    &t, wx, x, y,
                 )
             })
         };
+        // B187: bare rock and scree keep the land that owns the tile (`g`'s mix, which
+        // is one land or the other outright). Picked per pixel by the seam, a rock
+        // tile in the neighbour's tongue turned the host's slate grey wherever the
+        // back-row retreat (or the wander) said "host": grey patches in the sand.
+        let seam = if matches!(t.kind, Kind::Rock | Kind::Scree) { None } else { Seam::of(map, g, x, y, land_y) };
         // What the edge bands (shore, ground borders) take as "light": the smooth
         // value without the tint and patch noise they add back themselves.
         let own = if edges.shore || edges.material {
@@ -2698,7 +3760,7 @@ pub fn draw_tile(
         let i_flat = idx_flat.floor().clamp(0.0, 6.0) as usize;
         let frac_flat = (idx_flat - idx_flat.floor()).clamp(0.0, 1.0);
         let (lo_flat, hi_flat) = if flat {
-            (step(i_flat), step((i_flat + 1).min(6)))
+            (step(i_flat, 2), step((i_flat + 1).min(6), 2))
         } else {
             (Color::default(), Color::default())
         };
@@ -2706,8 +3768,13 @@ pub fn draw_tile(
             if flat {
                 let light = l_flat - own;
                 tex::diamond_tri_px(fb, &p, tri, |px, py, u, v| {
-                    let base = if i_flat < 6 && bayer4(px, py) < frac_flat { hi_flat } else { lo_flat };
-                    top_texture(map, x, y, &t, base, px, py, u, v, field, look, light, edges)
+                    let base = match seam.as_ref().map(|s| s.side(px, py, u, v)) {
+                        Some(sd) => {
+                            if i_flat < 6 && bayer4(px, py) < frac_flat { step((i_flat + 1).min(6), sd) } else { step(i_flat, sd) }
+                        }
+                        None => if i_flat < 6 && bayer4(px, py) < frac_flat { hi_flat } else { lo_flat },
+                    };
+                    top_texture(map, x, y, &t, base, px, py, u, v, field, look, wx, season, light, edges)
                 });
                 continue;
             }
@@ -2716,8 +3783,9 @@ pub fn draw_tile(
                 let idx = 3.0 + (l - 0.54) * 4.6;
                 let i = idx.floor().clamp(0.0, 6.0) as usize;
                 let frac = (idx - idx.floor()).clamp(0.0, 1.0);
-                let base = if i < 6 && bayer4(px, py) < frac { step(i + 1) } else { step(i) };
-                top_texture(map, x, y, &t, base, px, py, u, v, field, look, l - own, edges)
+                let sd = seam.as_ref().map_or(2, |s| s.side(px, py, u, v));
+                let base = if i < 6 && bayer4(px, py) < frac { step(i + 1, sd) } else { step(i, sd) };
+                top_texture(map, x, y, &t, base, px, py, u, v, field, look, wx, season, l - own, edges)
             });
         }
     } else {
@@ -2731,12 +3799,12 @@ pub fn draw_tile(
         let light = triangle_light(t.corner, tri);
         if frac <= 0.0 || lo == hi {
             tex::diamond_tri_px(fb, &p, tri, |px, py, u, v| {
-                top_texture(map, x, y, &t, lo, px, py, u, v, field, look, light, edges)
+                top_texture(map, x, y, &t, lo, px, py, u, v, field, look, wx, season, light, edges)
             });
         } else {
             tex::diamond_tri_px(fb, &p, tri, |px, py, u, v| {
                 let base = if bayer4(px, py) < frac { hi } else { lo };
-                top_texture(map, x, y, &t, base, px, py, u, v, field, look, light, edges)
+                top_texture(map, x, y, &t, base, px, py, u, v, field, look, wx, season, light, edges)
             });
         }
     }
@@ -2753,6 +3821,15 @@ pub fn draw_tile(
         draw_wear(map, x, y, &p, fb, look);
     }
 
+    // --- B173: family-home driveway strip & pad on the lot ground (after wear, so a desire path never paints over it) --
+    if let Some(dt) = driveways.tile(x, y) {
+        let prev_solid = fb.solid;
+        fb.solid = crate::framebuffer::TAG_BUILT;
+        let plane = cam.corners(x, y, [dt.level as f32; 4]);
+        draw_driveway_tile(fb, map, x, y, &plane, dt, wx);
+        fb.solid = prev_solid;
+    }
+
     // --- details ----------------------------------------------------------
     match t.kind {
         Kind::Water => {
@@ -2764,15 +3841,17 @@ pub fn draw_tile(
             // B83: the street's own anatomy — kerb, pavement or verge, and one
             // paved area at a junction. No outline on the tile boundary: that
             // line drew the grid, not the street.
-            draw_street_edges(fb, map, x, y, &p, g, wx, season, plots);
+            draw_street_edges(fb, map, x, y, &p, g, wx_orig, season, plots, driveways.kerb(x, y));
             // B83: a street that ends in open ground turns in a circle rather
             // than stopping dead. One that ends at a lot's front ends in a drive
             // (the kerb opens there, see `draw_street_edges`).
             if crate::street::lane_degree(map, x, y) == 1 && !plot_within(plots, map, x, y, 3) {
-                draw_turnaround(fb, cam, map, x, y);
+                draw_turnaround(fb, cam, map, x, y, wx);
             }
-            draw_manhole(fb, cam, map, x, y);
-            draw_drain(fb, cam, map, x, y);
+            if wx.snow_cover <= 0.45 {
+                draw_manhole(fb, cam, map, x, y);
+                draw_drain(fb, cam, map, x, y);
+            }
         }
         Kind::Dirt | Kind::Gravel => {
             // B83: an unpaved lane is two worn ruts with a grassy crown, not a
@@ -2783,13 +3862,27 @@ pub fn draw_tile(
         _ => {}
     }
     if let Some(f) = &farm {
-        crate::farmland::draw_edges(fb, map, x, y, &p, f, look, season.bareness, wx.snow_cover);
+        crate::farmland::draw_edges(fb, map, x, y, &p, f, look, season.bareness, wx.roof_cover());
         crate::farmland::draw_stand(fb, map, x, y, &p, f, look);
     }
+
+    // --- D140: the pack you can see ----------------------------------------
+    // A snow edge standing at its own depth along every border between soft
+    // ground and something built (a lawn meets the pavement at an ankle or a
+    // knee), and the ploughed heap banked up along the kerb it was pushed to.
+    draw_snow_edges(fb, map, x, y, &p, &t, &t0, wx, cleared);
 
     // --- B76: autumn litter along the kerb and on the pavement --------------
     if season.litter > 0.10 {
         draw_litter(fb, map, x, y, &p, season);
+    }
+    // --- B207: blossom petals on the path and drifting on the water ---------
+    if season.petals > 0.10 {
+        draw_petals(fb, map, x, y, &p, season, derived);
+    }
+    // --- B207 stage 2: a trodden track down the snowy pavement --------------
+    if wx.snow_cover > 0.30 && t.kind == Kind::Sidewalk {
+        draw_trodden(fb, map, x, y, &p, wx);
     }
 
     // --- street lamp at night (B16 item 2) --------------------------------
@@ -2801,7 +3894,7 @@ pub fn draw_tile(
     // A prop stands up out of the ground: never dissolved by the horizon haze,
     // and it may rise past the horizon (a back-row canopy).
     fb.solid = crate::framebuffer::TAG_PROP;
-    draw_prop(fb, cam, map, x, y, land_y, season, wx.snow_cover, look, claims, derived);
+    draw_prop(fb, cam, map, x, y, land_y, season, wx.roof_cover(), look, claims, derived);
     // B36: a lit garland over the street trees on a decorated day.
     // Only street trees: a tree with a road or paved tile beside it (not every tree in the woods, B42).
     let street_tree = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
@@ -2821,6 +3914,16 @@ pub fn draw_tile(
             (x as u32) << 8 ^ y as u32,
         );
     }
+    // B105: the prop pass left the buffer tagging everything [`TAG_PROP`]. What
+    // the tile item draws after this (the highway's lane markings, the kerb
+    // lines, a lamp, the wires up a pole) is the *work surface* again, not a
+    // canopy: without this the highway's paint stayed out of the horizon mask
+    // and its dashes were drawn over the far ridges into the sky.
+    fb.solid = if t.kind.is_work_surface() {
+        crate::framebuffer::TAG_BUILT
+    } else {
+        0
+    };
 }
 
 /// A vertical face between this tile's edge and the neighbour's, drawn in earth
@@ -2861,8 +3964,14 @@ fn draw_face(
         return;
     }
     if works == 1 {
-        let base = palette::shade(look.grass[2], 0.95);
-        tex::quad_px(fb, top_a, top_b, a, b, |px, py, _u, _v| grass_px(base, px, py));
+        let in_snow = look.biome == map::Biome::Tundra;
+        if in_snow {
+            let base = look.earth[2];
+            tex::quad_px(fb, top_a, top_b, a, b, |px, py, _u, _v| grain(base, px, py, 0xc2));
+        } else {
+            let base = palette::shade(look.grass[2], 0.95);
+            tex::quad_px(fb, top_a, top_b, a, b, |px, py, _u, _v| grass_px(base, px, py));
+        }
         return;
     }
     let (base, light) = if t.is_water() {
@@ -2937,7 +4046,7 @@ fn draw_rock_facets(
         let cx = p[0].0 + (p[1].0 - p[0].0) * (0.25 + 0.5 * h);
         let cy = p[0].1 + (p[3].1 - p[0].1) * (0.30 + 0.4 * h);
         let ang = (h * 12.0).fract() * std::f32::consts::TAU;
-        let len = (4.0 + 7.0 * (1.0 - h)) * S as f32 * 0.5;
+        let len = (4.0 + 7.0 * (1.0 - h)) * dd() as f32 * 0.5;
         // B58b item 3: cracks stay inside their own tile.
         let (ex, ey) = (cx + ang.cos() * len, cy + ang.sin() * len * 0.5);
         if in_tile_quad(p, cx, cy) && in_tile_quad(p, ex, ey) {
@@ -2955,8 +4064,8 @@ fn draw_rock_facets(
         let cx = p[0].0 + (p[1].0 - p[0].0) * (0.55 + 0.3 * (h * 3.0).fract());
         let cy = p[0].1 + (p[3].1 - p[0].1) * (0.55 + 0.3 * (h * 7.0).fract());
         fb.line(
-            (cx - 3.0 * S as f32, cy + 1.0),
-            (cx + 2.0 * S as f32, cy - 1.0),
+            (cx - 3.0 * dd() as f32, cy + 1.0),
+            (cx + 2.0 * dd() as f32, cy - 1.0),
             palette::shade(palette::shade(look.rock[0], 0.62), 1.35),
         );
     }
@@ -2988,8 +4097,8 @@ fn draw_water_edges(
         );
         // A pale shallow-water band just inside the bank.
         fb.line(
-            (p[a].0, p[a].1 + inset * 2.0 * S as f32),
-            (p[b].0, p[b].1 + inset * 2.0 * S as f32),
+            (p[a].0, p[a].1 + inset * 2.0 * dd() as f32),
+            (p[b].0, p[b].1 + inset * 2.0 * dd() as f32),
             palette::mix(look.water_bank, look.rapids, 0.22),
         );
     }
@@ -3049,10 +4158,10 @@ fn draw_wear(map: &TileMap, x: i32, y: i32, p: &[Pt; 4], fb: &mut Framebuffer, l
         map::WearStage::Trampled => {
             // Flattened, paler grass: a ragged patch in the middle.
             let c = look.trampled;
-            let r = 3 * S;
+            let r = 3 * dd();
             for dy in -r..=r {
-                for dx in -(r + S)..=(r + S) {
-                    if dx * dx + dy * dy * 2 <= (r * r) + S * S {
+                for dx in -(r + dd())..=(r + dd()) {
+                    if dx * dx + dy * dy * 2 <= (r * r) + dd() * dd() {
                         if tex::hash2(cx as i32 + dx, cy as i32 + dy, 0xd1) > 0.22 {
                             fb.put(cx as i32 + dx, cy as i32 + dy, c);
                         }
@@ -3066,11 +4175,11 @@ fn draw_wear(map: &TileMap, x: i32, y: i32, p: &[Pt; 4], fb: &mut Framebuffer, l
             // up at its ends, in a mix of the ground's own colour. Drawn as
             // solid parallel bars it read as loose planks lying on the lawn.
             let (w, col, strength) = if stage == map::WearStage::CartTrack {
-                (3 * S, look.cart_track, 0.72)
+                (3 * dd(), look.cart_track, 0.72)
             } else {
                 // B40: a trodden path has to read at 1× — one 2-px strand read
                 // as a scratch across the meadow.
-                (3 * S, look.footpath, 0.72)
+                (3 * dd(), look.footpath, 0.72)
             };
             let ground = palette::ramp(map.at(x, y).kind)[3];
             // Direction from the worn neighbours (a diagonal path in tile space
@@ -3097,7 +4206,7 @@ fn draw_wear(map: &TileMap, x: i32, y: i32, p: &[Pt; 4], fb: &mut Framebuffer, l
             let l = (dx * dx + dy * dy).sqrt().max(1.0);
             let (ux, uy) = ((dx - dy) / l, (dx + dy) / l * 0.5);
             let perp = eye_perp(ux, uy);
-            let half = 9.0 * S as f32;
+            let half = 9.0 * dd() as f32;
             let salt = ((x as u32) << 8) ^ (y as u32) ^ 0xd4;
             for k in 0..w {
                 // The band's *width* comes from the strand spacing (B40): at
@@ -3231,6 +4340,95 @@ fn plot_within(plots: &[u16], map: &TileMap, x: i32, y: i32, r: i32) -> bool {
 /// [`tex::diamond_tri_px`] hands out, so a band follows the diamond exactly and
 /// never leaks onto the tile behind (a screen-space quad did: it tore into a
 /// sawtooth along every street).
+/// B173: driveway surface colour (concrete with expansion joints or biome-toned gravel).
+#[inline]
+fn driveway_px(
+    surf: map::driveways::Surface,
+    biome: map::Biome,
+    along_pos: f32,
+    across_frac: f32,
+    px: i32,
+    py: i32,
+    wx: &WeatherLook,
+) -> Color {
+    use map::driveways::Surface;
+    let base = match surf {
+        Surface::Concrete => {
+            let c = palette::rgb(0xd2, 0xce, 0xc2);
+            let c = grain(c, px, py, 0xd4);
+            let joint = (along_pos * 2.5).fract() < 0.06;
+            let edge = !(0.06..=0.94).contains(&across_frac);
+            if joint {
+                palette::shade(c, 0.80)
+            } else if edge {
+                palette::shade(c, 0.82)
+            } else {
+                c
+            }
+        }
+        Surface::Gravel => {
+            let base = match biome {
+                map::Biome::Desert | map::Biome::Savanna => palette::rgb(0xd2, 0xbe, 0x98),
+                map::Biome::Tundra | map::Biome::Alpine => palette::rgb(0x98, 0x9c, 0xa2),
+                _ => palette::rgb(0xac, 0xa4, 0x94),
+            };
+            let h = tex::hash2(px, py, 0xd9);
+            let h2 = tex::hash2(px / 2, py / 2, 0xda);
+            let mut c = palette::jitter(base, h2, 0.12);
+            if h > 0.84 {
+                c = palette::shade(c, 1.09);
+            } else if h < 0.16 {
+                c = palette::shade(c, 0.88);
+            }
+            if !(0.06..=0.94).contains(&across_frac) {
+                c = palette::shade(c, 0.80);
+            }
+            c
+        }
+        Surface::None => return palette::TRANSPARENT,
+    };
+    let mut out = base;
+    if wx.wet > 0.01 {
+        out = palette::mix(out, palette::rgb(0x52, 0x56, 0x5c), 0.38 * wx.wet);
+    }
+    if wx.snow_cover > 0.01 {
+        // Light snow dusting, with subtle dark tire ruts so the driveway still reads in winter.
+        let rut = (across_frac - 0.30).abs() < 0.08 || (across_frac - 0.70).abs() < 0.08;
+        let lay = if rut && wx.snow_cover > 0.2 { 0.30 * wx.snow_cover } else { 0.58 * wx.snow_cover };
+        out = palette::mix(out, palette::rgb(0xf0, 0xf6, 0xfb), lay.min(0.90));
+    }
+    out
+}
+
+fn draw_driveway_tile(
+    fb: &mut Framebuffer,
+    map: &TileMap,
+    x: i32,
+    y: i32,
+    p: &[Pt; 4],
+    dt: &DrivewayTile,
+    wx: &WeatherLook,
+) {
+    let t = map.at(x, y);
+    let dw = (dt.x1 - dt.x0).max(0.05);
+    let dh = (dt.y1 - dt.y0).max(0.05);
+    for tri in triangles(t.diagonal()) {
+        tex::diamond_tri_px(fb, p, tri, |px, py, u, v| {
+            let wx_p = x as f32 + u;
+            let wy_p = y as f32 + v;
+            if wx_p < dt.x0 || wx_p > dt.x1 || wy_p < dt.y0 || wy_p > dt.y1 {
+                return palette::TRANSPARENT;
+            }
+            let (along, across) = if dt.along_y {
+                (wy_p, (wx_p - dt.x0) / dw)
+            } else {
+                (wx_p, (wy_p - dt.y0) / dh)
+            };
+            driveway_px(dt.surface, map.biome, along, across, px, py, wx)
+        });
+    }
+}
+
 fn draw_street_edges(
     fb: &mut Framebuffer,
     map: &TileMap,
@@ -3241,6 +4439,7 @@ fn draw_street_edges(
     wx: &WeatherLook,
     season: &SeasonLook,
     plots: &[u16],
+    kerb_cut: Option<&KerbCut>,
 ) {
     let t = map.at(x, y);
     let arms = junction_arms(map, x, y);
@@ -3267,9 +4466,9 @@ fn draw_street_edges(
             }
         }
     }
-    // A junction corner between two mouths gets a rounded pavement wedge.
+    // A junction corner between two mouths gets a rounded pavement wedge; so does the inside corner of a bend (B98: the kerb a walker follows round it).
     let mut wedge = [false; 4];
-    if arms >= 3 {
+    if arms >= 2 {
         for (c, w) in wedge.iter_mut().enumerate() {
             let e_in = (c + 3) % 4;
             *w = !closed[e_in] && !closed[c];
@@ -3277,17 +4476,34 @@ fn draw_street_edges(
     }
     // Sizes in tile units: one tile is 32 px across the screen vertically.
     const T: f32 = 1.0 / 32.0;
-    let band = (if town { 8.0 } else { 5.0 }) * T;
+    // D150: the pavement is narrow so the carriageway (one tile, two lanes) is wide
+    // enough for the product view's bigger cars to pass: 0.70 of the tile in
+    // town, 0.78 with a verge (it was 0.42 and 0.58).
+    let band = (if town { 3.6 } else { 2.6 }) * T;
     let kerb = 1.2 * T;
     let wedge_r = 5.5 * T;
     // The verge is the land the street runs through, a little worn at the kerb.
-    let verge_base = seasonise(
-        weatherise(g.ground(map, x, y, Kind::Grass, 3), &Tile { kind: Kind::Grass, ..t }, wx),
-        &Tile { kind: Kind::Grass, ..t },
-        season,
-        g.at(map, x, y).season,
+    let grass_t = Tile { kind: Kind::Grass, ..t };
+    let verge_base = weatherise(
+        seasonise(g.ground(map, x, y, Kind::Grass, 3), &grass_t, season, g.at(map, x, y).season),
+        &grass_t,
+        wx,
+        x,
+        y,
     );
-    let verge_worn = palette::mix(verge_base, pal::DIRT[3], 0.45);
+    let verge_worn = weatherise(
+        palette::mix(
+            seasonise(g.ground(map, x, y, Kind::Grass, 3), &grass_t, season, g.at(map, x, y).season),
+            pal::DIRT[3],
+            0.45,
+        ),
+        &grass_t,
+        wx,
+        x,
+        y,
+    );
+    let paving_base = weatherise(PAVING, &Tile { kind: Kind::Sidewalk, ..t }, wx, x, y);
+    let kerb_top = weatherise(KERB_TOP, &Tile { kind: Kind::Sidewalk, ..t }, wx, x, y);
     let asphalt = CARRIAGEWAY;
     let salt = ((x as u32) << 8) ^ (y as u32);
     let diagonal = t.diagonal();
@@ -3323,10 +4539,31 @@ fn draw_street_edges(
                 return palette::TRANSPARENT;
             }
             // The kerb: lit stone at the carriageway boundary, its shadow on the
-            // asphalt inside it.
+            // asphalt inside it. B173: dropped kerb & driveway apron where a
+            // family-home driveway meets the street edge.
             let edge_d = if paved_corner { wd - wedge_r } else { d - band };
+            if !paved_corner {
+                if let Some((lo, hi, surf)) = kerb_cut.and_then(|kc| kc.edges[which]) {
+                    let along_t = match which {
+                        0 | 2 => u,
+                        _ => v,
+                    };
+                    if along_t >= lo && along_t <= hi {
+                        let span = (hi - lo).max(0.05);
+                        let wing = (along_t - lo) < 0.045 || (hi - along_t) < 0.045;
+                        if wing && edge_d > -kerb && edge_d < kerb * 0.6 {
+                            return palette::shade(KERB_TOP, 0.90);
+                        }
+                        if edge_d >= 0.0 && edge_d < kerb * 0.45 {
+                            return palette::shade(asphalt, 0.86);
+                        }
+                        let c = driveway_px(surf, map.biome, d, (along_t - lo) / span, px, py, wx);
+                        return c;
+                    }
+                }
+            }
             if edge_d < 0.0 && edge_d > -kerb {
-                return if town || paved_corner { KERB_TOP } else { palette::shade(PAVING, 0.86) };
+                return if town || paved_corner { kerb_top } else { palette::shade(paving_base, 0.86) };
             }
             if edge_d >= 0.0 && edge_d < kerb {
                 return if town { KERB_SHADOW } else { palette::shade(asphalt, 0.80) };
@@ -3345,7 +4582,7 @@ fn draw_street_edges(
                     _ => u * 5.5,
                 };
                 let slab = along.floor() as i32;
-                let c = palette::jitter(PAVING, tex::hash2(slab, (x + y) & 7, 0xc9), 0.05);
+                let c = palette::jitter(paving_base, tex::hash2(slab, (x + y) & 7, 0xc9), 0.05);
                 let c = grain(c, px, py, 0xca);
                 if along.fract() < 0.10 {
                     palette::shade(c, 0.87)
@@ -3368,16 +4605,140 @@ fn draw_street_edges(
 }
 
 /// B83: the turning circle at the end of a cul-de-sac.
-fn draw_turnaround(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i32) {
+fn draw_turnaround(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i32, wx: &WeatherLook) {
+    let t = map.at(x, y);
     let z = level_px(map.surface_level_at(x as f32 + 0.5, y as f32 + 0.5));
     let (cx, cy) = cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
     let (rx, ry) = (19.0f32, 9.5f32);
+    let road_c = weatherise(CARRIAGEWAY, &t, wx, x, y);
+    let kerb_c = weatherise(PAVING, &Tile { kind: Kind::Sidewalk, ..t }, wx, x, y);
     // The apron: asphalt with the kerb ring round it.
     tex::ellipse(fb, cx, cy + 1.0, rx + 2.0, ry + 1.2, KERB_SHADOW);
-    tex::ellipse(fb, cx, cy, rx + 1.2, ry + 0.8, palette::shade(PAVING, 1.05));
+    tex::ellipse(fb, cx, cy, rx + 1.2, ry + 0.8, palette::shade(kerb_c, 1.05));
     tex::ellipse_px(fb, cx, cy, rx, ry, |px, py, _t| {
-        grain(CARRIAGEWAY, px, py, 0x3c)
+        grain(road_c, px, py, 0x3c)
     });
+}
+
+/// D140: the pack you can see.
+///
+/// * A **standing edge**: soft ground that meets something built holds the
+///   fallen snow at its own depth — a 7.6 cm lawn edge stands 1 px, 30 cm
+///   stands 3 px against an 18 px person. Drawn on the two edges the camera
+///   actually sees, on the soft side, the height of `depth_cm`.
+/// * A **ploughed heap**: what the winter service pushed off a cleared lane
+///   banks up along the kerb, taller as the depth grows, a dirty grey once it
+///   has been there a while.
+fn draw_snow_edges(
+    fb: &mut Framebuffer,
+    map: &TileMap,
+    x: i32,
+    y: i32,
+    p: &[Pt; 4],
+    t: &Tile,
+    t0: &Tile,
+    wx: &WeatherLook,
+    cleared: &Cleared,
+) {
+    // The two edges whose neighbour is drawn *earlier* than this tile (the
+    // camera-facing backs: up and left). Whatever the band paints there stays,
+    // because the neighbour has already finished painting.
+    const E: [(usize, usize, i32, i32); 2] = [(0, 1, 0, -1), (3, 0, -1, 0)];
+
+    let soft = matches!(
+        t.kind,
+        Kind::Grass | Kind::Meadow | Kind::Upland | Kind::DryGrass
+    );
+    let nb_soft = |dx: i32, dy: i32| -> bool {
+        let n = map.at(x + dx, y + dy);
+        !n.is_water()
+            && matches!(
+                n.kind,
+                Kind::Grass | Kind::Meadow | Kind::Upland | Kind::DryGrass
+            )
+    };
+
+    // ---- the standing edge between soft ground and something built ----
+    // Drawn by the tile that owns the line on screen (the later one), so the
+    // column climbs over the soft ground behind it and reads as a bank: 3 in
+    // is about a pixel against an 18 px person. Both orders: a road under a
+    // lawn draws it, and so does a lawn under a road.
+    if !t.is_water() && wx.depth_cm >= 2.0 {
+        for (a, b, dx, dy) in E {
+            let ns = nb_soft(dx, dy);
+            if ns == soft {
+                continue;
+            }
+            let dpx = (wx.depth_px().round() as i32).clamp(1, 9);
+            let snow = crate::snow::snow_colour();
+            for k in 0..dpx {
+                // The brightest line is the top of the bank; the foot picks up
+                // a little grit off the road.
+                let col = if k == 0 {
+                    snow
+                } else {
+                    palette::mix(palette::shade(snow, 0.94), palette::rgb(0x8e, 0x92, 0x90), 0.06 + 0.16 * k as f32 / dpx as f32)
+                };
+                fb.line(
+                    (p[a].0, p[a].1 - k as f32),
+                    (p[b].0, p[b].1 - k as f32),
+                    col,
+                );
+            }
+        }
+    }
+
+    // ---- the ploughed heap along the kerb ----
+    // `plough_tiles` marks the tile the heap sits on (the lane's neighbour),
+    // never past one pass: 0 < level < 2 here means "heap, not cleared road".
+    // The bank is drawn next to the cleared lane, on the lane: either by the
+    // lane itself (its heap marker is behind it) or by the marker (its lane is
+    // behind it) — whichever is drawn later owns the line.
+    let heap_here = !t0.kind.is_lane()
+        && !t0.is_water()
+        && cleared.0.get(&(x, y)).copied().unwrap_or(0) == 1;
+    let as_lane = t0.kind.is_lane() && cleared.at(x, y) > 0.01;
+    if (heap_here || as_lane) && wx.depth_cm >= 3.0 {
+        for (a, b, dx, dy) in E {
+            let n = map.at(x + dx, y + dy);
+            let nb_lane = n.kind.is_lane() && cleared.at(x + dx, y + dy) > 0.01;
+            let matches = if as_lane {
+                heap_here_of(map, x + dx, y + dy, cleared)
+            } else {
+                nb_lane
+            };
+            if !matches {
+                continue;
+            }
+            let dpx = ((wx.depth_px() * 1.5).round() as i32).clamp(1, 10);
+            let snow = crate::snow::snow_colour();
+            for k in 0..dpx {
+                // The bank rises off the kerb line, dirtier than fresh snow
+                // and dirtier still at the foot; a dirty grey once the melt
+                // went through it (the bank outlasts the cleared roads).
+                let foot = 0.18 * k as f32 / dpx as f32;
+                let col = palette::mix(
+                    snow,
+                    palette::rgb(0x8e, 0x92, 0x90),
+                    (0.20 + foot + 0.18 * wx.slush).min(0.55),
+                );
+                let off = if as_lane { k as f32 } else { -(k as f32) };
+                fb.line((p[a].0, p[a].1 + off), (p[b].0, p[b].1 + off), col);
+            }
+            if as_lane {
+                // The kerb's own lip stays visible under the bank.
+                fb.line(p[a], p[b], palette::shade(pal::SIDEWALK[1], 0.86));
+            }
+        }
+    }
+}
+
+/// Is that tile one of the plough's heap markers (a non-lane at level 1)?
+fn heap_here_of(map: &TileMap, x: i32, y: i32, cleared: &Cleared) -> bool {
+    let t = map.at(x, y);
+    !t.kind.is_lane()
+        && !t.is_water()
+        && cleared.0.get(&(x, y)).copied().unwrap_or(0) == 1
 }
 
 /// The kerb on a standalone sidewalk tile: a lit outer edge and a shadow.
@@ -3460,13 +4821,13 @@ fn draw_lamp(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[Pt; 4], g
         (p[3].0, p[3].1)
     };
     let (px, py) = (px as i32, py as i32);
-    let post = 8 * S;
+    let post = 8 * dd();
     // A 2-px post with a lit edge.
-    fb.fill_rect(px, py - post, S, post, pal::OUTLINE);
+    fb.fill_rect(px, py - post, dd(), post, pal::OUTLINE);
     fb.fill_rect(px + 1, py - post, 1, post, palette::shade(pal::OUTLINE, 2.2));
     // An arm reaching over the carriageway.
     let dir = if along_x { -1 } else { -1 };
-    let arm = 3 * S;
+    let arm = 3 * dd();
     fb.line(
         (px as f32 + 1.0, py as f32 - post as f32),
         (px as f32 + 1.0 + (arm * dir) as f32, py as f32 - post as f32),
@@ -3474,13 +4835,13 @@ fn draw_lamp(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[Pt; 4], g
     );
     let hx = px + 1 + arm * dir;
     // Lamp head.
-    fb.fill_rect(hx - S / 2, py - post - 1, 2 * S, S, pal::LAMP_GLOW);
+    fb.fill_rect(hx - dd() / 2, py - post - 1, 2 * dd(), dd(), pal::LAMP_GLOW);
     fb.put_blended(hx, py - post - 2, pal::LAMP_GLOW, 0.8);
     // Warm pool on the road, fading with distance from the head.
     let strength = ((glow - 0.45) / 0.55).clamp(0.0, 1.0);
     // B36b: a real pool of light on the road, not a smudge.
-    let rad = 9 * S;
-    for dy in 0..(5 * S) {
+    let rad = 9 * dd();
+    for dy in 0..(5 * dd()) {
         for dx in -rad..=rad {
             let d = ((dx * dx) as f32 + (dy * 3) as f32).sqrt();
             let a = (1.0 - d / (rad as f32 + 2.0)).clamp(0.0, 1.0) * 0.80 * strength;
@@ -3543,8 +4904,8 @@ fn draw_manhole(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i3
     let z = level_px(map.surface_level_at(fx, fy));
     let (sx, sy) = cam.project(fx, fy, z);
     // An iso circle is a 2:1 ellipse.
-    tex::ellipse(fb, sx, sy, 3.0 * S as f32, 1.5 * S as f32, palette::shade(pal::ROAD[1], 0.62));
-    tex::ellipse(fb, sx, sy - 0.5, 2.0 * S as f32, 1.0 * S as f32, palette::shade(pal::ROAD[1], 0.78));
+    tex::ellipse(fb, sx, sy, 3.0 * dd() as f32, 1.5 * dd() as f32, palette::shade(pal::ROAD[1], 0.62));
+    tex::ellipse(fb, sx, sy - 0.5, 2.0 * dd() as f32, 1.0 * dd() as f32, palette::shade(pal::ROAD[1], 0.78));
     // Two slots and a highlight on the rim.
     fb.put(sx as i32, sy as i32, palette::shade(pal::ROAD[1], 0.55));
     fb.put(sx as i32 + 1, sy as i32, palette::shade(pal::ROAD[1], 0.55));
@@ -3614,6 +4975,15 @@ fn draw_prop(
     if cy < land_y - 6 {
         return;
     }
+    // B197: on a small screen the ground under the land line is dissolved into the
+    // air, so a bench, a stall or a lamp rooted there floats over the sky (trees
+    // have the same rule, B192). The product view keeps the line above.
+    if fb.h.saturating_sub(land_y.max(0) as usize) < 1000
+        && cy < crate::scene::tree_floor(land_y.max(0) as usize, fb.h)
+        && !matches!(map.at(x, y).prop, Prop::Tree { .. })
+    {
+        return;
+    }
     // The prop this tile draws: the stored one, else the derived garden/street
     // tree the planting pass put here (B74: the sim's map is left alone, so a
     // garden tree never reaches a save).
@@ -3630,7 +5000,23 @@ fn draw_prop(
             .flatten()
             .unwrap_or(Prop::None)
     };
+    // B251 stage 4: a burn scar's edge crosses the tile lines; the ground of
+    // a tile beside one (or under a charred snag) takes its share of the black.
+    if !matches!(prop, Prop::Burnt(_)) && matches!(t.kind, Kind::Grass | Kind::Meadow | Kind::Upland | Kind::DryGrass | Kind::Dirt | Kind::Sand | Kind::Scree) {
+        if let Some(sc) = scar_ring(map, x, y) {
+            paint_scar(fb, cx, cy, &sc, snow);
+        }
+    }
     if prop == Prop::None {
+        return;
+    }
+    // B309: ground cover is scattered over the whole tile, its back blades up to
+    // half a tile above the anchor. On the tile row the land line crosses, the
+    // ground behind the line is masked into the far land (`mask_above_land`) but
+    // the blades are kept, so a clump of grass or reeds stood on the haze (the
+    // gate's 12 `floating` faults). Low cover on such a tile is not drawn; trees,
+    // stumps and anything with a trunk keep the B42b rule above.
+    if ground_cover(prop) && cy - map::iso_consts::half_h() < land_y {
         return;
     }
     // Draw-time cleaning (B74): a prop whose footprint or crown would touch a
@@ -3664,15 +5050,23 @@ fn draw_prop(
                 );
                 return;
             }
-            draw_tree_dispatch(fb, cx, cy, species, size, variant, jitter, season, snow, dense, look);
+            draw_tree_dispatch(fb, cx, cy, species, size, variant, jitter, season, snow, dense, true, look);
         }
         Prop::Bush(v) => draw_bush(fb, cx, cy, v, map.tile_hash(x, y), snow, look),
         Prop::Boulder(v) => draw_boulder(fb, cx, cy, v, map.tile_hash(x, y), look),
-        Prop::Meadow(v) => draw_meadow(fb, cx, cy, v, map.tile_hash(x, y), look),
-        Prop::TallGrass(v) => draw_tall_grass(fb, cx, cy, v, map.tile_hash(x, y), look),
+        Prop::Meadow(v) => draw_meadow(fb, cx, cy, v, map.tile_hash(x, y), snow, look),
+        Prop::TallGrass(v) => draw_tall_grass(fb, cx, cy, v, map.tile_hash(x, y), snow, look),
         Prop::Reeds(v) => draw_reeds(fb, cx, cy, v, map.tile_hash(x, y), look),
         Prop::Log(v) => draw_log(fb, cx, cy, v, map.tile_hash(x, y), look),
         Prop::Stone(v) => draw_stones(fb, cx, cy, v, map.tile_hash(x, y), look),
+        Prop::Sapling { species, variant } => {
+            draw_sapling(fb, cx, cy, species, variant, map.tile_hash(x, y), season, snow, look)
+        }
+        Prop::Snag { species, variant } => draw_snag(fb, cx, cy, species, variant, map.tile_hash(x, y), snow, look),
+        Prop::Rubble(v) => draw_rubble(fb, cx, cy, v, map.tile_hash(x, y), snow, look),
+        Prop::Scrub(v) => draw_scrub(fb, cx, cy, v, map.tile_hash(x, y), season, snow, look),
+        // The scar's edge is a field over the map (see `Scar`), not the tiles.
+        Prop::Burnt(v) => draw_burnt(fb, cx, cy, v, map.tile_hash(x, y), snow, look, scar_ring(map, x, y)),
     }
 }
 
@@ -3689,8 +5083,19 @@ fn draw_tree_dispatch(
     season: &SeasonLook,
     snow: f32,
     dense: bool,
+    shade: bool,
     look: &Ground,
 ) {
+    if crate::worldscale::is_real() && is_exotic(species) {
+        // B109: the desert, tropical and park trees are drawn at the old size
+        // and grown in one step (nearest neighbour): their hand-tuned silhouettes
+        // are not parameterised yet.
+        scaled_via_scratch(fb, cx, cy, |s, x, y| {
+            let _g = crate::worldscale::suspend();
+            draw_tree_dispatch(s, x, y, species, size, variant, jitter, season, snow, dense, shade, look);
+        });
+        return;
+    }
     if species == TreeSpecies::Cactus {
         draw_cactus(fb, cx, cy, size, variant, jitter, look);
     } else if species == TreeSpecies::Joshua {
@@ -3710,11 +5115,11 @@ fn draw_tree_dispatch(
     } else if species == TreeSpecies::Olive {
         draw_olive(fb, cx, cy, size, variant, jitter, look);
     } else if species.is_park_accent() {
-        draw_park_tree(fb, cx, cy, size, species, variant, jitter, season, look);
+        draw_park_tree(fb, cx, cy, size, species, variant, jitter, season, snow, look);
     } else if species.kind() == TreeKind::Conifer {
-        draw_conifer(fb, cx, cy, size, variant, jitter, season, species, snow, dense, look);
+        draw_conifer(fb, cx, cy, size, variant, jitter, season, species, snow, dense && shade, dense, look);
     } else {
-        draw_broadleaf_season(fb, cx, cy, size, variant, jitter, season, species, snow, dense, look);
+        draw_broadleaf_season(fb, cx, cy, size, variant, jitter, season, species, snow, dense && shade, dense, look);
     }
 }
 
@@ -3728,6 +5133,7 @@ fn sway_ground_shade(
     size: u8,
     jitter: f32,
     season: &SeasonLook,
+    snow: f32,
     dense: bool,
     look: &Ground,
 ) {
@@ -3758,22 +5164,27 @@ fn sway_ground_shade(
         };
         let boost = if size > 0 { 1.28 } else { 1.0 };
         let w = w0 * boost * (0.9 + 0.2 * jitter);
-        canopy_shade(fb, cx, cy, (w * 0.55) as i32, (w * 0.24) as i32, look);
-    } else if !broadleaf_bare(species, jitter, season) {
+        canopy_shade(fb, cx, cy, (w * 0.55) as i32, (w * 0.24) as i32, snow, look);
+    } else if !broadleaf_bare(species, jitter, season, snow) && snow <= 0.12 {
         let crown = crown_for(species, size > 0, jitter);
-        canopy_shade(fb, cx, cy, (crown.w * 0.62) as i32, (crown.w * 0.28) as i32, look);
+        canopy_shade(fb, cx, cy, (crown.w * 0.62) as i32, (crown.w * 0.28) as i32, snow, look);
     }
 }
 
+/// B302: lying snow sheds a deciduous crown. Autumn leaves and a snowed ground
+/// are not a pair that lasts: the leaves are down before the snow lies, and the
+/// gate showed full yellow crowns over a white lawn. Once the cover is real a
+/// broadleaf drops its leaves; the deeper the snow, the more of the wood is
+/// bare, and a per-tree threshold leaves a few holdouts under a thin cover.
+fn snow_sheds(snow: f32, jitter: f32) -> bool {
+    snow > 0.25 + 0.45 * (jitter * 3.7).fract()
+}
+
 /// Does `draw_broadleaf_season` draw this tree as bare winter branches?
-fn broadleaf_bare(sp: TreeSpecies, jitter: f32, season: &SeasonLook) -> bool {
-    let blossom_tree = matches!(sp, TreeSpecies::Cherry | TreeSpecies::Apple);
-    let blossom = if blossom_tree {
-        season.blossom * (0.55 + 0.45 * jitter)
-    } else {
-        season.blossom * 0.12
-    };
-    season.bare_for(jitter) > 0.72 && blossom < 0.2
+/// (Exactly its own test, so the ground shade and the tree agree; B302: lying
+/// snow sheds the crown too.)
+fn broadleaf_bare(sp: TreeSpecies, jitter: f32, season: &SeasonLook, snow: f32) -> bool {
+    (season.bare_for_sp(sp, jitter) > 0.72 && season.blossom_for_sp(sp, jitter) < 0.2) || snow_sheds(snow, jitter)
 }
 
 /// B69: draw one swaying tree into the sway layer's sprite store, put its
@@ -3794,10 +5205,10 @@ fn capture_sway_tree(
     dense: bool,
     look: &Ground,
 ) {
-    sway_ground_shade(fb, cx, cy, species, size, jitter, season, dense, look);
+    sway_ground_shade(fb, cx, cy, species, size, jitter, season, snow, dense, look);
     crate::sway::with_sink(|layer| {
         let scratch = layer.scratch(cx, cy);
-        draw_tree_dispatch(scratch, cx, cy, species, size, variant, jitter, season, snow, dense, look);
+        draw_tree_dispatch(scratch, cx, cy, species, size, variant, jitter, season, snow, dense, false, look);
         layer.insert(fb, (x, y), (cx, cy), species);
     });
 }
@@ -3839,6 +5250,13 @@ fn crown_for(sp: TreeSpecies, big: bool, jitter: f32) -> Crown {
         _ => (22.0, 24.0, 12, 3),
     };
     let k = if big { 1.55 } else { 1.0 } * (0.90 + 0.20 * jitter);
+    // B109: a street tree is 9-14 m at the real scale, a trunk is a person's
+    // width (about 0.4 m) and the crown has more leaf clumps.
+    let tk = crate::worldscale::tree_k();
+    let real = tk != 1.0;
+    let (w, h) = (w * tk, h * tk);
+    let trunk = (trunk as f32 * tk).round() as i32;
+    let trunk_w = if real { trunk_w * 2 + 1 } else { trunk_w };
     let autumn = match sp {
         TreeSpecies::Maple => [0xd2, 0x45, 0x2c],     // scarlet
         TreeSpecies::Oak => [0xb2, 0x7a, 0x2e],       // bronze
@@ -3884,7 +5302,7 @@ fn crown_for(sp: TreeSpecies, big: bool, jitter: f32) -> Crown {
         },
         autumn,
         autumn_bias,
-        lobes,
+        lobes: if real { lobes + 1 } else { lobes },
         spread,
     }
 }
@@ -3933,6 +5351,7 @@ fn canopy_tones(season: &SeasonLook, turn: f32, blossom: f32) -> [Color; 3] {
 /// trunk and autumn colour come from the species, and `variant` + the tile hash
 /// vary size, lean and hue so no two neighbours look stamped. Green in summer,
 /// blossom in spring, turning per species in autumn, bare branches in winter.
+#[allow(clippy::too_many_arguments)]
 fn draw_broadleaf_season(
     fb: &mut Framebuffer,
     cx: i32,
@@ -3943,28 +5362,27 @@ fn draw_broadleaf_season(
     season: &SeasonLook,
     sp: TreeSpecies,
     snow: f32,
+    shade_ground: bool,
     dense: bool,
     look: &Ground,
 ) {
-    let turn = season.turn_for(jitter);
+    let turn = season.turn_for_sp(sp, jitter);
     // The blossom trees are the orchard ones; B76: a good share of the other
     // broadleaves flower too (plum, magnolia, hawthorn), so a spring street is
     // visibly in flower instead of one rare orchard row.
-    let blossom_tree = matches!(sp, TreeSpecies::Cherry | TreeSpecies::Apple);
-    let blossom = if blossom_tree {
-        season.blossom * (0.85 + 0.15 * jitter)
-    } else if (jitter * 7.0).fract() > 0.70 {
-        // A distinct flowering tree (30 % of the broadleaves, B76 r2), not a
-        // wash on every crown: the rest stay
-        // green, so the street reads as spring green with blossom, not as grey.
-        season.blossom * 0.80
-    } else {
-        0.0
-    };
-    if season.bare_for(jitter) > 0.72 && blossom < 0.2 {
-        draw_bare_tree(fb, cx, cy, size, variant, jitter, snow, look);
-        // A few fallen leaves at the foot.
-        if season.litter > 0.05 {
+    let blossom = season.blossom_for_sp(sp, jitter);
+    // B302: lying snow sheds the crown, so a snowed tree is never in flower.
+    if let (Some(b), true) = (bloomer(sp, jitter), blossom >= 0.2 && !snow_sheds(snow, jitter)) {
+        // B207 r2: a tree in flower is drawn as flowers on its own wood, not
+        // as a leaf crown washed pink.
+        let leaf = 1.0 - season.bare_for_sp(sp, jitter);
+        draw_blossom_tree(fb, cx, cy, size, jitter, sp, b, blossom, leaf, season, snow, dense, look);
+        return;
+    }
+    if (season.bare_for_sp(sp, jitter) > 0.72 && blossom < 0.2) || snow_sheds(snow, jitter) {
+        draw_bare_tree(fb, cx, cy, size, variant, jitter, snow, look, sp, dense);
+        // A few fallen leaves at the foot — not under the snow (B302).
+        if season.litter > 0.05 && snow < 0.3 {
             let n = (season.litter * 9.0) as i32;
             for i in 0..n {
                 let a = jitter * 21.0 + i as f32 * 1.9;
@@ -3981,8 +5399,8 @@ fn draw_broadleaf_season(
     let hue = (jitter * 5.0).fract() - 0.5;
     // Inside a closed wood the floor is shaded by the canopy above: without it
     // the crowns read as balloons floating over bright grass (B42b).
-    if dense {
-        canopy_shade(fb, cx, cy, (crown.w * 0.62) as i32, (crown.w * 0.28) as i32, look);
+    if shade_ground && snow <= 0.12 {
+        canopy_shade(fb, cx, cy, (crown.w * 0.62) as i32, (crown.w * 0.28) as i32, snow, look);
     }
     let (light, mid, dark) = {
         let tone = canopy_tones(season, turn, blossom);
@@ -4091,7 +5509,19 @@ fn draw_broadleaf_season(
     // B76: snow lying on the crown. It sits on the top of the clumps and thins
     // towards the underside, so a snowed tree keeps its dark shape below.
     if snow > 0.08 {
-        snow_cap(fb, ccx, ccy, rx, ry, snow, salt);
+        for i in 0..clumps {
+            let a = jitter * 9.0 + i as f32 * (std::f32::consts::TAU / clumps as f32);
+            let (ox, oy, s) = if clumps == 1 {
+                (0.0, 0.0, 1.0)
+            } else {
+                (
+                    a.cos() * rx * crown.spread,
+                    a.sin() * ry * crown.spread * 0.6,
+                    0.68 + 0.12 * ((a * 1.7).sin() * 0.5 + 0.5),
+                )
+            };
+            snow_cap(fb, ccx + ox, ccy + oy, rx * s, ry * s, snow, salt ^ (i as u32));
+        }
     }
     // A few leaf tips breaking the silhouette, so the canopy is not a smooth
     // blob at 1x.
@@ -4146,11 +5576,12 @@ fn draw_broadleaf_season(
     let _ = variant;
 }
 
-/// B76: a load of snow on a deciduous crown. Patchy and blue-white, lit on the
-/// top-left, so a snowed tree reads as snowed and not as a white blob.
+/// B76: a load of snow on a deciduous crown. Patchy, lit on the top-left, so a
+/// snowed tree reads as snowed and not as a white blob. B153a: the load is not
+/// always snow — the material is the weather's own (glaze ice, slush, rime).
 fn snow_cap(fb: &mut Framebuffer, cx: f32, cy: f32, rx: f32, ry: f32, snow: f32, salt: u32) {
-    let cap = palette::rgb(0xec, 0xf3, 0xfa);
-    let shade = palette::rgb(0xc8, 0xd6, 0xe4);
+    let cap = crate::snow::snow_colour();
+    let shade = crate::snow::shade_colour();
     let x0 = (cx - rx) as i32;
     let x1 = (cx + rx) as i32;
     let y0 = (cy - ry) as i32;
@@ -4164,18 +5595,36 @@ fn snow_cap(fb: &mut Framebuffer, cx: f32, cy: f32, rx: f32, ry: f32, snow: f32,
             let upper = (-ny).clamp(0.0, 1.0);
             let coverage = snow * (0.22 + 0.78 * upper);
             let h = tex::hash2(px, py, salt ^ 0x7A15);
-            if h > 0.45 + 0.45 * (1.0 - coverage) {
+            if h > 0.22 + 0.74 * coverage {
                 continue;
             }
             // The lower rim keeps a colder blue; the top catches the light.
             let c = if upper > 0.55 { cap } else { shade };
-            fb.put_blended(px, py, c, (0.45 + 0.5 * coverage).min(0.95));
+            fb.put_blended(px, py, c, (0.55 + 0.42 * coverage).min(0.96));
         }
     }
 }
 
 /// A soft patch of shade on the ground, for the floor of a closed wood.
-fn canopy_shade(fb: &mut Framebuffer, cx: i32, cy: i32, rx: i32, ry: i32, look: &Ground) {
+fn canopy_shade(fb: &mut Framebuffer, cx: i32, cy: i32, rx: i32, ry: i32, snow: f32, look: &Ground) {
+    if snow > 0.05 {
+        // B153a round 3: under snow, only evergreens cast a faint, thin ring at
+        // the drip line — never a bright green disc.
+        let ring_col = palette::shade(crate::snow::shade_colour(), 0.76);
+        let rx_f = rx.max(1) as f32;
+        let ry_f = ry.max(1) as f32;
+        for dy in -ry..=ry {
+            for dx in -rx..=rx {
+                let d2 = (dx as f32 / rx_f).powi(2) + (dy as f32 / ry_f).powi(2);
+                if !(0.66..=1.0).contains(&d2) {
+                    continue;
+                }
+                let band = 1.0 - ((d2 - 0.83).abs() / 0.17).min(1.0);
+                fb.put_blended(cx + dx, cy - 2 + dy, ring_col, 0.18 * band);
+            }
+        }
+        return;
+    }
     let shade = palette::mix(look.grass[2], palette::rgb(0x14, 0x22, 0x12), 0.55);
     for dy in -ry..=ry {
         let t = dy as f32 / ry.max(1) as f32;
@@ -4187,8 +5636,261 @@ fn canopy_shade(fb: &mut Framebuffer, cx: i32, cy: i32, rx: i32, ry: i32, look: 
     }
 }
 
-/// A bare deciduous tree: the trunk, a fan of branches and fine twigs (B28),
-/// at 2x the old detail so a winter wood is not a field of sticks.
+/// B207 r2: the species a park plants at slot `v` (1..=9): about four in ten
+/// are flowering (cherry, magnolia, apple, pear), the rest the big park trees.
+pub(crate) fn park_species(v: u8) -> TreeSpecies {
+    const ROW: [TreeSpecies; 10] = [
+        TreeSpecies::Oak,
+        TreeSpecies::Cherry,
+        TreeSpecies::Maple,
+        TreeSpecies::Apple,
+        TreeSpecies::Beech,
+        TreeSpecies::Cherry,
+        TreeSpecies::Birch,
+        TreeSpecies::Elm,
+        TreeSpecies::Cherry,
+        TreeSpecies::Oak,
+    ];
+    ROW[v as usize % ROW.len()]
+}
+
+/// B207 r2: draw a park's tree as a real species (temperate-type lands only;
+/// returns false where the park keeps its own land's tree).
+pub(crate) fn park_species_tree(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, season: &SeasonLook, snow: f32, look: &Ground) -> bool {
+    if !matches!(look.biome, map::Biome::Temperate | map::Biome::Alpine | map::Biome::Highlands) {
+        return false;
+    }
+    let sp = park_species(v);
+    let jitter = ((v as f32 * 0.6180339 + cx as f32 * 0.0137 + cy as f32 * 0.0071).fract()).abs();
+    draw_broadleaf_season(fb, cx, cy, 0, v, jitter, season, sp, snow, false, false, look);
+    true
+}
+
+/// B207 r2: a species' winter silhouette, in old-scale pixels at size 0.
+#[derive(Clone, Copy)]
+struct BareForm {
+    /// Crown envelope width and height, and the clear trunk below it.
+    w: f32,
+    h: f32,
+    trunk: f32,
+    /// Main limbs off the trunk.
+    limbs: usize,
+    /// 0 = limbs reach out sideways (an oak), 1 = they rise with the trunk
+    /// (a poplar).
+    up: f32,
+    /// How far the twigs hang (a birch's, a willow's curtain).
+    droop: f32,
+    /// How crooked the limbs are.
+    crook: f32,
+    /// How thick the twig haze is inside the crown.
+    twig: f32,
+    /// Fraction of the trunk the limbs leave from (a poplar keeps its
+    /// branches all the way up).
+    climb: f32,
+}
+
+fn bare_form(sp: TreeSpecies) -> BareForm {
+    let f = |w, h, trunk, limbs, up, droop, crook, twig, climb| BareForm { w, h, trunk, limbs, up, droop, crook, twig, climb };
+    match sp {
+        TreeSpecies::Oak => f(31.0, 21.0, 9.0, 6, 0.30, 0.0, 0.75, 0.36, 0.30),
+        TreeSpecies::Beech => f(25.0, 23.0, 10.0, 6, 0.55, 0.15, 0.30, 0.40, 0.30),
+        TreeSpecies::Maple => f(24.0, 21.0, 10.0, 5, 0.55, 0.0, 0.40, 0.36, 0.25),
+        TreeSpecies::Elm => f(27.0, 26.0, 12.0, 5, 0.85, 0.20, 0.30, 0.32, 0.20),
+        TreeSpecies::Birch => f(15.0, 27.0, 13.0, 7, 0.75, 0.80, 0.20, 0.34, 0.55),
+        TreeSpecies::Poplar => f(9.0, 33.0, 8.0, 9, 0.95, 0.0, 0.10, 0.42, 0.85),
+        TreeSpecies::Willow => f(25.0, 19.0, 9.0, 5, 0.50, 1.0, 0.35, 0.30, 0.20),
+        TreeSpecies::Cherry | TreeSpecies::Apple => f(21.0, 14.0, 6.0, 5, 0.45, 0.0, 0.55, 0.34, 0.20),
+        TreeSpecies::JapaneseMaple => f(18.0, 11.0, 5.0, 5, 0.35, 0.0, 0.45, 0.32, 0.20),
+        _ => f(24.0, 21.0, 10.0, 5, 0.55, 0.0, 0.40, 0.36, 0.25),
+    }
+}
+
+/// The crown envelope a bare (or flowering) tree fills: centre and radii.
+#[derive(Clone, Copy)]
+struct Envelope {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+}
+
+/// B207 r2: the wood of a deciduous tree with no leaf on it — trunk, crooked
+/// limbs aimed at the species' crown envelope, forks with hanging or rising
+/// tips, and (with `twigs`) a soft haze of fine twigs filling the crown, so a
+/// winter wood reads as a mass of grey-purple crowns, not a field of poles.
+/// Returns the envelope, so blossom can be set on the same wood.
+#[allow(clippy::too_many_arguments)]
+fn bare_wood(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    size: u8,
+    jitter: f32,
+    sp: TreeSpecies,
+    trunk_col: Color,
+    twigs: bool,
+    snow: f32,
+    dense: bool,
+) -> Envelope {
+    let form = bare_form(sp);
+    let tk = crate::worldscale::tree_k();
+    let h1 = |k: f32| ((jitter * k).fract() + (jitter * k * 7.13).fract()) * 0.5;
+    // Every tree its own height and lean.
+    let k = if size > 0 { 1.45 } else { 1.0 } * (0.80 + 0.40 * h1(7.0)) * tk;
+    let (w, h) = (form.w * k * (0.88 + 0.24 * h1(3.1)), form.h * k);
+    let trunk = form.trunk * k * if dense { 0.6 } else { 1.0 };
+    let lean = (h1(17.0) - 0.5) * 0.30;
+    let tw = if tk == 1.0 { 2 } else { 4 + (size > 0) as i32 };
+    let (cxf, cyf) = (cx as f32, cy as f32);
+    let fork = (cxf + lean * trunk, cyf - trunk);
+    let env = Envelope { cx: fork.0 + lean * h * 0.45, cy: fork.1 - h * 0.48, rx: w * 0.5, ry: h * 0.5 };
+    let salt = (jitter * 65536.0) as u32;
+    let twig_a = if sp == TreeSpecies::Birch {
+        palette::rgb(0x76, 0x4a, 0x4a)
+    } else {
+        palette::mix(trunk_col, palette::rgb(0x84, 0x70, 0x78), 0.55)
+    };
+    let twig_b = palette::shade(twig_a, 1.18);
+    let twig_c = palette::shade(twig_a, 0.82);
+    let cap = crate::snow::snow_colour();
+    // 1. The twig haze: dithered, densest in the heart of the crown and thin at
+    // the rim. A drooping tree's haze falls in strands.
+    if twigs {
+        let x0 = (env.cx - env.rx - 1.0) as i32;
+        let x1 = (env.cx + env.rx + 1.0) as i32;
+        let y0 = (env.cy - env.ry - 1.0) as i32;
+        let y1 = (env.cy + env.ry * (1.0 + 0.35 * form.droop) + 1.0) as i32;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let nx = (px as f32 - env.cx) / env.rx;
+                let mut ny = (py as f32 - env.cy) / env.ry;
+                if ny > 0.0 {
+                    ny /= 1.0 + 0.35 * form.droop;
+                }
+                // A lumpy rim, so the outline is not a drawn ellipse.
+                let lump = 0.86 + 0.22 * tex::hash2(px / 5, py / 5, salt ^ 0x3a);
+                let d = (nx * nx + ny * ny).sqrt() / lump;
+                if d > 1.0 {
+                    continue;
+                }
+                let p = form.twig * (0.35 + 0.65 * (1.0 - d * d));
+                let hy = if form.droop > 0.3 { py / 3 } else { py };
+                let r = tex::hash2(px, hy, salt ^ 0x77);
+                if r > p {
+                    continue;
+                }
+                let c = if snow > 0.15 && ny < -0.15 && tex::hash2(px, py, salt ^ 0x5c) < snow * 0.55 {
+                    cap
+                } else if r < p * 0.30 {
+                    twig_b
+                } else if r > p * 0.80 {
+                    twig_c
+                } else {
+                    twig_a
+                };
+                fb.put(px, py, c);
+            }
+        }
+    }
+    // 2. The trunk, carried on as a leader into the crown.
+    let dark = palette::shade(trunk_col, 0.74);
+    for i in 0..tw {
+        let ox = i as f32 - (tw / 2) as f32;
+        let c = if i == tw - 1 && tw > 1 { dark } else { trunk_col };
+        fb.line((cxf + ox, cyf), (fork.0 + ox, fork.1), c);
+    }
+    fb.put(cx - tw / 2 - 1, cy, palette::shade(trunk_col, 0.85));
+    fb.put(cx + tw - tw / 2, cy, palette::shade(trunk_col, 0.85));
+    if sp == TreeSpecies::Birch {
+        // Birch bark: dark lenticels across the white.
+        let mut yy = cy - 2;
+        while yy as f32 > fork.1 {
+            let f = (cyf - yy as f32) / trunk.max(1.0);
+            let x = cxf + lean * trunk * f;
+            if tex::hash2(cx, yy, salt) < 0.6 {
+                fb.put(x as i32 - tw / 2 + (tex::hash2(yy, cx, salt) * tw as f32) as i32, yy, palette::rgb(0x3a, 0x34, 0x30));
+            }
+            yy -= 2 + (tk as i32);
+        }
+    }
+    let lead_top = (env.cx, env.cy - env.ry * (0.35 + 0.55 * form.up));
+    let ltw = (tw / 2).max(1);
+    for i in 0..ltw {
+        fb.line((fork.0 + i as f32, fork.1), (lead_top.0 + i as f32, lead_top.1), if i == ltw - 1 && ltw > 1 { dark } else { trunk_col });
+    }
+    // 3. Limbs: from the fork (and up the leader for a poplar or birch) out to
+    // points on the envelope, crooked, each ending in two or three forks.
+    let n = form.limbs;
+    let spread = 0.35 + (1.0 - form.up) * 1.25; // half-angle of the fan, radians from vertical
+    for i in 0..n {
+        let u = if n > 1 { i as f32 / (n - 1) as f32 * 2.0 - 1.0 } else { 0.0 };
+        let hu = tex::hash2(i as i32, 7, salt);
+        let along = form.climb * ((i as f32 + 0.5) / n as f32) * (0.7 + 0.6 * hu);
+        let o = (fork.0 + (lead_top.0 - fork.0) * along, fork.1 + (lead_top.1 - fork.1) * along);
+        let ang = u * spread + (hu - 0.5) * 0.35; // 0 = straight up
+        // Where this direction meets the envelope (scaled into a unit circle).
+        let (dx, dy) = (ang.sin(), -ang.cos());
+        let reach = 0.80 + 0.18 * tex::hash2(i as i32, 11, salt);
+        let mut t = 0.0f32;
+        while t < 4.0 * (env.rx + env.ry) {
+            let (ex, ey) = (o.0 + dx * t, o.1 + dy * t);
+            let nx = (ex - env.cx) / env.rx;
+            let ny = (ey - env.cy) / env.ry;
+            if nx * nx + ny * ny > reach * reach && t > 2.0 {
+                break;
+            }
+            t += 1.0;
+        }
+        let end = (o.0 + dx * t, o.1 + dy * t);
+        let len = t;
+        // A crook half-way: the limb bends off its line and comes back.
+        let bend = (tex::hash2(i as i32, 3, salt) - 0.5) * form.crook * len * 0.35;
+        let mid = ((o.0 + end.0) * 0.5 - dy * bend, (o.1 + end.1) * 0.5 + dx * bend);
+        let thick = if tk > 1.0 { 2 } else { 1 };
+        for th in 0..thick {
+            fb.line((o.0 + th as f32, o.1), (mid.0 + th as f32 * 0.5, mid.1), trunk_col);
+        }
+        fb.line(mid, end, palette::shade(trunk_col, 0.92));
+        if snow > 0.15 {
+            let m = (snow * 6.0 * tk) as i32;
+            for kq in 0..m {
+                let f = (kq as f32 + 0.5) / m.max(1) as f32;
+                let (x, y) = if f < 0.5 {
+                    (o.0 + (mid.0 - o.0) * f * 2.0, o.1 + (mid.1 - o.1) * f * 2.0)
+                } else {
+                    (mid.0 + (end.0 - mid.0) * (f - 0.5) * 2.0, mid.1 + (end.1 - mid.1) * (f - 0.5) * 2.0)
+                };
+                fb.put_blended(x as i32, y as i32 - 1, cap, 0.62 + 0.36 * snow);
+            }
+        }
+        // Forks off the crook and the tip.
+        let twig_col = palette::shade(trunk_col, 0.88);
+        for (j, base) in [mid, end].into_iter().enumerate() {
+            let forks = 2 + (j == 1) as usize;
+            for q in 0..forks {
+                let s = q as f32 - (forks - 1) as f32 * 0.5;
+                let a2 = ang + s * 0.55 + (tex::hash2(i as i32 * 3 + q as i32, j as i32, salt) - 0.5) * 0.3;
+                let fl = len * (0.30 + 0.12 * tex::hash2(q as i32, i as i32, salt ^ 9)) * if j == 0 { 0.8 } else { 0.6 };
+                let tip = (base.0 + a2.sin() * fl, base.1 - a2.cos() * fl);
+                if form.droop > 0.3 {
+                    // Up and over, then hanging: a birch's weeping tips.
+                    let over = (base.0 + (tip.0 - base.0) * 0.6, base.1 + (tip.1 - base.1) * 0.6);
+                    fb.line(base, over, twig_col);
+                    let hang = (over.0 + (tip.0 - base.0) * 0.25, over.1 + fl * 0.55 * form.droop);
+                    fb.line(over, hang, twig_a);
+                } else {
+                    fb.line(base, tip, twig_col);
+                }
+            }
+        }
+    }
+    env
+}
+
+/// A bare deciduous tree (B28; B207 r2: each species its own winter shape —
+/// an oak spreading and crooked, a birch white, slim and weeping, a poplar a
+/// column — with a twig haze filling the crown).
+#[allow(clippy::too_many_arguments)]
 fn draw_bare_tree(
     fb: &mut Framebuffer,
     cx: i32,
@@ -4198,52 +5900,139 @@ fn draw_bare_tree(
     jitter: f32,
     snow: f32,
     look: &Ground,
+    sp: TreeSpecies,
+    dense: bool,
 ) {
-    let (trunk, spread, twigs) = if size > 0 { (18, 11, 4) } else { (14, 8, 3) };
-    let trunk_col = if variant % 3 == 1 {
-        palette::rgb(0xd0, 0xcc, 0xc0)
-    } else {
-        look.trunk
+    let trunk_col = match sp {
+        TreeSpecies::Birch => palette::rgb(0xe2, 0xde, 0xd4),
+        TreeSpecies::Poplar => palette::mix(look.trunk, palette::rgb(0x9a, 0x9a, 0x88), 0.5),
+        TreeSpecies::Beech => palette::mix(look.trunk, palette::rgb(0x8e, 0x8a, 0x84), 0.6),
+        TreeSpecies::Cherry => palette::mix(look.trunk, palette::rgb(0x6a, 0x3e, 0x3a), 0.5),
+        _ => palette::shade(look.trunk, 0.94 + 0.12 * ((variant as f32 * 0.37).fract())),
     };
-    fb.fill_rect(cx - 1, cy - trunk, 2, trunk + 1, trunk_col);
-    let top = cy - trunk;
-    let skew = (variant % 3) as i32 - 1;
-    let branches: [(i32, i32); 5] = [
-        (-spread, 7),
-        (spread, 9),
-        (-spread / 2, 12),
-        (spread / 2, 13),
-        (-2 + skew, 15),
-    ];
-    let rime = snow > 0.15;
-    for (i, (dx, dy)) in branches.into_iter().enumerate() {
-        if i == 4 && jitter < 0.5 {
-            continue;
+    bare_wood(fb, cx, cy, size, jitter, sp, trunk_col, true, snow, dense);
+}
+
+/// B207 r2: a tree in flower — its bare wood (blossom comes before the leaf)
+/// with the species' flowers set over it: cherry clouds of pink, plum and
+/// pear white, almond pale pink, apple white over pink buds among the first
+/// leaves, magnolia big white goblets with purple bases on open wood.
+#[allow(clippy::too_many_arguments)]
+fn draw_blossom_tree(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    size: u8,
+    jitter: f32,
+    sp: TreeSpecies,
+    b: Bloomer,
+    blossom: f32,
+    leaf: f32,
+    season: &SeasonLook,
+    snow: f32,
+    dense: bool,
+    look: &Ground,
+) {
+    let trunk_col = palette::mix(look.trunk, palette::rgb(0x5a, 0x3a, 0x36), 0.45);
+    let env = bare_wood(fb, cx, cy, size, jitter, sp, trunk_col, false, snow, dense);
+    let tones = bloom_tones(b);
+    let leafc = canopy_tones(season, 0.0, 0.0);
+    let salt = (jitter * 65536.0) as u32 ^ 0xB10;
+    let tk = crate::worldscale::tree_k();
+    let bl = blossom.clamp(0.0, 1.0);
+    let x0 = (env.cx - env.rx * 1.08) as i32;
+    let x1 = (env.cx + env.rx * 1.08) as i32;
+    let y0 = (env.cy - env.ry * 1.08) as i32;
+    let y1 = (env.cy + env.ry * 1.08) as i32;
+    if b == Bloomer::Magnolia {
+        // Goblets: a few big flowers on open wood, upright, pale above a
+        // purple-pink base.
+        let cell = if tk > 1.0 { 5 } else { 3 };
+        let (gw, gh) = if tk > 1.0 { (3, 4) } else { (2, 3) };
+        let mut gy = y0;
+        while gy <= y1 {
+            let mut gx = x0 + ((gy / cell) % 2) * cell / 2;
+            while gx <= x1 {
+                let nx = (gx as f32 - env.cx) / env.rx;
+                let ny = (gy as f32 - env.cy) / env.ry;
+                let d = nx * nx + ny * ny;
+                let r = tex::hash2(gx, gy, salt);
+                if d <= 1.0 && r < bl * (0.78 - 0.28 * d) {
+                    let ox = gx + (tex::hash2(gy, gx, salt) * 2.0) as i32;
+                    for yy in 0..gh {
+                        for xx in 0..gw {
+                            let c = if yy == gh - 1 {
+                                tones[2]
+                            } else if yy == gh - 2 && (xx == 0 || xx == gw - 1) {
+                                tones[3]
+                            } else if xx == 0 {
+                                tones[0]
+                            } else {
+                                tones[1]
+                            };
+                            // A goblet's lip is narrower than its belly.
+                            if yy == 0 && gw > 2 && xx == gw - 1 {
+                                continue;
+                            }
+                            fb.put(ox + xx, gy + yy, c);
+                        }
+                    }
+                }
+                gx += cell;
+            }
+            gy += cell;
         }
-        let ex = cx + dx;
-        let ey = top - dy;
-        fb.line((cx as f32, top as f32), (ex as f32, ey as f32), trunk_col);
-        if rime {
-            // B76: snow caught along the upper side of a winter branch.
-            let n = (snow * 5.0) as i32;
-            for k in 0..n {
-                let f = (k as f32 + 0.5) / n.max(1) as f32;
-                let x = cx as f32 + (ex - cx) as f32 * f;
-                let y = top as f32 + (ey - top) as f32 * f - 1.0;
-                fb.put_blended(x as i32, y as i32, palette::rgb(0xe8, 0xf0, 0xf8), 0.55 + 0.4 * snow);
+    } else {
+        // Clouds of flower: clumps (a coarse hash) dense with florets, gaps
+        // between them where the wood shows, lit from the upper left.
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let nx = (px as f32 - env.cx) / env.rx;
+                let ny = (py as f32 - env.cy) / env.ry;
+                let lump = 0.84 + 0.26 * tex::hash2(px / 4, py / 4, salt ^ 0x41);
+                let d = (nx * nx + ny * ny).sqrt() / lump;
+                if d > 1.0 {
+                    continue;
+                }
+                let clump = tex::hash2(px / 3, py / 3, salt ^ 0x13);
+                let cov = (bl * if clump > 0.25 { 1.12 - 0.36 * d * d } else { 0.42 }).min(0.97);
+                let r = tex::hash2(px, py, salt ^ 0x29);
+                if r > cov {
+                    continue;
+                }
+                // The first leaves among the flowers (apple, pear, late cherry).
+                let leafy = match b {
+                    Bloomer::Apple | Bloomer::Pear => 0.15 + 0.45 * leaf,
+                    _ => 0.55 * leaf,
+                };
+                if tex::hash2(px, py, salt ^ 0x6e) < leafy {
+                    fb.put(px, py, leafc[if ny < -0.2 { 0 } else { 1 }]);
+                    continue;
+                }
+                let lit = nx * 0.55 + ny * 0.55 + (clump - 0.5) * 0.6;
+                let mut c = if lit < -0.25 {
+                    tones[0]
+                } else if lit > 0.45 {
+                    tones[2]
+                } else {
+                    tones[1]
+                };
+                if r < cov * 0.06 {
+                    c = tones[3];
+                }
+                fb.put(px, py, c);
             }
         }
-        // Twigs at the tip: two short forks.
-        for k in 0..2 {
-            let a = (i as f32 * 1.7 + k as f32) * 0.9;
-            let tl = 3.0 + jitter * 2.0;
-            fb.line(
-                (ex as f32, ey as f32),
-                (ex as f32 + a.cos() * tl * dx.signum() as f32, ey as f32 - a.sin().abs() * tl),
-                palette::shade(trunk_col, 0.9),
-            );
+    }
+    // Petals already falling at the foot, the tree's own colour.
+    if blossom > 0.15 {
+        let n = (blossom * 10.0 * tk) as i32;
+        for i in 0..n {
+            let a = jitter * 23.0 + i as f32 * 2.7;
+            let dx = (a.cos() * env.rx * 0.9) as i32;
+            let dy = ((a.sin() * 3.5 * tk) as i32 + 2).clamp(-2, 7 * tk as i32);
+            fb.put(cx + dx, cy + dy, tones[(i as usize) % 2]);
         }
-        let _ = twigs;
     }
 }
 
@@ -4251,6 +6040,7 @@ fn draw_bare_tree(
 /// tiers high on a bare trunk, a spruce is a full cone, a fir is narrow and
 /// dense, a cedar is wide, dark and ragged. Needles keep their green all
 /// winter; only a faint browning in deep cold.
+#[allow(clippy::too_many_arguments)]
 fn draw_conifer(
     fb: &mut Framebuffer,
     cx: i32,
@@ -4261,6 +6051,7 @@ fn draw_conifer(
     season: &SeasonLook,
     sp: TreeSpecies,
     snow: f32,
+    shade_ground: bool,
     dense: bool,
     look: &Ground,
 ) {
@@ -4276,10 +6067,13 @@ fn draw_conifer(
         _ => (18.0, 34.0, 6, 4, 0),
     };
     let boost = if big { 1.28 } else { 1.0 };
+    // B109: a pine or a spruce is 12-20 m at the real scale.
+    let tkk = crate::worldscale::tree_k();
+    let (w0, h0, trunk) = (w0 * tkk, h0 * tkk, (trunk as f32 * tkk) as i32);
     let w = w0 * boost * (0.9 + 0.2 * jitter);
     let hgt = h0 * boost * (0.92 + 0.16 * jitter);
-    if dense {
-        canopy_shade(fb, cx, cy, (w * 0.55) as i32, (w * 0.24) as i32, look);
+    if shade_ground {
+        canopy_shade(fb, cx, cy, (w * 0.55) as i32, (w * 0.24) as i32, snow, look);
     }
     // Half the conifers of a snow land are snow-laden (B46b), chosen per tree;
     // B76: and every conifer holds a load while real snow is lying.
@@ -4307,7 +6101,8 @@ fn draw_conifer(
         }
     };
     let tones = [tint(tones[0]), tint(tones[1]), tint(tones[2])];
-    fb.fill_rect(cx - 1, cy - trunk, 2, trunk + 1, look.trunk);
+    let tw = if tkk == 1.0 { 2 } else { 5 };
+    fb.fill_rect(cx - tw / 2, cy - trunk, tw, trunk + 1, look.trunk);
     let top = cy - trunk - hgt as i32;
     let hh = hgt as i32;
     let lean = ((jitter * 11.0).fract() - 0.5) * 2.0;
@@ -4324,7 +6119,7 @@ fn draw_conifer(
         let x0 = cx - half as i32 + off;
         let x1 = cx + half as i32 + off;
         let yy = top + dy;
-        let tone_by_depth = if ((dy as f32) / (3.0 * S as f32)).fract() < 0.34 {
+        let tone_by_depth = if ((dy as f32) / (3.0 * dd() as f32)).fract() < 0.34 {
             tones[0]
         } else {
             tones[1]
@@ -4838,8 +6633,8 @@ fn draw_cactus(
 }
 
 /// The park accents (D64): a palm, a cypress and a Japanese maple, which only
-/// the city plants. They are evergreen, so they do not follow the season; the
-/// maple is the red-leafed cultivar, red in spring and summer too.
+/// the city plants. Palms and cypresses are evergreen; the Japanese maple is
+/// deciduous (red in leaf, bare in winter) and any still-leafy crown takes snow.
 fn draw_park_tree(
     fb: &mut Framebuffer,
     cx: i32,
@@ -4848,7 +6643,8 @@ fn draw_park_tree(
     sp: TreeSpecies,
     variant: u8,
     jitter: f32,
-    _season: &SeasonLook,
+    season: &SeasonLook,
+    snow: f32,
     look: &Ground,
 ) {
     let big = size > 0;
@@ -4879,14 +6675,19 @@ fn draw_park_tree(
                     px += a.cos() * 1.2;
                     py += a.sin() * 1.2 + t * t * 1.4;
                     fb.put(px as i32, py as i32, if k % 3 == 0 { leaf_lit } else { leaf });
+                    if snow > 0.08 && k < (len as i32) * 2 / 3 {
+                        fb.put_blended(px as i32, py as i32 - 1, crate::snow::snow_colour(), (0.5 * snow).min(0.85));
+                    }
                 }
             }
-            fb.put(top_x, top_y - 1, leaf_lit);
+            fb.put(top_x, top_y - 1, if snow > 0.15 { crate::snow::snow_colour() } else { leaf_lit });
         }
         TreeSpecies::Cypress => {
             let h = (if big { 44 } else { 30 }) + (jitter * 8.0) as i32;
             let wmax = if big { 9.0 } else { 6.0 };
             let col = palette::shade(look.needles[2], 0.92);
+            let cap = crate::snow::snow_colour();
+            let shade = crate::snow::shade_colour();
             for k in 0..h {
                 let t = k as f32 / h as f32;
                 // A tall teardrop: widest a third of the way up.
@@ -4894,16 +6695,29 @@ fn draw_park_tree(
                 let yy = cy - k;
                 for dx in -half..=half {
                     let edge = (dx.abs() as f32 / half.max(1) as f32).min(1.0);
-                    let c = palette::shade(col, 1.0 - 0.35 * edge);
+                    let mut c = palette::shade(col, 1.0 - 0.35 * edge);
+                    if snow > 0.08 && t > 0.22 && dx <= 1 {
+                        let hsh = tex::hash2(cx + dx, yy, 0x5C7);
+                        if hsh < 0.20 + 0.65 * snow * t {
+                            c = palette::mix(c, if t > 0.6 { cap } else { shade }, (0.55 + 0.4 * snow).min(0.92));
+                        }
+                    }
                     fb.put(cx + dx, yy, c);
                 }
                 if half == 0 {
-                    fb.put(cx, yy, col);
+                    fb.put(cx, yy, if snow > 0.15 && t > 0.5 { cap } else { col });
                 }
             }
         }
         _ => {
-            // Japanese maple: a small, wide, deep-red crown on a short trunk.
+            // Japanese maple: deciduous — bare winter branches in winter, and
+            // snow-laden when still in leaf during snow.
+            if season.bare_for(jitter) > 0.72 {
+                // Keep dark maple bark (never birch white at variant % 3 == 1).
+                let maple_var = variant - (variant % 3);
+                draw_bare_tree(fb, cx, cy, 0, maple_var, jitter, snow, look, TreeSpecies::JapaneseMaple, false);
+                return;
+            }
             let trunk = if big { 12 } else { 9 };
             fb.fill_rect(cx - 1, cy - trunk, 2, trunk + 1, palette::rgb(0x5a, 0x40, 0x38));
             let rx = if big { 13.0 } else { 10.0 };
@@ -4929,6 +6743,9 @@ fn draw_park_tree(
                 }
                 c
             });
+            if snow > 0.08 {
+                snow_cap(fb, ccx, ccy, rx, ry, snow, (jitter * 4096.0) as u32);
+            }
         }
     }
 }
@@ -4943,7 +6760,7 @@ pub fn draw_park_accent(fb: &mut Framebuffer, cx: i32, cy: i32, pick: u8, varian
     };
     let season = SeasonLook::default();
     let look = crate::biome::look(map::Biome::Temperate);
-    draw_park_tree(fb, cx, cy, 1, sp, variant, (variant as f32 * 0.31).fract(), &season, look);
+    draw_park_tree(fb, cx, cy, 1, sp, variant, (variant as f32 * 0.31).fract(), &season, 0.0, look);
 }
 
 fn draw_bush(
@@ -4955,41 +6772,49 @@ fn draw_bush(
     snow: f32,
     look: &Ground,
 ) {
-    let w = (5 + (v % 2) as i32) * S;
-    let h = (3 + (jitter * 2.0) as i32) * S;
+    let w = (5 + (v % 2) as i32) * dd();
+    let h = (3 + (jitter * 2.0) as i32) * dd();
+    let dormant = palette::rgb(0x64, 0x5c, 0x4e);
+    let mute = (0.85 * snow).min(0.90);
+    let b0 = if snow > 0.05 { palette::mix(look.bush[0], dormant, mute) } else { look.bush[0] };
+    let b1 = if snow > 0.05 { palette::mix(look.bush[1], dormant, mute) } else { look.bush[1] };
     // A clump of leaves: two tones with a hashed lattice.
     tex::ellipse_px(fb, cx as f32, (cy - h / 2) as f32, (w / 2) as f32, (h / 2) as f32, |px, py, _d| {
-        if tex::hash2(px, py, 0xe5) > 0.62 {
-            look.bush[0]
-        } else {
-            look.bush[1]
-        }
+        if tex::hash2(px, py, 0xe5) > 0.62 { b0 } else { b1 }
     });
-    fb.put(cx, cy - h, palette::shade(look.bush[0], 1.15));
-    // B76 r2: a shrub under snow carries a cap, like a tree — the top of the
-    // clump goes white and the underside keeps its green.
+    fb.put(cx, cy - h, palette::shade(b0, 1.15));
+    // B76 r2 / B153a round 3: a shrub under snow carries a cap across its
+    // crown so it reads as a snow-draped mound, not a bright green disc.
     if snow > 0.05 {
-        let cap = palette::rgb(0xec, 0xf3, 0xfa);
-        let shade = palette::rgb(0xcf, 0xdd, 0xea);
-        let r = w / 2;
-        for dy in 0..=(h / 2 + 1) {
-            let t = dy as f32 / (h as f32 * 0.5 + 1.0);
-            let half = (r as f32 * (1.0 - t * t).max(0.0).sqrt()) as i32;
+        let cap = crate::snow::snow_colour();
+        let shade = crate::snow::shade_colour();
+        let rx = (w as f32 * 0.5).max(1.0);
+        let ry = (h as f32 * 0.5).max(1.0);
+        let ccy = cy as f32 - ry;
+        for dy in 0..=h {
+            let py = cy - h + dy;
+            let ny = (py as f32 - ccy) / ry;
+            if ny.abs() > 1.0 {
+                continue;
+            }
+            let half = (rx * (1.0 - ny * ny).max(0.0).sqrt()) as i32;
+            let t = dy as f32 / h.max(1) as f32;
+            let cov = snow * (1.0 - 0.30 * t).clamp(0.0, 1.0);
             for dx in -half..=half {
-                let hsh = tex::hash2(cx + dx, cy - h + dy, 0x5c0a);
-                if hsh > 0.30 + 0.55 * (1.0 - snow) {
+                let hsh = tex::hash2(cx + dx, py, 0x5c0a);
+                if hsh > 0.30 + 0.68 * cov {
                     continue;
                 }
-                let c = if t < 0.35 { cap } else { shade };
-                fb.put_blended(cx + dx, cy - h + dy, c, 0.55 + 0.4 * snow);
+                let c = if t < 0.50 { cap } else { shade };
+                fb.put_blended(cx + dx, py, c, (0.62 + 0.36 * cov).min(0.96));
             }
         }
     }
 }
 
 fn draw_boulder(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look: &Ground) {
-    let w = (5 + (v % 3) as i32) * S;
-    let h = 3 * S;
+    let w = (5 + (v % 3) as i32) * dd();
+    let h = 3 * dd();
     // A faceted rock: lit top-left, shadowed right, a crack.
     tex::ellipse_px(fb, cx as f32, (cy - h / 2) as f32, (w / 2) as f32, (h / 2) as f32, |px, py, d| {
         let lit = (px - cx) as f32 / (w as f32 * 0.5) + (py - cy) as f32 / (h as f32 * 0.5);
@@ -5008,7 +6833,10 @@ fn draw_boulder(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look
 }
 
 /// Tall grass: a clump of blades, a few catching the light (D64).
-fn draw_tall_grass(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look: &Ground) {
+fn draw_tall_grass(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, snow: f32, look: &Ground) {
+    if snow > 0.55 {
+        return;
+    }
     // Three clumps spread over the tile: one prop per tile is one clump in the
     // model, but a meadow should not read as bare ground with tufts on a grid.
     let offsets = [(0, 0), (-11, -3), (10, 2)];
@@ -5021,17 +6849,20 @@ fn draw_tall_grass(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, l
             let lean = if i % 2 == 0 { 1 } else { -1 };
             // Darker than the ground, so a clump reads as grass and not as
             // texture (B42).
-            let base = palette::shade(look.grass[1], 0.82);
+            let mut base = palette::shade(look.grass[1], 0.82);
+            if snow > 0.10 {
+                base = palette::mix(base, crate::snow::shade_colour(), (snow * 1.1).min(0.75));
+            }
             for k in 0..len {
                 let c = if k + 1 == len {
-                    palette::shade(base, 1.55)
+                    if snow > 0.15 { crate::snow::snow_colour() } else { palette::shade(base, 1.55) }
                 } else {
                     base
                 };
                 fb.put(cx + ox + dx + (k / 3) * lean, cy + oy - k, c);
             }
         }
-        if jitter > 0.45 + 0.15 * ci as f32 {
+        if jitter > 0.45 + 0.15 * ci as f32 && snow <= 0.15 {
             // A seed head on the taller clumps.
             let dx = ((jitter * 23.0 + ci as f32 * 3.7).cos() * 6.0) as i32;
             fb.put(cx + ox + dx, cy + oy - 6, palette::rgb(0xc8, 0xb4, 0x6a));
@@ -5062,11 +6893,712 @@ fn draw_reeds(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look: 
 }
 
 /// A fallen log lying across the grass, with an end-grain ring (D64).
+/// B251: a young tree, the stage between brambles and a wood. In the product
+/// view it is the old art's small tree, which stands at about 4-5 m against
+/// the real-scale 10-20 m wood trees; in the old view it is drawn at half size.
+#[allow(clippy::too_many_arguments)]
+fn draw_sapling(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    species: TreeSpecies,
+    variant: u8,
+    jitter: f32,
+    season: &SeasonLook,
+    snow: f32,
+    look: &Ground,
+) {
+    // A young tree stands in the undergrowth it grew up through: brambles
+    // and weeds round its foot (the same scrub the open tiles carry).
+    if !matches!(species.kind(), TreeKind::Succulent) {
+        draw_scrub(fb, cx, cy, (variant & 3) | 2 << 2, jitter, season, snow, look);
+    }
+    if crate::worldscale::is_real() {
+        let _g = crate::worldscale::suspend();
+        draw_tree_dispatch(fb, cx, cy, species, 0, variant, jitter, season, snow, false, true, look);
+    } else {
+        scaled_k_via_scratch(fb, cx, cy, 0.5, |s, x, y| {
+            draw_tree_dispatch(s, x, y, species, 0, variant, jitter, season, snow, false, true, look);
+        });
+    }
+}
+
+/// Draw `f` into a scratch and put it on `fb` scaled by `k` (nearest
+/// neighbour; `k < 1` shrinks).
+fn scaled_k_via_scratch(fb: &mut Framebuffer, cx: i32, cy: i32, k: f32, f: impl FnOnce(&mut Framebuffer, i32, i32)) {
+    let (w, h) = (110usize, 120usize);
+    let (scx, scy) = (55i32, 100i32);
+    let mut s = Framebuffer::new(w, h);
+    f(&mut s, scx, scy);
+    let (ow, oh) = (((w as f32) * k) as i32, ((h as f32) * k) as i32);
+    let (bx, by) = (cx - ((scx as f32) * k) as i32, cy - ((scy as f32) * k) as i32);
+    for dy in 0..oh {
+        let sy = ((dy as f32) / k) as usize;
+        if sy >= h {
+            continue;
+        }
+        for dx in 0..ow {
+            let sx = ((dx as f32) / k) as usize;
+            if sx >= w {
+                continue;
+            }
+            let c = s.px()[sy * w + sx];
+            if c != crate::palette::TRANSPARENT && (c >> 24) != 0 {
+                fb.put(bx + dx, by + dy, c);
+            }
+        }
+    }
+}
+
+/// B251: a dead tree still standing. A silver-grey trunk with a broken top and
+/// a few bare limbs (a conifer's are short stubs all the way up; a
+/// broadleaf's fork into two or three crooked arms). Lit from the left like
+/// every trunk in the wood.
+#[allow(clippy::too_many_arguments)]
+fn draw_snag(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    species: TreeSpecies,
+    variant: u8,
+    jitter: f32,
+    snow: f32,
+    look: &Ground,
+) {
+    let k = if crate::worldscale::is_real() { crate::worldscale::TREE_K } else { 1.0 };
+    // B251 stage 3: a tree the wildfire killed stands black, the char split
+    // in a lighter grey where the bark has cracked.
+    let charred = variant & 0x80 != 0;
+    let variant = variant & 0x7F;
+    let grey = if charred {
+        palette::rgb(0x2a, 0x24, 0x22)
+    } else {
+        palette::mix(look.trunk, palette::rgb(0x9c, 0x96, 0x8c), 0.62)
+    };
+    let lit = if charred { palette::rgb(0x58, 0x52, 0x4c) } else { palette::mix(grey, palette::rgb(0xd8, 0xd2, 0xc4), 0.35) };
+    let dark = if charred { palette::rgb(0x14, 0x10, 0x10) } else { palette::shade(grey, 0.62) };
+    // A dead tree keeps most of its height: its bare grey top stands above
+    // the crowns round it, which is how a snag reads in a wood from above.
+    let hgt = ((46.0 + jitter * 14.0 + (variant % 3) as f32 * 3.0) * k) as i32;
+    let tw = ((2.0 + (variant % 2) as f32) * k * 0.75).round().max(2.0) as i32;
+    let lean = (jitter - 0.5) * 0.12;
+    let trunk_x = |yy: i32| cx + (lean * yy as f32) as i32;
+    // The trunk, tapering, with a lit left edge and a shaded right one.
+    for yy in 0..hgt {
+        let taper = 1.0 - yy as f32 / hgt as f32 * 0.55;
+        let w = ((tw as f32) * taper).round().max(1.0) as i32;
+        let x0 = trunk_x(yy) - w / 2;
+        for dx in 0..w {
+            let c = if dx == 0 { lit } else if dx == w - 1 && w > 1 { dark } else { grey };
+            fb.put(x0 + dx, cy - yy, c);
+        }
+    }
+    // The broken top: a jagged splinter.
+    let tx = trunk_x(hgt);
+    fb.put(tx, cy - hgt, lit);
+    fb.put(tx + 1, cy - hgt - 1, grey);
+    fb.put(tx, cy - hgt - 2, dark);
+    // Limbs.
+    let conifer = species.kind() == TreeKind::Conifer;
+    let n = if conifer { 6 } else { 3 + (variant % 2) as i32 };
+    for i in 0..n {
+        let f = if conifer { 0.30 + 0.62 * i as f32 / n as f32 } else { 0.52 + 0.38 * i as f32 / n as f32 };
+        let y0 = cy - (hgt as f32 * f) as i32;
+        let x0 = trunk_x(cy - y0);
+        let side = if (i + variant as i32) % 2 == 0 { 1 } else { -1 };
+        let len = if conifer {
+            ((5.0 - 3.0 * f + jitter * 2.0) * k) as i32
+        } else {
+            ((7.0 + jitter * 4.0 - i as f32) * k) as i32
+        };
+        let rise = if conifer { 0.25 } else { 0.85 };
+        for s in 1..=len.max(2) {
+            let px = x0 + side * s;
+            let py = y0 - (s as f32 * rise) as i32;
+            fb.put(px, py, if side < 0 { lit } else { grey });
+            // A twig fork near the end of a broadleaf limb.
+            if !conifer && s == len * 2 / 3 {
+                for t in 1..=(len / 3).max(1) {
+                    fb.put(px + side * t / 2, py - t, dark);
+                }
+            }
+        }
+    }
+    // Snow caught on the limbs.
+    if snow > 0.3 {
+        let white = palette::rgb(0xf2, 0xf4, 0xf8);
+        fb.put(tx, cy - hgt - 1, white);
+    }
+    // A shadow-dark base and a ring of shed bark.
+    fb.put(cx - tw, cy + 1, dark);
+    fb.put(cx + tw, cy + 1, dark);
+}
+
+/// B251: a heap of broken masonry where a building stood: lumps of brick,
+/// render and concrete, a snapped beam, with the weeds growing over it as
+/// `v >> 2` rises (0 fresh .. 3 mostly green).
+fn draw_rubble(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, snow: f32, look: &Ground) {
+    // Stage 3 review: the heaps are as big as what fell (bits 4-5: one or
+    // two storeys, three to six, seven and up), and black where a fire took
+    // the building (bit 6).
+    let size = ((v >> 4) & 3).min(2) as f32;
+    let charred = v & 0x40 != 0;
+    let k = if crate::worldscale::is_real() { 1.5 } else { 1.0 };
+    let tall = 1.0 + 0.7 * size;
+    let hw = (map::iso_consts::half_w() as f32 * 0.78) as i32;
+    let hh = (map::iso_consts::half_h() as f32 * 0.78) as i32;
+    let green = (v >> 2) & 3;
+    let soot = |c: Color| if charred { palette::mix(c, palette::rgb(0x1c, 0x18, 0x16), 0.72) } else { c };
+    let brick = [soot(palette::rgb(0x9a, 0x5a, 0x44)), soot(palette::rgb(0x7c, 0x46, 0x36))];
+    let render_c = [soot(palette::rgb(0xb8, 0xb0, 0xa2)), soot(palette::rgb(0x8e, 0x88, 0x7e))];
+    let concrete = [soot(palette::rgb(0xa4, 0xa2, 0x9c)), soot(palette::rgb(0x76, 0x74, 0x70))];
+    let dust = soot(palette::mix(look.earth[3], palette::rgb(0x9a, 0x92, 0x86), 0.5));
+    let weed = [look.bush[0], look.bush[1], palette::mix(look.grass[3], look.bush[0], 0.5)];
+    let h = |i: i32| -> f32 {
+        let n = (i as u32).wrapping_mul(0x9E37_79B9) ^ ((jitter * 65535.0) as u32).wrapping_mul(0x85EB_CA6B) ^ v as u32;
+        let n = n ^ (n >> 15);
+        let n = n.wrapping_mul(0x2C1B_3C6D);
+        ((n ^ (n >> 12)) & 0xFFFF) as f32 / 65535.0
+    };
+    // The spread of dust and grit under the heaps.
+    for i in 0..(40.0 * k) as i32 {
+        let (u, w) = (h(i * 3) * 2.0 - 1.0, h(i * 3 + 1) * 2.0 - 1.0);
+        if u.abs() + w.abs() > 1.0 {
+            continue;
+        }
+        let x = cx + (u * hw as f32) as i32;
+        let y = cy + (w * hh as f32) as i32;
+        let c = if h(i * 3 + 2) < 0.25 * green as f32 { weed[i as usize % 3] } else { dust };
+        fb.put(x, y, c);
+    }
+    // The heaps: 3-5 mounds, each a dome of lumps lit from the upper left.
+    let mounds = 3 + (v & 3) as i32 % 3 + size as i32;
+    let mut order: Vec<i32> = (0..mounds).collect();
+    // Back to front, so the near heaps overlap the far ones.
+    order.sort_by(|a, b| h(101 + a * 7).partial_cmp(&h(101 + b * 7)).unwrap_or(std::cmp::Ordering::Equal));
+    for m in order {
+        let (u, w) = (h(100 + m * 7) * 1.2 - 0.6, h(101 + m * 7) * 1.2 - 0.6);
+        let mx = cx + (u * hw as f32) as i32;
+        let my = cy + (w * hh as f32) as i32;
+        let r = ((4.0 + h(102 + m * 7) * 5.0) * k * (1.0 + 0.3 * size)) as i32;
+        let ht = ((2.5 + h(103 + m * 7) * 3.5) * k * tall) as i32;
+        let mat = match (h(104 + m * 7) * 3.0) as i32 {
+            0 => brick,
+            1 => render_c,
+            _ => concrete,
+        };
+        for dy in -ht..=r / 2 {
+            for dx in -r..=r {
+                // A dome: its silhouette is a half-ellipse sitting on the ground.
+                let fx = dx as f32 / r as f32;
+                let top = -(ht as f32) * (1.0 - fx * fx).max(0.0).sqrt();
+                let bottom = (r as f32 * 0.5) * (1.0 - fx * fx).max(0.0).sqrt();
+                let fy = dy as f32;
+                if fy < top || fy > bottom {
+                    continue;
+                }
+                // Lumps: a coarse cell noise picks a chunk's tone.
+                let cell = h(1000 + m * 131 + (dx + 64) / 2 * 7 + (dy + 64) / 2 * 977);
+                let base = if cell < 0.5 { mat[0] } else if cell < 0.8 { mat[1] } else { concrete[0] };
+                let mut c = if dx < 0 && fy < top + 2.0 {
+                    palette::mix(base, palette::rgb(0xe0, 0xd8, 0xc8), 0.25)
+                } else if dx > r / 3 {
+                    palette::shade(base, 0.72)
+                } else {
+                    base
+                };
+                if cell > 0.93 {
+                    c = palette::shade(c, 0.55); // a gap between lumps
+                }
+                // The weeds take the heap from the bottom up.
+                let g = h(5000 + m * 31 + dx * 13 + dy * 101);
+                let reach = green as f32 * 0.28 + if fy > top * 0.4 { 0.12 } else { 0.0 };
+                if green > 0 && g < reach {
+                    c = weed[(g * 30.0) as usize % 3];
+                }
+                if snow > 0.4 && fy < top + 1.5 {
+                    c = palette::rgb(0xee, 0xf0, 0xf4);
+                }
+                fb.put(mx + dx, my + dy, c);
+            }
+        }
+    }
+    // A tall building leaves slabs of floor tilted out of the heap, with the
+    // rods bent out of their broken edges.
+    if size >= 1.0 {
+        let slab = concrete[0];
+        let edge = concrete[1];
+        let rod = palette::rgb(0x6a, 0x3c, 0x2a);
+        for s_i in 0..(size as i32) {
+            let sx = cx + (h(950 + s_i) * 16.0 - 8.0) as i32;
+            let sy = cy - (2.0 + h(951 + s_i) * 3.0) as i32;
+            let len = ((10.0 + 6.0 * size) * k) as i32;
+            let rise = (len as f32 * (0.3 + 0.4 * h(952 + s_i))) as i32;
+            for t in 0..len {
+                let yy = sy - t * rise / len.max(1);
+                for d in 0..(2.0 * k) as i32 {
+                    fb.put(sx + t, yy + d, if d == 0 { palette::mix(slab, palette::rgb(0xe0, 0xd8, 0xc8), 0.2) } else { edge });
+                }
+            }
+            for r_i in 0..3 {
+                let rx = sx + len - 1;
+                let ry = sy - rise + r_i;
+                for t in 1..(3.0 * k) as i32 {
+                    fb.put(rx + t, ry - t / 2 - r_i, rod);
+                }
+            }
+        }
+    }
+    // A snapped beam or a bent rod sticking out of one heap.
+    if v & 1 == 0 {
+        let wood = if charred { palette::rgb(0x22, 0x1c, 0x18) } else { palette::rgb(0x5e, 0x48, 0x36) };
+        let bx = cx + (h(900) * 10.0 - 5.0) as i32;
+        let by = cy - (2.0 * k) as i32;
+        let len = (9.0 * k) as i32;
+        for s in 0..len {
+            fb.put(bx + s, by - s / 2, wood);
+            fb.put(bx + s, by - s / 2 + 1, palette::shade(wood, 0.7));
+        }
+    }
+}
+
+/// B251: the overgrowth on land left alone, over most of the tile: clumps of
+/// weeds with fireweed spikes and ragwort at first (`v >> 2` = 0), then
+/// tangled brambles, then a thicket of young shrubs (elder, hawthorn) in
+/// blossom in spring and turning in autumn.
+#[allow(clippy::too_many_arguments)]
+fn draw_scrub(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, season: &SeasonLook, snow: f32, look: &Ground) {
+    let k = if crate::worldscale::is_real() { 1.5 } else { 1.0 };
+    let stage = ((v >> 2) & 3) as i32;
+    let hw = (map::iso_consts::half_w() as f32 * 0.80) as i32;
+    let hh = (map::iso_consts::half_h() as f32 * 0.80) as i32;
+    let h = |i: i32| -> f32 {
+        let n = (i as u32).wrapping_mul(0x9E37_79B9) ^ ((jitter * 65535.0) as u32).wrapping_mul(0x85EB_CA6B) ^ (v as u32) << 7;
+        let n = n ^ (n >> 15);
+        let n = n.wrapping_mul(0x2C1B_3C6D);
+        ((n ^ (n >> 12)) & 0xFFFF) as f32 / 65535.0
+    };
+    // The season: dry and ochre in late summer, rust in autumn, brown stems
+    // in winter, fresh in spring.
+    let ochre = palette::rgb(0xa8, 0x8e, 0x4a);
+    let rust = palette::rgb(0x9a, 0x5a, 0x2e);
+    let stem = palette::rgb(0x6e, 0x58, 0x42);
+    // Stage 3 review: autumn must read as a clear turn at phone size, the
+    // brambles to rust and red, the weeds and grasses to ochre.
+    let dry = (season.grass_dry * 0.5).clamp(0.0, 0.8);
+    let bare = season.bareness.clamp(0.0, 1.0);
+    let fall = season.autumn.clamp(0.0, 1.0);
+    let tone = |c: Color| {
+        let c = palette::mix(c, ochre, dry);
+        palette::mix(c, stem, bare * 0.7)
+    };
+    // Each clump turns its own way: rust, ochre, or a deep bramble red.
+    let fall_tone = |c: Color, g: usize| {
+        if fall <= 0.02 {
+            return c;
+        }
+        let to = match g % 3 {
+            0 => rust,
+            1 => palette::rgb(0xb4, 0x8a, 0x34),
+            _ => palette::rgb(0x8a, 0x34, 0x26),
+        };
+        palette::mix(c, to, (fall * 1.1).min(0.9) * (1.0 - bare * 0.6))
+    };
+    let greens = [
+        tone(look.bush[0]),
+        tone(look.bush[1]),
+        tone(palette::mix(look.leaf[1], look.bush[0], 0.5)),
+        tone(palette::mix(look.grass[4], look.bush[1], 0.4)),
+    ];
+    let dark = palette::shade(greens[1], 0.62);
+    let white = palette::rgb(0xf2, 0xf4, 0xf8);
+    // Clumps: more, wider and taller as the stage rises.
+    let n = ((14 + stage * 6) as f32 * k) as i32;
+    let mut clumps: Vec<(i32, i32, i32, i32, usize)> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let (u, w) = (h(i * 5) * 2.0 - 1.0, h(i * 5 + 1) * 2.0 - 1.0);
+        if u.abs() + w.abs() > 1.0 {
+            continue;
+        }
+        let x = cx + (u * hw as f32) as i32;
+        let y = cy + (w * hh as f32) as i32;
+        let r = ((3.0 + stage as f32 * 1.8 + h(i * 5 + 2) * 3.0) * k) as i32;
+        let ht = ((2.0 + stage as f32 * 2.2 + h(i * 5 + 3) * 3.0) * k) as i32;
+        clumps.push((x, y, r.max(2), ht.max(2), (h(i * 5 + 4) * 4.0) as usize));
+    }
+    // Back to front, so nearer clumps overlap the ones behind.
+    clumps.sort_by_key(|c| c.1);
+    for (i, &(x, y, r, ht, g)) in clumps.iter().enumerate() {
+        let base = fall_tone(greens[g % 4], g + i);
+        for dy in -ht..=r / 3 {
+            for dx in -r..=r {
+                let fx = dx as f32 / r as f32;
+                let top = -(ht as f32) * (1.0 - fx * fx).max(0.0).sqrt();
+                let bottom = (r as f32 / 3.0) * (1.0 - fx * fx).max(0.0).sqrt();
+                let fy = dy as f32;
+                if fy < top || fy > bottom {
+                    continue;
+                }
+                // Leafy, broken edge: skip some pixels near the rim.
+                let rim = fy - top < 1.5 || (fx.abs() > 0.8);
+                let n = h(7000 + i as i32 * 97 + dx * 13 + dy * 131);
+                if rim && n < 0.35 {
+                    continue;
+                }
+                let mut c = if fy < top + (ht as f32) * 0.35 && dx < r / 3 {
+                    palette::mix(base, palette::rgb(0xd8, 0xe4, 0x9a), 0.18)
+                } else if dy > 0 || dx > r / 2 {
+                    palette::shade(base, 0.74)
+                } else {
+                    base
+                };
+                if n > 0.9 {
+                    c = dark;
+                }
+                if snow > 0.4 && fy < top + 1.5 {
+                    c = white;
+                }
+                fb.put(x + dx, y + dy, c);
+            }
+        }
+        // Brambles: an arching cane or two over the clump.
+        if stage >= 2 && i % 3 == 0 {
+            let cane = palette::mix(rust, dark, 0.5);
+            let len = (r as f32 * 1.6) as i32;
+            for s in 0..len {
+                let t = s as f32 / len as f32;
+                let px = x - r + s;
+                let py = y - ht - (2.0 * (t * std::f32::consts::PI).sin() * k) as i32;
+                fb.put(px, py, cane);
+            }
+        }
+    }
+    // Flowers: fireweed spikes and ragwort in the weeds; elder and hawthorn
+    // blossom on a thicket in spring; berries in autumn.
+    let pink = palette::rgb(0xd0, 0x5a, 0x9a);
+    let pink2 = palette::rgb(0xe6, 0x8c, 0xbc);
+    let yellow = palette::rgb(0xe8, 0xc8, 0x3a);
+    // Fireweed and ragwort flower in summer; by autumn they have gone to seed.
+    let summer = (1.0 - bare) * (1.0 - season.autumn * 0.8);
+    if summer > 0.25 && season.autumn < 0.3 && snow < 0.3 {
+        let spikes = ((6 - stage) as f32 * 1.5 * k) as i32;
+        for i in 0..spikes.max(0) {
+            let (u, w) = (h(9000 + i * 3) * 1.6 - 0.8, h(9001 + i * 3) * 1.6 - 0.8);
+            if u.abs() + w.abs() > 0.9 {
+                continue;
+            }
+            let x = cx + (u * hw as f32) as i32;
+            let y = cy + (w * hh as f32) as i32;
+            let tall = ((6.0 + stage as f32 * 2.0 + h(9002 + i * 3) * 4.0) * k) as i32;
+            if h(9100 + i) < 0.6 {
+                // Fireweed: a stem and a pink spike.
+                for s in 0..tall {
+                    let c = if s > tall * 3 / 5 { if s % 2 == 0 { pink } else { pink2 } } else { greens[1] };
+                    fb.put(x, y - s, c);
+                }
+            } else {
+                // Ragwort: a flat yellow head.
+                for s in 0..tall * 2 / 3 {
+                    fb.put(x, y - s, greens[0]);
+                }
+                for d in -1..=1 {
+                    fb.put(x + d, y - tall * 2 / 3, yellow);
+                }
+            }
+        }
+    }
+    if stage >= 3 {
+        let blossom = season.blossom > 0.25 || season.fresh > 0.5;
+        let berries = season.autumn > 0.3 && bare < 0.6;
+        if blossom || berries {
+            let c = if blossom { palette::rgb(0xf4, 0xf0, 0xe4) } else { palette::rgb(0x5a, 0x1e, 0x3a) };
+            for i in 0..(14.0 * k) as i32 {
+                let (u, w) = (h(9500 + i * 2) * 2.0 - 1.0, h(9501 + i * 2) * 2.0 - 1.0);
+                if u.abs() + w.abs() > 0.8 {
+                    continue;
+                }
+                fb.put(cx + (u * hw as f32) as i32, cy + (w * hh as f32) as i32 - (8.0 * k) as i32, c);
+            }
+        }
+    }
+}
+
+/// B251 stage 3: ground a wildfire has burned. Black ash over most of the
+/// tile with a ragged edge, grey ash drifts, charred stalks and stubs; the
+/// fresh burn (`v >> 2` = 0) still has red embers in it, and by stage 2 the
+/// first green shoots and fireweed come through the black.
+#[allow(clippy::too_many_arguments)]
+/// B251 stage 4: the ground of tile `(x, y)` is burnt black: burnt ground, a
+/// charred snag or log, or a tree that took a ground fire with the scar round it.
+fn scar_core(map: &TileMap, x: i32, y: i32) -> bool {
+    map.in_bounds(x, y) && matches!(map.at(x, y).prop, Prop::Burnt(_) | Prop::Snag { variant: 0x80..=0xFF, .. } | Prop::Log(2..=3))
+}
+
+fn scar_at(map: &TileMap, x: i32, y: i32) -> bool {
+    if scar_core(map, x, y) {
+        return true;
+    }
+    map.in_bounds(x, y)
+        && matches!(map.at(x, y).prop, Prop::Tree { .. })
+        && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().filter(|&&(dx, dy)| scar_core(map, x + dx, y + dy)).count() >= 3
+}
+
+/// What a tile needs to draw its part of a burn scar: which of the nine tiles
+/// round it are black, the wind the fire ran with (map space, unit or zero)
+/// and how far the green has come back.
+#[derive(Clone, Copy)]
+pub(crate) struct Scar {
+    x: i32,
+    y: i32,
+    nb: [[f32; 3]; 3],
+    dir: (f32, f32),
+    stage: i32,
+}
+
+fn scar_ring(map: &TileMap, x: i32, y: i32) -> Option<Scar> {
+    let mut nb = [[0.0f32; 3]; 3];
+    let mut any = false;
+    let mut dir = (0.0, 0.0);
+    let mut stage = 0;
+    let mut got = false;
+    for j in 0..3 {
+        for i in 0..3 {
+            let (tx, ty) = (x + i - 1, y + j - 1);
+            if scar_at(map, tx, ty) {
+                nb[j as usize][i as usize] = 1.0;
+                any = true;
+            }
+            if let (false, Some(Prop::Burnt(v))) = (got, map.get(tx, ty).map(|t| t.prop)) {
+                let oct = (v >> 4) & 0xF;
+                stage = ((v >> 2) & 3) as i32;
+                if oct != 0 {
+                    let a = ((oct - 1) as f32 * 45.0).to_radians();
+                    dir = (a.cos(), a.sin());
+                    got = true;
+                }
+            }
+        }
+    }
+    if let Some(Prop::Burnt(v)) = map.get(x, y).map(|t| t.prop) {
+        stage = ((v >> 2) & 3) as i32;
+    }
+    any.then_some(Scar { x, y, nb, dir, stage })
+}
+
+#[inline]
+fn lattice(i: i32, j: i32, salt: u32) -> f32 {
+    let n = (i as u32).wrapping_mul(0x9E37_79B9) ^ (j as u32).wrapping_mul(0x85EB_CA6B) ^ salt.wrapping_mul(0xC2B2_AE35);
+    let n = n ^ (n >> 15);
+    let n = n.wrapping_mul(0x2C1B_3C6D);
+    ((n ^ (n >> 12)) & 0xFFFF) as f32 / 65535.0
+}
+
+/// Smooth value noise in map space, 0..1.
+fn scar_noise(u: f32, v: f32, salt: u32) -> f32 {
+    let (i, j) = (u.floor(), v.floor());
+    let (fu, fv) = (u - i, v - j);
+    let (su, sv) = (fu * fu * (3.0 - 2.0 * fu), fv * fv * (3.0 - 2.0 * fv));
+    let (i, j) = (i as i32, j as i32);
+    let a = lattice(i, j, salt) + (lattice(i + 1, j, salt) - lattice(i, j, salt)) * su;
+    let b = lattice(i, j + 1, salt) + (lattice(i + 1, j + 1, salt) - lattice(i, j + 1, salt)) * su;
+    a + (b - a) * sv
+}
+
+impl Scar {
+    /// The scar field at a point in the tile (`a`, `b` along the map's x and
+    /// y, -0.5..0.5): above [`Scar::edge`] is black. It is the burnt tiles
+    /// blended between their centres, pushed downwind, broken by noise
+    /// stretched along the wind (so the edge reaches out in fingers where the
+    /// front ran) and holed by unburnt islands. It is a function of the map
+    /// point alone, so two tiles agree along the line they share.
+    fn field(&self, a: f32, b: f32) -> f32 {
+        let u = self.x as f32 + 0.5 + a;
+        let v = self.y as f32 + 0.5 + b;
+        let (gx, gy) = ((a - self.dir.0 * 0.32 + 1.0).clamp(0.0, 2.0), (b - self.dir.1 * 0.32 + 1.0).clamp(0.0, 2.0));
+        let (i0, j0) = ((gx.floor() as usize).min(1), (gy.floor() as usize).min(1));
+        let (fx, fy) = (gx - i0 as f32, gy - j0 as f32);
+        let top = self.nb[j0][i0] + (self.nb[j0][i0 + 1] - self.nb[j0][i0]) * fx;
+        let bot = self.nb[j0 + 1][i0] + (self.nb[j0 + 1][i0 + 1] - self.nb[j0 + 1][i0]) * fx;
+        let base = top + (bot - top) * fy;
+        let (d0, d1) = self.dir;
+        let n = if d0 == 0.0 && d1 == 0.0 {
+            0.65 * scar_noise(u * 2.0, v * 2.0, 0x5C1) + 0.35 * scar_noise(u * 4.6, v * 4.6, 0x5C2)
+        } else {
+            let along = u * d0 + v * d1;
+            let across = -u * d1 + v * d0;
+            0.65 * scar_noise(along * 1.1, across * 3.2, 0x5C1) + 0.35 * scar_noise(along * 2.4, across * 6.5, 0x5C2)
+        };
+        let island = scar_noise(u * 0.85 + 17.3, v * 0.85 - 5.1, 0x5C3);
+        base + (n - 0.5) * 1.05 - if island < 0.1 { (0.1 - island) * 9.0 } else { 0.0 }
+    }
+
+    /// The black's threshold: the scar shrinks back as the green returns.
+    fn edge(&self) -> f32 {
+        0.5 + 0.07 * self.stage as f32
+    }
+}
+
+#[inline]
+fn pix_hash(px: i32, py: i32) -> f32 {
+    lattice(px, py, 0x5C9)
+}
+
+/// Paint the scar's black over one tile's diamond where the field says so
+/// (`full`: the burnt tile itself, with its ash flecks; otherwise a
+/// neighbour's edge reaching over, or the ground under a charred snag).
+fn paint_scar(fb: &mut Framebuffer, cx: i32, cy: i32, s: &Scar, snow: f32) {
+    let hw = map::iso_consts::half_w() as f32;
+    let hh = map::iso_consts::half_h() as f32;
+    let black = [palette::rgb(0x1e, 0x1a, 0x18), palette::rgb(0x2a, 0x25, 0x22), palette::rgb(0x36, 0x30, 0x2c)];
+    let ash = [palette::rgb(0x6e, 0x6a, 0x66), palette::rgb(0x8c, 0x88, 0x84)];
+    let singe = [palette::rgb(0x5c, 0x46, 0x2c), palette::rgb(0x4a, 0x38, 0x26)];
+    let white = palette::rgb(0xee, 0xf0, 0xf4);
+    let edge = s.edge();
+    // A little past the diamond, so two tiles' black meets without a seam
+    // (the field is the same on both sides of the line, so they agree).
+    let (hw, hh) = (hw + 4.0, hh + 2.0);
+    let y0 = (cy as f32 - hh).ceil() as i32;
+    let y1 = (cy as f32 + hh).floor() as i32;
+    for py in y0..=y1 {
+        let dy = py as f32 - cy as f32;
+        let half = hw * (1.0 - dy.abs() / hh);
+        let xa = (cx as f32 - half).ceil() as i32;
+        let xb = (cx as f32 + half).floor() as i32;
+        for px in xa..=xb {
+            let dx = px as f32 - cx as f32;
+            let a = ((dx / hw + dy / hh) * 0.5).clamp(-0.5, 0.5);
+            let b = ((dy / hh - dx / hw) * 0.5).clamp(-0.5, 0.5);
+            let f = s.field(a, b);
+            if f <= edge - 0.07 {
+                continue;
+            }
+            let n = pix_hash(px, py);
+            // A singed rim: the grass browned but not burnt, then the black.
+            let c = if f <= edge {
+                if n < (f - edge + 0.07) / 0.07 * 0.8 { singe[(n * 7.0) as usize % 2] } else { continue }
+            } else if snow > 0.4 && n > 0.35 {
+                white
+            } else if n > 0.93 {
+                ash[(n * 100.0) as usize % 2]
+            } else {
+                black[((n * 37.0) as usize) % 3]
+            };
+            fb.put(px, py, c);
+        }
+    }
+}
+
+fn draw_burnt(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, snow: f32, look: &Ground, scar: Option<Scar>) {
+    let k = if crate::worldscale::is_real() { 1.5 } else { 1.0 };
+    let stage = ((v >> 2) & 3) as i32;
+    let hw = map::iso_consts::half_w() as f32;
+    let hh = map::iso_consts::half_h() as f32;
+    let h = |i: i32| -> f32 {
+        let n = (i as u32).wrapping_mul(0x9E37_79B9) ^ ((jitter * 65535.0) as u32).wrapping_mul(0x85EB_CA6B) ^ (v as u32) << 9;
+        let n = n ^ (n >> 15);
+        let n = n.wrapping_mul(0x2C1B_3C6D);
+        ((n ^ (n >> 12)) & 0xFFFF) as f32 / 65535.0
+    };
+    let black = [palette::rgb(0x1e, 0x1a, 0x18), palette::rgb(0x2a, 0x25, 0x22), palette::rgb(0x36, 0x30, 0x2c)];
+    let ash = [palette::rgb(0x6e, 0x6a, 0x66), palette::rgb(0x8c, 0x88, 0x84)];
+    // A lone burnt tile (an icon, a test) is its own scar.
+    let scar = scar.unwrap_or(Scar { x: 0, y: 0, nb: [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dir: (0.0, 0.0), stage });
+    paint_scar(fb, cx, cy, &scar, snow);
+    // Is a point (tile-local, -0.8..0.8 of the half diagonal) on the black?
+    let on = |u: f32, w: f32| scar.field((u + w) * 0.5, (w - u) * 0.5) > scar.edge() + 0.05;
+    // Ash drifts lying in pale streaks.
+    for i in 0..(10.0 * k) as i32 {
+        let (u, w) = (h(i * 3) * 1.6 - 0.8, h(i * 3 + 1) * 1.6 - 0.8);
+        if u.abs() + w.abs() > 0.85 {
+            continue;
+        }
+        if !on(u, w) {
+            continue;
+        }
+        let x = cx + (u * hw) as i32;
+        let y = cy + (w * hh) as i32;
+        let len = (2.0 + h(i * 3 + 2) * 4.0 * k) as i32;
+        for t in 0..len {
+            fb.put(x + t, y + t / 3, ash[(t as usize + i as usize) % 2]);
+        }
+    }
+    // Charred stalks and stubs: what is left of the grass, the scrub, a bush.
+    for i in 0..(9.0 * k) as i32 {
+        let (u, w) = (h(500 + i * 3) * 1.6 - 0.8, h(501 + i * 3) * 1.6 - 0.8);
+        if u.abs() + w.abs() > 0.85 {
+            continue;
+        }
+        if !on(u, w) {
+            continue;
+        }
+        let x = cx + (u * hw) as i32;
+        let y = cy + (w * hh) as i32;
+        let tall = ((2.0 + h(502 + i * 3) * 5.0) * k) as i32;
+        for t in 0..tall {
+            fb.put(x, y - t, if t == tall - 1 { palette::rgb(0x0e, 0x0c, 0x0a) } else { black[0] });
+        }
+        if h(600 + i) < 0.4 {
+            fb.put(x + 1, y - tall / 2, black[1]);
+            fb.put(x + 2, y - tall / 2 - 1, black[1]);
+        }
+    }
+    if snow > 0.4 {
+        return;
+    }
+    if stage == 0 {
+        // Embers glowing in the ash (the overlay's smoke rises from these).
+        for i in 0..(8.0 * k) as i32 {
+            let (u, w) = (h(800 + i * 2) * 1.4 - 0.7, h(801 + i * 2) * 1.4 - 0.7);
+            if u.abs() + w.abs() > 0.75 || !on(u, w) {
+                continue;
+            }
+            let x = cx + (u * hw) as i32;
+            let y = cy + (w * hh) as i32;
+            let c = if h(850 + i) < 0.4 { palette::rgb(0xf0, 0x7a, 0x2a) } else { palette::rgb(0xa8, 0x32, 0x1c) };
+            fb.put(x, y, c);
+            if h(860 + i) < 0.5 {
+                fb.put(x + 1, y, palette::rgb(0x6a, 0x22, 0x14));
+            }
+        }
+    }
+    if stage >= 1 {
+        // The first green: a few blades at stage 1, tufts and fireweed by 2.
+        let n = if stage == 1 { 6.0 } else { 22.0 };
+        let greens = [look.grass[4], look.bush[0], palette::mix(look.grass[3], palette::rgb(0x9a, 0xd0, 0x5a), 0.4)];
+        for i in 0..(n * k) as i32 {
+            let (u, w) = (h(1000 + i * 3) * 1.7 - 0.85, h(1001 + i * 3) * 1.7 - 0.85);
+            if u.abs() + w.abs() > 0.9 {
+                continue;
+            }
+            let x = cx + (u * hw) as i32;
+            let y = cy + (w * hh) as i32;
+            let tall = ((1.0 + h(1002 + i * 3) * (stage as f32 * 2.0)) * k) as i32;
+            let g = greens[i as usize % 3];
+            for t in 0..tall.max(1) {
+                fb.put(x, y - t, g);
+            }
+            if stage >= 2 && h(1100 + i) < 0.25 {
+                fb.put(x, y - tall, palette::rgb(0xd0, 0x5a, 0x9a));
+                fb.put(x, y - tall - 1, palette::rgb(0xe6, 0x8c, 0xbc));
+            }
+        }
+    }
+}
+
 fn draw_log(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look: &Ground) {
+    // B246: a tree the shockwave laid flat (`100 + direction`) is drawn by the
+    // ending's ground layer (`ending::nuke`), lit with the scene, not here.
+    if v >= 100 {
+        return;
+    }
+    // B251 stage 3: bit 1 = charred (a log the wildfire left), black with
+    // grey ash on top instead of moss.
+    let charred = v & 2 != 0;
+    let v = v & 1;
     let len = 10 + (v % 2) as i32 * 4 + (jitter * 3.0) as i32;
-    let wood = palette::mix(look.trunk, palette::rgb(0x6a, 0x52, 0x3c), 0.5);
-    let bark = palette::shade(wood, 0.78);
-    let moss = palette::mix(look.bush[1], palette::rgb(0x4e, 0x72, 0x36), 0.5);
+    let wood = if charred { palette::rgb(0x2c, 0x26, 0x22) } else { palette::mix(look.trunk, palette::rgb(0x6a, 0x52, 0x3c), 0.5) };
+    let bark = if charred { palette::rgb(0x16, 0x12, 0x10) } else { palette::shade(wood, 0.78) };
+    let moss = if charred { palette::rgb(0x6c, 0x66, 0x60) } else { palette::mix(look.bush[1], palette::rgb(0x4e, 0x72, 0x36), 0.5) };
     let (dx, dy) = if v % 2 == 0 { (1, 0) } else { (1, 1) };
     for k in 0..len {
         let x = cx - len / 2 + k * dx;
@@ -5102,9 +7634,12 @@ fn draw_stones(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look:
     }
 }
 
-fn draw_meadow(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, look: &Ground) {
+fn draw_meadow(fb: &mut Framebuffer, cx: i32, cy: i32, v: u8, jitter: f32, snow: f32, look: &Ground) {
+    if snow > 0.25 {
+        return;
+    }
     // Flower clumps scattered inside the tile's diamond, plus a few blades.
-    let n = (5 + (v % 4) as i32) * S;
+    let n = (5 + (v % 4) as i32) * dd();
     for i in 0..n {
         let a = jitter * 37.0 + i as f32 * 2.7;
         let r = 0.55 + 0.35 * ((a * 1.7).sin() * 0.5 + 0.5);
@@ -5148,6 +7683,13 @@ pub fn draw_tree_sprite_in(
     season: &SeasonLook,
     look: &Ground,
 ) {
+    if crate::worldscale::is_real() && is_exotic(species) {
+        scaled_via_scratch(fb, cx, cy, |s, x, y| {
+            let _g = crate::worldscale::suspend();
+            draw_tree_sprite_in(s, x, y, species, size, variant, jitter, season, look);
+        });
+        return;
+    }
     if species == TreeSpecies::Cactus {
         draw_cactus(fb, cx, cy, size, variant, jitter, look);
     } else if species == TreeSpecies::Joshua {
@@ -5167,11 +7709,55 @@ pub fn draw_tree_sprite_in(
     } else if species == TreeSpecies::Olive {
         draw_olive(fb, cx, cy, size, variant, jitter, look);
     } else if species.is_park_accent() {
-        draw_park_tree(fb, cx, cy, size, species, variant, jitter, season, look);
+        draw_park_tree(fb, cx, cy, size, species, variant, jitter, season, 0.0, look);
     } else if species.kind() == TreeKind::Conifer {
-        draw_conifer(fb, cx, cy, size, variant, jitter, season, species, 0.0, false, look);
+        draw_conifer(fb, cx, cy, size, variant, jitter, season, species, 0.0, false, false, look);
     } else {
-        draw_broadleaf_season(fb, cx, cy, size, variant, jitter, season, species, 0.0, false, look);
+        draw_broadleaf_season(fb, cx, cy, size, variant, jitter, season, species, 0.0, false, false, look);
+    }
+}
+
+/// The species whose art has no real-scale parameters yet (see
+/// `draw_tree_sprite_in`).
+fn is_exotic(sp: TreeSpecies) -> bool {
+    matches!(
+        sp,
+        TreeSpecies::Cactus
+            | TreeSpecies::Joshua
+            | TreeSpecies::FanPalm
+            | TreeSpecies::Flamboyant
+            | TreeSpecies::Mangrove
+            | TreeSpecies::Acacia
+            | TreeSpecies::Baobab
+            | TreeSpecies::BaldCypress
+            | TreeSpecies::Olive
+    ) || sp.is_park_accent()
+}
+
+/// Draw old-size art into a scratch and put it on `fb` grown by the tree scale.
+fn scaled_via_scratch(fb: &mut Framebuffer, cx: i32, cy: i32, f: impl FnOnce(&mut Framebuffer, i32, i32)) {
+    let tk = crate::worldscale::TREE_K;
+    let (w, h) = (110usize, 120usize);
+    let (scx, scy) = (55i32, 100i32);
+    let mut s = Framebuffer::new(w, h);
+    f(&mut s, scx, scy);
+    let (ow, oh) = (((w as f32) * tk) as i32, ((h as f32) * tk) as i32);
+    let (bx, by) = (cx - ((scx as f32) * tk) as i32, cy - ((scy as f32) * tk) as i32);
+    for dy in 0..oh {
+        let sy = ((dy as f32) / tk) as usize;
+        if sy >= h {
+            continue;
+        }
+        for dx in 0..ow {
+            let sx = ((dx as f32) / tk) as usize;
+            if sx >= w {
+                continue;
+            }
+            let c = s.px()[sy * w + sx];
+            if c != crate::palette::TRANSPARENT && (c >> 24) != 0 {
+                fb.put(bx + dx, by + dy, c);
+            }
+        }
     }
 }
 
@@ -5195,11 +7781,16 @@ pub fn draw_prop_sprite(
         } => draw_tree_sprite_in(fb, cx, cy, species, size, variant, jitter, season, look),
         Prop::Bush(v) => draw_bush(fb, cx, cy, v, jitter, 0.0, look),
         Prop::Boulder(v) => draw_boulder(fb, cx, cy, v, jitter, look),
-        Prop::Meadow(v) => draw_meadow(fb, cx, cy, v, jitter, look),
-        Prop::TallGrass(v) => draw_tall_grass(fb, cx, cy, v, jitter, look),
+        Prop::Meadow(v) => draw_meadow(fb, cx, cy, v, jitter, 0.0, look),
+        Prop::TallGrass(v) => draw_tall_grass(fb, cx, cy, v, jitter, 0.0, look),
         Prop::Reeds(v) => draw_reeds(fb, cx, cy, v, jitter, look),
         Prop::Log(v) => draw_log(fb, cx, cy, v, jitter, look),
         Prop::Stone(v) => draw_stones(fb, cx, cy, v, jitter, look),
+        Prop::Sapling { species, variant } => draw_sapling(fb, cx, cy, species, variant, jitter, season, 0.0, look),
+        Prop::Snag { species, variant } => draw_snag(fb, cx, cy, species, variant, jitter, 0.0, look),
+        Prop::Rubble(v) => draw_rubble(fb, cx, cy, v, jitter, 0.0, look),
+        Prop::Scrub(v) => draw_scrub(fb, cx, cy, v, jitter, season, 0.0, look),
+        Prop::Burnt(v) => draw_burnt(fb, cx, cy, v, jitter, 0.0, look, None),
     }
 }
 
@@ -5226,6 +7817,19 @@ pub fn prop_sprite_extent(fb: &Framebuffer, anchor_x: i32) -> (i32, i32) {
 
 /// How far a prop can stick up above its tile, in pixels (item bounds need it).
 pub fn prop_rise(t: &Tile) -> i32 {
+    let r = prop_rise_old(t);
+    // B109: trees stand 2.6x taller at the real scale; bushes and stones grow
+    // a little (a bush is a metre or two).
+    match t.prop {
+        Prop::Tree { .. } => crate::worldscale::tk(r),
+        Prop::Bush(_) | Prop::Boulder(_) | Prop::Reeds(_) | Prop::Rubble(_) => crate::worldscale::pick(r, r * 3 / 2),
+        Prop::Snag { .. } => crate::worldscale::tk(r),
+        Prop::Scrub(_) => crate::worldscale::pick(r, r * 3 / 2),
+        _ => r,
+    }
+}
+
+fn prop_rise_old(t: &Tile) -> i32 {
     match t.prop {
         Prop::Tree { size, species, .. } => match (species.kind(), size) {
             (TreeKind::Deciduous, 0) => 50,
@@ -5238,6 +7842,17 @@ pub fn prop_rise(t: &Tile) -> i32 {
             (TreeKind::Succulent, _) => 52,
         },
         Prop::Bush(_) => 12,
+        // B251: a sapling is the old art's small tree (4-5 m in the product
+        // view); a snag is a broken trunk; rubble a knee-high heap.
+        Prop::Sapling { species, .. } => match species.kind() {
+            TreeKind::Succulent => 34,
+            _ => 52,
+        },
+        Prop::Snag { .. } => 66,
+        // Rubble heaps rise with the storeys that fell (bits 4-5).
+        Prop::Rubble(v) => 10 + 6 * ((v >> 4) & 3) as i32,
+        Prop::Scrub(v) => 8 + 3 * ((v >> 2) & 3) as i32,
+        Prop::Burnt(_) => 8,
         Prop::Boulder(_) => 12,
         Prop::Meadow(_) => 8,
         Prop::TallGrass(_) => 12,
@@ -5346,6 +7961,55 @@ mod street_tests {
         m
     }
 
+    /// B105 item 1: the prop pass must not leave the tile's own paint tagged as
+    /// a canopy.
+    ///
+    /// `draw_tile` tags what it draws with [`crate::framebuffer::TAG_BUILT`] on a
+    /// lane (a work surface keeps its colour instead of taking the land's haze)
+    /// and with [`crate::framebuffer::TAG_PROP`] on a tree. The prop pass runs
+    /// last and used to leave the buffer tagging *everything after it* as a
+    /// prop — and what is drawn after the tile is the street's own paint: the
+    /// highway's dashes and edge lines, the kerb line, the lamp. Tagged as a
+    /// canopy, the lane's paint was allowed to rise above the land line and was
+    /// never hazed, so the highway's markings floated over the far ridges into
+    /// the sky even once the road surface itself was masked.
+    #[test]
+    fn a_tiles_own_paint_is_not_tagged_as_a_canopy() {
+        let mut m = flat_map(21, 21);
+        // A lane with a tree standing on it: the worst order (the prop last).
+        m.with_tile_mut(10, 10, |t| {
+            t.kind = Kind::Road;
+            t.prop = map::Prop::Tree { species: map::TreeSpecies::Oak, size: 1, variant: 1 };
+        });
+        let cam = Camera::new(320, -180);
+        let mut fb = Framebuffer::new(320, 240);
+        let pair = crate::biome::Pair::default();
+        draw_tile(
+            &mut fb,
+            &cam,
+            &m,
+            10,
+            10,
+            100,
+            0.0,
+            &WaterLook::default(),
+            &WeatherLook::default(),
+            &SeasonLook::default(),
+            &crate::holiday::HolidayLook::default(),
+            &Cleared::default(),
+            &pair,
+            &[],
+            &[],
+            &[],
+            &DrivewayLayer::default(),
+        );
+        assert_eq!(
+            fb.solid,
+            crate::framebuffer::TAG_BUILT,
+            "the tree left the buffer tagging the lane's paint as a canopy"
+        );
+    }
+
     /// B83: a street is a town street (pavement) only where the town stands.
     #[test]
     fn pavement_follows_the_plots() {
@@ -5369,9 +8033,78 @@ mod street_tests {
         let m = flat_map(21, 21);
         let cam = Camera::new(320, -180);
         let mut fb = Framebuffer::new(640, 280);
-        draw_turnaround(&mut fb, &cam, &m, 10, 10);
+        draw_turnaround(&mut fb, &cam, &m, 10, 10, &WeatherLook::default());
         let n = fb.px().iter().filter(|&&p| p != palette::TRANSPARENT).count();
         assert!(n > 200, "the turning circle drew {n} pixels");
+    }
+
+    /// B173: a house lot with a driveway registers driveway tiles, dropped-kerb
+    /// street cuts, and paints non-transparent driveway pixels on the ground.
+    #[test]
+    fn dropped_kerb_and_driveway_paint_pixels() {
+        let mut m = flat_map(21, 21);
+        for x in 8..14 {
+            m.with_tile_mut(x, 11, |t| t.kind = Kind::Road);
+        }
+        let spec = map::driveways::DrivewaySpec {
+            surface: map::driveways::Surface::Concrete,
+            shelter: map::driveways::Shelter::Garage,
+            two_car: false,
+            side_hi: true,
+            newer: true,
+        };
+        let obj = crate::city::CityObj {
+            x: 10,
+            y: 9,
+            w: 2,
+            h: 2,
+            level: 4,
+            kind: crate::city::ObjKind::House,
+            storeys: 2,
+            style: 2,
+            stage: crate::city::Stage::Finished,
+            seed: 42,
+            front: 1,
+            t: 0.0,
+            kit: 0,
+            wear: Default::default(),
+            driveway: spec.encode(),
+            arch: 0,
+        };
+        let layer = DrivewayLayer::build(&m, &[obj]);
+        assert!(!layer.tiles.is_empty(), "no driveway tiles generated");
+        assert!(!layer.kerbs.is_empty(), "no dropped-kerb cuts generated");
+        let rect = map::driveways::drive_world_rect(10, 9, 2, 2, 1, spec).unwrap();
+        let mid_x = 0.5 * (rect.0 + rect.2);
+        let mid_y = 0.5 * (rect.1 + rect.3);
+        assert!(layer.contains_point(mid_x, mid_y), "driveway centre ({mid_x},{mid_y}) not covered");
+        assert!(!layer.contains_point(10.2, 9.2), "house lawn corner wrongly marked as driveway");
+
+        let (tx, ty) = (mid_x.floor() as i32, mid_y.floor() as i32);
+        let cam = Camera::new(220, -280);
+        let mut fb = Framebuffer::new(640, 480);
+        let pair = crate::biome::Pair::default();
+        draw_tile(
+            &mut fb,
+            &cam,
+            &m,
+            tx,
+            ty,
+            200,
+            0.0,
+            &WaterLook::default(),
+            &WeatherLook::default(),
+            &SeasonLook::default(),
+            &crate::holiday::HolidayLook::default(),
+            &Cleared::default(),
+            &pair,
+            &[],
+            &[],
+            &[],
+            &layer,
+        );
+        let painted = fb.px().iter().filter(|&&c| c != palette::TRANSPARENT).count();
+        assert!(painted > 100, "driveway tile {tx},{ty} drew only {painted} pixels");
     }
 }
 
@@ -5395,6 +8128,9 @@ mod water_depth_tests {
             swell: 1.0,
             coast: None,
             still: false,
+            flow: None,
+            ice: None,
+            murk: false,
         }
     }
 
@@ -5489,5 +8225,646 @@ mod coast_tests {
         assert!(coast_of(&m, 10, 30).is_none());
         assert!(coast_of(&m, 50, 30).is_none());
         assert!(coast_of(&m, 44, 30).is_some());
+    }
+}
+
+#[cfg(test)]
+mod border_tests {
+    use super::*;
+
+    /// B138: two grounds meet along a line that wanders, not through each other.
+    ///
+    /// The apron used to paint the neighbour's material over a third of a tile
+    /// in a 2-px salt-and-pepper hash (up to 85 % of the pixels near the shared
+    /// edge, 5 % at its outer rim, with the hash's own grain as the only
+    /// structure). On a hillside of grass against scree that is a grey-green
+    /// speckle lying on the ground — the "stripes or smears in the ground beside
+    /// the car parks" review saw exactly that. A border is a contour: the
+    /// neighbour owns one side of it outright, and only the boundary pixel is
+    /// broken up.
+    #[test]
+    fn a_ground_border_is_a_line_not_a_speckle() {
+        let tile = 64;
+        let colour = |_k: Kind| palette::rgb(0xF0, 0xF0, 0xF0);
+        // Rock past the u = 1 edge of a grass tile (`nb[1]` pairs with
+        // `1.0 - u`).
+        let nb: [Option<Kind>; 4] = [None, Some(Kind::Rock), None, None];
+        let (mut near, mut mid, mut far) = (0usize, 0usize, 0usize);
+        let (mut n_near, mut n_mid, mut n_far) = (0usize, 0usize, 0usize);
+        for py in 0..tile {
+            for px in 0..tile {
+                let u = (px as f32 + 0.5) / tile as f32;
+                let v = (py as f32 + 0.5) / tile as f32;
+                let hit = material_edge_px(&nb, u, v, px, py, &colour).is_some();
+                let d = 1.0 - u;
+                let (slot, n) = if d < 0.20 {
+                    (&mut near, &mut n_near)
+                } else if d < 0.35 {
+                    (&mut mid, &mut n_mid)
+                } else {
+                    (&mut far, &mut n_far)
+                };
+                *n += 1;
+                if hit {
+                    *slot += 1;
+                }
+            }
+        }
+        let (sh_near, sh_mid, sh_far) = (
+            near as f32 / n_near as f32,
+            mid as f32 / n_mid as f32,
+            far as f32 / n_far as f32,
+        );
+        assert!(sh_near > 0.5, "the border must still blend into its neighbour: {sh_near:.2}");
+        assert!(
+            sh_far < 0.02,
+            "the neighbouring ground reaches {:.1} % of the far third of the tile: that is a \
+             speckle field, not a border",
+            sh_far * 100.0
+        );
+        assert!(
+            sh_mid < 0.55,
+            "the border band is {:.0} % of the middle third — too wide to read as a contour",
+            sh_mid * 100.0
+        );
+    }
+}
+
+/// B153a: the weather's materials on the ground and on the roofs.
+#[cfg(test)]
+mod b153a_tests {
+    use super::*;
+
+    fn road() -> Tile {
+        map::Tile::new(1, Kind::Road)
+    }
+    fn grass() -> Tile {
+        map::Tile::new(1, Kind::Grass)
+    }
+    fn lum(c: Color) -> f32 {
+        0.3 * palette::r(c) as f32 + 0.59 * palette::g(c) as f32 + 0.11 * palette::b(c) as f32
+    }
+
+    #[test]
+    fn glaze_is_pale_and_blue_where_wet_is_dark() {
+        let base = palette::rgb(0x50, 0x54, 0x5c);
+        let wet = WeatherLook { wet: 1.0, ..Default::default() };
+        let ice = WeatherLook { wet: 1.0, glaze: 1.0, ..Default::default() };
+        let w = weatherise(base, &road(), &wet, 3, 4);
+        let i = weatherise(base, &road(), &ice, 3, 4);
+        assert!(lum(i) > lum(w) + 40.0, "ice {} vs wet {}", lum(i), lum(w));
+        assert!(palette::b(i) > palette::r(i), "ice is blue-white: {i:08x}");
+        // and a glazed lawn is glassy too, not left green
+        let g = weatherise(palette::rgb(0x3c, 0x8a, 0x3a), &grass(), &ice, 5, 5);
+        assert!(palette::b(g) as i32 > palette::r(g) as i32 + 8 && lum(g) > 150.0, "{g:08x}");
+    }
+
+    #[test]
+    fn hail_whitens_the_gutters_and_slush_greys_the_road() {
+        let base = palette::rgb(0x60, 0x60, 0x60);
+        let hail = WeatherLook { hail_cover: 1.0, ..Default::default() };
+        let side = map::Tile::new(1, Kind::Sidewalk);
+        let c = weatherise(base, &side, &hail, 2, 2);
+        assert!(lum(c) > 215.0, "hail on a pavement: {c:08x}");
+        let slush = WeatherLook { slush: 1.0, ..Default::default() };
+        let s = weatherise(palette::rgb(0x40, 0x44, 0x4c), &road(), &slush, 2, 2);
+        assert!((palette::r(s) as i32 - palette::b(s) as i32).abs() < 14, "slush is grey: {s:08x}");
+        let snow = WeatherLook { snow_cover: 1.0, ..Default::default() };
+        let n = weatherise(palette::rgb(0x40, 0x44, 0x4c), &grass(), &snow, 2, 2);
+        assert!(lum(n) > lum(s), "snow is whiter than slush");
+    }
+
+    /// B207 r3: a lawn under a deep pack on a mild day stays whiter than the
+    /// same lawn under a thin, slushy cover (the mush is on thin snow).
+    #[test]
+    fn a_deep_pack_thawing_keeps_a_whiter_lawn_than_a_thin_one() {
+        let lum = |c: Color| palette::r(c) as u32 * 3 + palette::g(c) as u32 * 6 + palette::b(c) as u32;
+        let grass_c = palette::rgb(0x50, 0x80, 0x40);
+        let deep = WeatherLook { snow_cover: 0.95, depth_cm: 7.3, slush: 1.0, ..Default::default() };
+        let thin = WeatherLook { snow_cover: 0.95, depth_cm: 1.5, slush: 1.0, ..Default::default() };
+        let d = weatherise(grass_c, &grass(), &deep, 2, 2);
+        let t = weatherise(grass_c, &grass(), &thin, 2, 2);
+        assert!(lum(d) > lum(t) + 60, "deep thaw lawn {d:08x} should be whiter than thin slush {t:08x}");
+        // A look that does not know its depth keeps the B153a tone.
+        let unknown = WeatherLook { snow_cover: 0.95, depth_cm: 0.0, slush: 1.0, ..Default::default() };
+        assert_eq!(weatherise(grass_c, &grass(), &unknown, 2, 2), t);
+    }
+
+    #[test]
+    fn roofs_and_trees_carry_ice_rime_and_slush_not_only_snow() {
+        let clear = WeatherLook::default();
+        assert_eq!(clear.roof_cover(), 0.0);
+        let glaze = WeatherLook { glaze: 0.8, ..Default::default() };
+        assert!(glaze.roof_cover() > 0.6 && glaze.lying() == Lying::Ice);
+        let rime = WeatherLook { rime: 1.0, ..Default::default() };
+        assert!(rime.roof_cover() > 0.4 && rime.lying() == Lying::Rime);
+        let snow = WeatherLook { snow_cover: 0.8, ..Default::default() };
+        assert!(snow.lying() == Lying::Snow);
+        let melting = WeatherLook { snow_cover: 0.5, slush: 0.8, ..Default::default() };
+        assert!(melting.lying() == Lying::Slush);
+        // B207: a deep pack thawing keeps its white surface.
+        let deep = WeatherLook { snow_cover: 1.0, depth_cm: 7.0, slush: 1.0, ..Default::default() };
+        assert!(deep.lying() == Lying::Snow);
+        // The roof paint follows the tone: an iced roof is bluer than a snowy one.
+        crate::snow::set_tone(Lying::Ice);
+        let ice = crate::snow::snow_colour();
+        crate::snow::set_tone(Lying::Snow);
+        let white = crate::snow::snow_colour();
+        crate::snow::set_tone(Lying::Snow);
+        assert!(palette::b(ice) as i32 - palette::r(ice) as i32 > palette::b(white) as i32 - palette::r(white) as i32 + 8);
+    }
+
+    #[test]
+    fn the_static_layer_rebuilds_when_ice_hail_or_slush_change() {
+        let a = WeatherLook::default().buckets();
+        for l in [
+            WeatherLook { glaze: 0.6, ..Default::default() },
+            WeatherLook { hail_cover: 0.6, ..Default::default() },
+            WeatherLook { slush: 0.6, ..Default::default() },
+            WeatherLook { rime: 0.6, ..Default::default() },
+            WeatherLook { dew: 0.6, ..Default::default() },
+        ] {
+            assert_ne!(l.buckets(), a);
+        }
+    }
+
+    /// D140: the drawn pack matches the inches. A lawn edge next to a road
+    /// holds the snow at its own depth: the white band's height at the boundary
+    /// is `depth_cm / 100 * 10.3` px (the person's own 10.3 px/m), within a
+    /// pixel — a 3 in lawn edge is under a pixel, 12 in about 3, 24 in about 6.
+    #[test]
+    fn a_lawn_edge_stands_the_pack_at_its_own_depth() {
+        for inches in [3.0f32, 6.0, 12.0, 24.0] {
+            let cm = inches * 2.54;
+            let mut m = map::generate_with(5, 17, 17, Some(map::Biome::Temperate)).expect("map");
+            for y in 0..m.h {
+                for x in 0..m.w {
+                    m.with_tile_mut(x, y, |t| {
+                        t.kind = Kind::Grass;
+                        t.corner = [4; 4];
+                        t.prop = map::Prop::None;
+                    });
+                }
+            }
+            m.with_tile_mut(12, 12, |t| { t.kind = Kind::Road; });
+            let wx = WeatherLook {
+                depth_cm: cm,
+                snow_cover: (cm / 8.0).min(1.0),
+                temp_c: -3.0,
+                cloud: 0.9,
+                ..Default::default()
+            };
+            let cam = Camera::new(320, -180);
+            // The road tile's back edge p[3]→p[0] is the shared line with the
+            // lawn above it (drawn earlier): the bank climbs over the lawn.
+            let p = cam.corners(12, 12, [4.0; 4]);
+            let mx = ((p[3].0 + p[0].0) * 0.5).round() as i32;
+            let my = ((p[3].1 + p[0].1) * 0.5).round() as i32;
+            crate::snow::set_tone(Lying::Snow);
+            let mut fb = Framebuffer::new(320, 240);
+            draw_tile(
+                &mut fb, &cam, &m, 12, 12, 200, 0.0,
+                &WaterLook::default(), &wx, &SeasonLook::default(),
+                &crate::holiday::HolidayLook::default(), &Cleared::default(),
+                &crate::biome::Pair::default(),
+                &[], &[], &[], &DrivewayLayer::default(),
+            );
+            // Walk up from the edge line and count whitened rows.
+            let col = mx as usize;
+            assert!(col > 0 && col < fb.w);
+            let mut rows = 0;
+            for k in 0..14i32 {
+                let (x, y) = (col as i32, my - k);
+                if x < 0 || y < 0 || x >= fb.w as i32 || y >= fb.h as i32 {
+                    break;
+                }
+                let c = fb.px()[y as usize * fb.w as usize + x as usize];
+                if c == 0 {
+                    break;
+                }
+                let lit = palette::b(c) as i32;
+                // The lawn in snow_cover 1.0 is itself near-white; the bank's
+                // own top row (k = 0) is exactly the snow tone. Count rows the
+                // band brightened beyond the lawn's wash: the top two rows.
+                let lawn = palette::b(
+                    fb.px()[(my + 2) as usize * fb.w as usize + x as usize],
+                ) as i32;
+                if lit >= lawn + 24 {
+                    rows += 1;
+                } else {
+                    break;
+                }
+            }
+            let want = wx.depth_px().round() as i32;
+            // The band's own palette, per k, exactly as draw_snow_edges mixes
+            // it: k = 0 is the snow tone on the edge line, the rows above are
+            // shaded and take a little grit. Count the px that match it,
+            // within a rounding hair.
+            let snow = crate::snow::snow_colour();
+            let grit = palette::rgb(0x8e, 0x92, 0x90);
+            let near = |a: Color, b: Color| -> bool {
+                (palette::r(a) as i32 - palette::r(b) as i32).abs() <= 2
+                    && (palette::g(a) as i32 - palette::g(b) as i32).abs() <= 2
+                    && (palette::b(a) as i32 - palette::b(b) as i32).abs() <= 2
+            };
+            let mut rows = 0;
+            for k in 0..12i32 {
+                let band = if k == 0 {
+                    snow
+                } else {
+                    palette::mix(palette::shade(snow, 0.94), grit, 0.06 + 0.16 * k as f32 / want.max(1) as f32)
+                };
+                let (x, y) = (mx as i32, my - k);
+                if x < 0 || y < 0 || x >= fb.w as i32 || y >= fb.h as i32 {
+                    break;
+                }
+                if near(fb.px()[y as usize * fb.w as usize + x as usize], band) {
+                    rows += 1;
+                }
+            }
+            if std::env::var("SNOW_EDGE_DEBUG").is_ok() {
+                eprintln!(
+                    "inches {inches}: mx={mx} my={my} want {want} rows {rows}; px around: {:?}",
+                    (-3..=4).map(|k| {
+                        let y = (my + k).clamp(0, fb.h as i32 - 1) as usize;
+                        format!("{y}:{:06x}", fb.px()[y * fb.w as usize + mx as usize] & 0xFFFFFF)
+                    })
+                    .collect::<Vec<_>>()
+                );
+            }
+            assert!(
+                (rows - want).abs() <= 1,
+                "{inches} in ({cm:.0} cm) drew {rows}px, wanted {want}±1"
+            );
+        }
+    }
+
+    /// D140: a ploughed road banks the push-off at the kerb: the cleared lane
+    /// draws a dirty-white fringe as tall as the heap against its kerb marker.
+    #[test]
+    fn a_ploughed_lane_banks_the_snow_at_the_kerb() {
+        let cm = 12.0 * 2.54;
+        let mut m = map::generate_with(5, 17, 17, Some(map::Biome::Temperate)).expect("map");
+        for y in 0..m.h {
+            for x in 0..m.w {
+                m.with_tile_mut(x, y, |t| {
+                    t.kind = Kind::Grass;
+                    t.corner = [4; 4];
+                    t.prop = map::Prop::None;
+                });
+            }
+        }
+        m.with_tile_mut(12, 12, |t| { t.kind = Kind::Road; });
+        let mut cleared = Cleared::default();
+        cleared.0.insert((12, 12), 2); // the lane, ploughed down
+        cleared.0.insert((12, 11), 1); // its heap marker (the verge above it)
+        let wx = WeatherLook {
+            depth_cm: cm,
+            snow_cover: 0.45,
+            temp_c: -3.0,
+            cloud: 0.9,
+            ..Default::default()
+        };
+        let cam = Camera::new(320, -180);
+        // The road's back edge p[0]→p[1] faces its heap marker above: the bank
+        // stands down from that line, on the road side.
+        let p = cam.corners(12, 12, [4.0; 4]);
+        let mx = ((p[0].0 + p[1].0) * 0.5).round() as i32;
+        let my = ((p[0].1 + p[1].1) * 0.5).round() as i32;
+        crate::snow::set_tone(Lying::Snow);
+        let mut fb = Framebuffer::new(512, 240);
+        draw_tile(
+            &mut fb, &cam, &m, 12, 12, 200, 0.0,
+            &WaterLook::default(), &wx, &SeasonLook::default(),
+            &crate::holiday::HolidayLook::default(), &cleared,
+            &crate::biome::Pair::default(),
+            &[], &[], &[], &DrivewayLayer::default(),
+        );
+        let col = mx as usize;
+        assert!(col > 2 && col + 2 < fb.w);
+        // The bank's own palette per k (as_lane draws it downwards, so k rows
+        // go below the kerb line), matched with the same rounding hair.
+        let snow = crate::snow::snow_colour();
+        let near = |a: Color, b: Color| -> bool {
+            (palette::r(a) as i32 - palette::r(b) as i32).abs() <= 2
+                && (palette::g(a) as i32 - palette::g(b) as i32).abs() <= 2
+                && (palette::b(a) as i32 - palette::b(b) as i32).abs() <= 2
+        };
+        let want = ((wx.depth_px() * 1.5).round() as i32).clamp(1, 10);
+        let mut rows = 0;
+        for k in 1..12i32 {
+            let band = palette::mix(
+                snow,
+                palette::rgb(0x8e, 0x92, 0x90),
+                (0.20 + 0.18 * k as f32 / want as f32 + 0.18 * wx.slush).min(0.55),
+            );
+            let (x, y) = (col as i32, my + k);
+            if x <= 0 || y < 0 || x >= fb.w as i32 - 1 || y >= fb.h as i32 {
+                break;
+            }
+            if near(fb.px()[y as usize * fb.w as usize + x as usize], band) {
+                rows += 1;
+            }
+        }
+        assert!(
+            (rows - want).abs() <= 1,
+            "a ploughed lane drew a {rows}px heap, wanted {want}±1"
+        );
+    }
+
+    /// The un-ploughed state: no heap, no fringe (the road keeps its thin lay).
+    #[test]
+    fn an_unploughed_lane_draws_no_heap() {
+        let cm = 12.0 * 2.54;
+        let mut m = map::generate_with(5, 17, 17, Some(map::Biome::Temperate)).expect("map");
+        for y in 0..m.h {
+            for x in 0..m.w {
+                m.with_tile_mut(x, y, |t| {
+                    t.kind = Kind::Grass;
+                    t.corner = [4; 4];
+                    t.prop = map::Prop::None;
+                });
+            }
+        }
+        m.with_tile_mut(4, 4, |t| { t.kind = Kind::Road; });
+        let wx = WeatherLook {
+            depth_cm: cm,
+            snow_cover: 0.45,
+            temp_c: -3.0,
+            cloud: 0.9,
+            ..Default::default()
+        };
+        let cam = Camera::new(320, -180);
+        let p = cam.corners(12, 12, [4.0; 4]);
+        let mx = ((p[0].0 + p[1].0) * 0.5).round() as i32;
+        let my = ((p[0].1 + p[1].1) * 0.5).round() as i32;
+        let mut fb = Framebuffer::new(512, 240);
+        crate::snow::set_tone(Lying::Snow);
+        draw_tile(
+            &mut fb, &cam, &m, 12, 12, 200, 0.0,
+            &WaterLook::default(), &wx, &SeasonLook::default(),
+            &crate::holiday::HolidayLook::default(), &Cleared::default(),
+            &crate::biome::Pair::default(),
+            &[], &[], &[], &DrivewayLayer::default(),
+        );
+        let col = mx as usize;
+        // No plough, no heap: the rows below the kerb line do not take the
+        // bank's own palette (they stay the lane's thin ploughed snow).
+        let snow = crate::snow::snow_colour();
+        let band = |t: f32| palette::mix(snow, palette::rgb(0x8e, 0x92, 0x90), t);
+        let near = |a: Color, b: Color| -> bool {
+            (palette::r(a) as i32 - palette::r(b) as i32).abs() <= 2
+                && (palette::g(a) as i32 - palette::g(b) as i32).abs() <= 2
+                && (palette::b(a) as i32 - palette::b(b) as i32).abs() <= 2
+        };
+        let mut rows = 0;
+        for k in 1..6i32 {
+            let y = my + k;
+            if y < 0 || y >= fb.h as i32 || col == 0 {
+                continue;
+            }
+            let c = fb.px()[y as usize * fb.w as usize + col];
+            if near(c, band((0.20 + 0.18 * k as f32 / 10.0).min(0.55))) {
+                rows += 1;
+            }
+        }
+        assert!(rows == 0, "no plough, no heap: {rows}px of bank");
+    }
+
+    /// B153a round 3 (1): a natural ground boundary (Grass next to Meadow)
+    /// under heavy snow must stay continuous snow with no green dither band.
+    #[test]
+    fn snow_cover_covers_material_border_without_green_speckle() {
+        let mut m = map::generate_with(5, 17, 17, Some(map::Biome::Temperate)).expect("map");
+        for y in 0..m.h {
+            for x in 0..m.w {
+                m.with_tile_mut(x, y, |t| {
+                    t.kind = if x < 8 { Kind::Grass } else { Kind::Meadow };
+                    t.corner = [4; 4];
+                    t.prop = map::Prop::None;
+                });
+            }
+        }
+        let wx = WeatherLook {
+            snow_cover: 1.0,
+            depth_cm: 20.0,
+            temp_c: -4.0,
+            cloud: 0.9,
+            ..Default::default()
+        };
+        let cam = Camera::new(320, -180);
+        let mut fb = Framebuffer::new(640, 280);
+        crate::snow::set_tone(Lying::Snow);
+        for x in 6..=9 {
+            draw_tile(
+                &mut fb, &cam, &m, x, 8, 200, 0.0,
+                &WaterLook::default(), &wx, &SeasonLook::default(),
+                &crate::holiday::HolidayLook::default(), &Cleared::default(),
+                &crate::biome::Pair::default(),
+                &[], &[], &[], &DrivewayLayer::default(),
+            );
+        }
+        let green = fb.px().iter().filter(|&&c| {
+            c != 0 && palette::g(c) as i32 > palette::r(c) as i32 + 16
+        }).count();
+        assert_eq!(green, 0, "snow border leaked {green} green dither pixels");
+    }
+
+    /// B153a round 3 (2): a leafless tree gives no shelter disc in snow, and
+    /// an evergreen under snow casts only a faint, thin ring (no green disc).
+    #[test]
+    fn bare_tree_gives_no_shelter_and_evergreen_ring_is_faint_in_snow() {
+        let look = crate::biome::look(map::Biome::Temperate);
+        let white = palette::rgb(0xf2, 0xf7, 0xfb);
+        let mut bare_fb = Framebuffer::new(120, 80);
+        bare_fb.px_mut().fill(white);
+        let winter = SeasonLook { bareness: 1.0, ..Default::default() };
+        sway_ground_shade(&mut bare_fb, 60, 40, TreeSpecies::Oak, 1, 0.5, &winter, 1.0, true, look);
+        assert!(
+            bare_fb.px().iter().all(|&c| c == white),
+            "bare tree painted shelter on snow"
+        );
+
+        let mut ever_fb = Framebuffer::new(120, 80);
+        ever_fb.px_mut().fill(white);
+        crate::snow::set_tone(Lying::Snow);
+        sway_ground_shade(&mut ever_fb, 60, 40, TreeSpecies::Spruce, 1, 0.5, &winter, 1.0, true, look);
+        // Center under the trunk stays white (thin ring, not a filled disc),
+        // and no pixel turns bright green.
+        assert_eq!(ever_fb.px()[38 * 120 + 60], white, "evergreen center should stay snow, not a filled disc");
+        let green = ever_fb.px().iter().filter(|&&c| {
+            palette::g(c) as i32 > palette::r(c) as i32 + 8
+        }).count();
+        assert_eq!(green, 0, "evergreen ring leaked {green} green pixels");
+        let ring = ever_fb.px().iter().filter(|&&c| c != white).count();
+        assert!(ring > 10, "evergreen should leave a faint ring, got {ring} px");
+    }
+
+    /// B153a round 3 (3): Japanese maple follows the winter season (bare
+    /// branches instead of unchanged red) and takes snow when still in leaf.
+    #[test]
+    fn japanese_maple_follows_season_and_takes_snow_when_leafy() {
+        let look = crate::biome::look(map::Biome::Temperate);
+        crate::snow::set_tone(Lying::Snow);
+
+        let mut win_fb = Framebuffer::new(100, 100);
+        let winter = SeasonLook { bareness: 1.0, ..Default::default() };
+        draw_park_tree(&mut win_fb, 50, 90, 1, TreeSpecies::JapaneseMaple, 2, 0.5, &winter, 0.9, look);
+        let red_winter = win_fb.px().iter().filter(|&&c| {
+            c != 0 && palette::r(c) as i32 > palette::g(c) as i32 + 40
+        }).count();
+        assert_eq!(red_winter, 0, "Japanese maple kept {red_winter} red leaf pixels in winter");
+
+        let mut aut_fb = Framebuffer::new(100, 100);
+        let autumn = SeasonLook { bareness: 0.2, ..Default::default() };
+        draw_park_tree(&mut aut_fb, 50, 90, 1, TreeSpecies::JapaneseMaple, 2, 0.5, &autumn, 0.95, look);
+        let snowy = aut_fb.px().iter().filter(|&&c| {
+            c != 0 && palette::r(c) > 200 && palette::g(c) > 200 && palette::b(c) > 200
+        }).count();
+        assert!(snowy > 15, "still-leafy maple should carry snow ({snowy} white px)");
+    }
+
+    /// B153a round 3 (4): unploughed roads take a grey slush/snow cover in
+    /// heavy snow, visibly brighter than ploughed asphalt.
+    #[test]
+    fn unploughed_lane_takes_grey_slush_and_ploughed_clears() {
+        let wx = WeatherLook {
+            snow_cover: 1.0,
+            depth_cm: 20.0,
+            temp_c: -3.0,
+            cloud: 0.9,
+            ..Default::default()
+        };
+        let unploughed = weatherise(CARRIAGEWAY, &road(), &wx, 4, 4);
+        let ploughed_wx = WeatherLook { snow_cover: wx.snow_cover * 0.08, ..wx };
+        let ploughed = weatherise(CARRIAGEWAY, &road(), &ploughed_wx, 4, 4);
+        assert!(
+            lum(unploughed) > lum(ploughed) + 55.0,
+            "unploughed ({:.1}) should be visibly snow/slush-covered vs ploughed ({:.1})",
+            lum(unploughed),
+            lum(ploughed)
+        );
+    }
+
+    /// B153a round 3 (2b): bushes under heavy snow are snow-draped, not bright
+    /// green discs.
+    #[test]
+    fn bush_under_heavy_snow_is_snow_draped() {
+        let look = crate::biome::look(map::Biome::Temperate);
+        crate::snow::set_tone(Lying::Snow);
+        let mut fb = Framebuffer::new(60, 60);
+        draw_bush(&mut fb, 30, 40, 1, 0.5, 1.0, look);
+        let total = fb.px().iter().filter(|&&c| c != 0).count();
+        let bright_green = fb.px().iter().filter(|&&c| {
+            c != 0 && palette::g(c) as i32 > palette::r(c) as i32 + 20
+        }).count();
+        assert!(total > 20);
+        assert!(bright_green == 0, "snowy bush leaked {bright_green} bright green pixels");
+    }
+}
+
+/// B205 r2: the share of the sky a flat water surface reflects towards the iso
+/// camera (Schlick, n = 1.33, seen 26.57° above the horizon: ~7 %).
+#[inline]
+pub(crate) fn water_fresnel() -> f32 {
+    let cos_i = (crate::light::CAMERA_ELEVATION_DEG as f32).to_radians().sin();
+    crate::light::schlick(cos_i, crate::light::N_WATER)
+}
+
+/// B309: low props scattered over a whole tile (blades, flowers, stones,
+/// weeds), as opposed to things that stand on one foot (a tree, a lamp).
+fn ground_cover(p: Prop) -> bool {
+    matches!(p, Prop::Meadow(_) | Prop::TallGrass(_) | Prop::Reeds(_) | Prop::Stone(_) | Prop::Scrub(_) | Prop::Bush(_))
+}
+
+
+#[cfg(test)]
+mod b309_tests {
+    use super::*;
+
+    #[test]
+    fn only_scattered_cover_is_ground_cover() {
+        assert!(ground_cover(Prop::TallGrass(0)));
+        assert!(ground_cover(Prop::Meadow(1)));
+        assert!(!ground_cover(Prop::Boulder(0)));
+        assert!(!ground_cover(Prop::Log(0)));
+    }
+}
+
+/// B302 item 3: snow on a deciduous crown. The gate forced a lying cover on
+/// 2026-10-15 and every temperate, highlands, tundra and alpine sheet showed
+/// full autumn crowns over a white lawn. Snow lies after the leaves are down,
+/// so once the cover is real a broadleaf sheds its crown.
+#[cfg(test)]
+mod b302_snow_tests {
+    use super::*;
+
+    fn autumn() -> SeasonLook {
+        SeasonLook { autumn: 0.85, litter: 0.6, ..SeasonLook::default() }
+    }
+
+    /// Autumn crown pixels: yellow-orange leaves (r well over g over b). The
+    /// bar sits above the bare bark (the temperate trunk #7b5537 shaded
+    /// 0.94-1.06 per variant reaches r 130), so only leaves count.
+    fn autumn_px(fb: &Framebuffer) -> usize {
+        (0..fb.w * fb.h)
+            .filter(|&i| {
+                let c = fb.px()[i];
+                if palette::alpha(c) == 0 {
+                    return false;
+                }
+                let (r, g, b) =
+                    (palette::r(c) as i32, palette::g(c) as i32, palette::b(c) as i32);
+                r > 140 && r > g + 18 && g > b + 10
+            })
+            .count()
+    }
+
+    fn draw(snow: f32) -> Framebuffer {
+        let mut fb = Framebuffer::new(96, 64);
+        fb.clear(0);
+        let look = crate::biome::look(map::Biome::Temperate);
+        for (i, sp) in [TreeSpecies::Oak, TreeSpecies::Maple, TreeSpecies::Birch]
+            .into_iter()
+            .enumerate()
+        {
+            draw_tree_dispatch(
+                &mut fb,
+                16 + i as i32 * 32,
+                56,
+                sp,
+                0,
+                (i + 1) as u8,
+                0.4,
+                &autumn(),
+                snow,
+                false,
+                false,
+                look,
+            );
+        }
+        fb
+    }
+
+    #[test]
+    fn lying_snow_drops_the_autumn_crown() {
+        let dry = autumn_px(&draw(0.0));
+        let snowy = autumn_px(&draw(1.0));
+        assert!(dry > 60, "the autumn trees must show their leaves first: {dry} px");
+        assert!(
+            snowy * 6 < dry,
+            "a snowed wood still holds {snowy} autumn px against {dry} without snow"
+        );
+    }
+
+    #[test]
+    fn a_thin_cover_leaves_a_few_crowns_and_a_deep_one_clears_them() {
+        // A per-tree threshold: at a trace of snow most crowns stay, at a deep
+        // cover every tree is bare.
+        let thin = (0..8).filter(|&i| snow_sheds(0.22, i as f32 / 8.0)).count();
+        let deep = (0..8).filter(|&i| snow_sheds(0.9, i as f32 / 8.0)).count();
+        assert!(!snow_sheds(0.1, 0.5), "no snow, no shed leaves");
+        assert!(thin < 4, "a trace of snow shed {thin} of 8 crowns");
+        assert_eq!(deep, 8, "a deep cover left {} of 8 crowns", 8 - deep);
     }
 }

@@ -1,0 +1,11 @@
+#!/bin/sh
+# XDG autostart hook for the system packages (B238): desktops that never start
+# systemd's graphical-session.target (XFCE, Cinnamon, MATE, Hyprland) would never
+# start the user service. Start it here when the user enabled it; do nothing
+# otherwise, and nothing when it is already running.
+command -v systemctl >/dev/null 2>&1 || exit 0
+systemctl --user is-enabled --quiet citylive-2.service 2>/dev/null || exit 0
+systemctl --user is-active --quiet citylive-2.service && exit 0
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY 2>/dev/null || true
+exec systemctl --user start citylive-2.service

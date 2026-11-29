@@ -33,8 +33,11 @@ pub struct Weather {
     pub wind_dir: Option<f32>,
     /// Visibility, metres (from `visibility`).
     pub visibility: Option<f32>,
-    /// Snow depth / accumulation reported by Open-Meteo, if present.
+    /// Snowfall rate, cm in the last hour (Open-Meteo `snowfall`).
     pub snow: Option<f32>,
+    /// B153a/D140: standing snow depth, cm (Open-Meteo `snow_depth`, reported
+    /// in metres). `None` = not reported (the book builds its own from the rate).
+    pub snow_depth: Option<f32>,
     /// WMO weather code (0..99).  Type (rain/snow/fog/thunder) derives from it.
     pub code: u16,
     /// ~12 h projection for the HUD forecast line.
@@ -64,6 +67,7 @@ impl Default for Weather {
             wind_dir: None,
             visibility: None,
             snow: None,
+            snow_depth: None,
             code: 2,
             proj: Projection::default(),
         }
@@ -72,6 +76,11 @@ impl Default for Weather {
 
 /// Port of `wfx` (city.js:1483): boolean precipitation-type flags from the
 /// WMO code + cloud cover.
+///
+/// B153a: the original flags folded freezing rain into rain, hail into thunder
+/// and rime fog into fog. Those folds are kept (the sim and the ground still
+/// ask "is the sky wet?"), but the finer facts now have their own flags, and
+/// [`Weather::condition`] gives the exact per-code condition.
 pub struct Flags {
     pub fog: bool,
     pub drizzle: bool,
@@ -82,6 +91,123 @@ pub struct Flags {
     /// WMO codes 30-35: a sandstorm or a dust storm (D66: the desert's idiom
     /// for what is rain everywhere else).
     pub dust: bool,
+    /// 56, 57, 66, 67: rain or drizzle that freezes on contact (glaze ice).
+    pub freezing: bool,
+    /// 96, 99: a thunderstorm with hail.
+    pub hail: bool,
+    /// 48: depositing rime fog (frosted trees and fences).
+    pub rime: bool,
+    /// 77: snow grains.
+    pub grains: bool,
+    /// 80-82, 85, 86: showers (bursts with sun between), not steady fall.
+    pub showers: bool,
+}
+
+/// How hard it falls, for the codes that come in degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Degree {
+    Light,
+    Moderate,
+    Heavy,
+}
+
+/// B153a: every WMO code Open-Meteo sends has its own condition (the 28 codes
+/// 0,1,2,3,45,48,51..57,61..67,71..77,80..82,85,86,95,96,99). Codes outside
+/// that set map to the nearest sensible one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Clear,
+    MainlyClear,
+    PartlyCloudy,
+    Overcast,
+    Fog,
+    RimeFog,
+    Drizzle(Degree),
+    FreezingDrizzle(Degree),
+    Rain(Degree),
+    FreezingRain(Degree),
+    Snow(Degree),
+    SnowGrains,
+    RainShowers(Degree),
+    SnowShowers(Degree),
+    Thunderstorm,
+    ThunderHail(Degree),
+    Dust,
+}
+
+impl Condition {
+    /// Short name for labels and the verification sheet.
+    pub fn name(&self) -> &'static str {
+        use Condition::*;
+        use Degree::*;
+        match self {
+            Clear => "clear",
+            MainlyClear => "mainly clear",
+            PartlyCloudy => "partly cloudy",
+            Overcast => "overcast",
+            Fog => "fog",
+            RimeFog => "rime fog",
+            Drizzle(Light) => "light drizzle",
+            Drizzle(Moderate) => "drizzle",
+            Drizzle(Heavy) => "dense drizzle",
+            FreezingDrizzle(Heavy) => "dense freezing drizzle",
+            FreezingDrizzle(_) => "freezing drizzle",
+            Rain(Light) => "slight rain",
+            Rain(Moderate) => "moderate rain",
+            Rain(Heavy) => "heavy rain",
+            FreezingRain(Heavy) => "heavy freezing rain",
+            FreezingRain(_) => "freezing rain",
+            Snow(Light) => "slight snow",
+            Snow(Moderate) => "moderate snow",
+            Snow(Heavy) => "heavy snow",
+            SnowGrains => "snow grains",
+            RainShowers(Light) => "slight rain showers",
+            RainShowers(Moderate) => "rain showers",
+            RainShowers(Heavy) => "violent rain showers",
+            SnowShowers(Heavy) => "heavy snow showers",
+            SnowShowers(_) => "slight snow showers",
+            Thunderstorm => "thunderstorm",
+            ThunderHail(Heavy) => "thunderstorm, heavy hail",
+            ThunderHail(_) => "thunderstorm, slight hail",
+            Dust => "dust / sandstorm",
+        }
+    }
+}
+
+/// B153a: the conditions that come from the *other* fields (gusts, temperature,
+/// visibility, snowfall), not from the code. Several can hold at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Extras {
+    /// Gusts ≥ 62 km/h (Beaufort 8): trees bend hard, umbrellas turn out.
+    pub gale: bool,
+    /// Gusts ≥ 89 km/h (Beaufort 10): debris flies, the sea is rough.
+    pub storm_wind: bool,
+    /// Snow with strong wind and low visibility.
+    pub blizzard: bool,
+    /// A blizzard with under 400 m of sight.
+    pub whiteout: bool,
+    /// ≥ 32 °C: shimmer near roads, shade-seeking, busy fountains.
+    pub heat: bool,
+    /// ≥ 38 °C.
+    pub extreme_heat: bool,
+    /// ≤ -10 °C: breath plumes, steaming vents, frost.
+    pub bitter_cold: bool,
+    /// Visibility 1-5 km without a fog code.
+    pub mist: bool,
+    /// Visibility 5-10 km with no precipitation: a veil of haze.
+    pub haze: bool,
+}
+
+/// °F → °C.
+#[inline]
+pub fn f_to_c(f: f32) -> f32 {
+    (f - 32.0) / 1.8
+}
+
+/// °C → °F.
+#[inline]
+pub fn c_to_f(c: f32) -> f32 {
+    c * 1.8 + 32.0
 }
 
 impl Weather {
@@ -95,6 +221,80 @@ impl Weather {
             thunder: c >= 95,
             cloudy: self.cloud > 60.0,
             dust: (30..=35).contains(&c),
+            freezing: matches!(c, 56 | 57 | 66 | 67),
+            hail: c == 96 || c == 99,
+            rime: c == 48,
+            grains: c == 77,
+            showers: (80..=82).contains(&c) || c == 85 || c == 86,
+        }
+    }
+
+    /// Air temperature in °C (the field is °F, as requested from Open-Meteo).
+    pub fn temp_c(&self) -> f32 {
+        f_to_c(self.temp)
+    }
+
+    /// The exact condition for this snapshot's WMO code (B153a).
+    pub fn condition(&self) -> Condition {
+        use Condition::*;
+        use Degree::*;
+        match self.code {
+            0 => Clear,
+            1 => MainlyClear,
+            2 => PartlyCloudy,
+            3 => Overcast,
+            45 => Fog,
+            48 => RimeFog,
+            51 => Drizzle(Light),
+            53 => Drizzle(Moderate),
+            55 => Drizzle(Heavy),
+            56 => FreezingDrizzle(Light),
+            57 => FreezingDrizzle(Heavy),
+            61 => Rain(Light),
+            63 => Rain(Moderate),
+            65 => Rain(Heavy),
+            66 => FreezingRain(Light),
+            67 => FreezingRain(Heavy),
+            71 => Snow(Light),
+            73 => Snow(Moderate),
+            75 => Snow(Heavy),
+            77 => SnowGrains,
+            80 => RainShowers(Light),
+            81 => RainShowers(Moderate),
+            82 => RainShowers(Heavy),
+            85 => SnowShowers(Light),
+            86 => SnowShowers(Heavy),
+            95 => Thunderstorm,
+            96 => ThunderHail(Light),
+            99 => ThunderHail(Heavy),
+            30..=35 => Dust,
+            c if c > 99 => Thunderstorm,
+            c if c >= 70 => Snow(Moderate),
+            c if c >= 60 => Rain(Moderate),
+            c if c >= 50 => Drizzle(Moderate),
+            _ => Clear,
+        }
+    }
+
+    /// The conditions the other fields add (gusts, heat, cold, visibility).
+    pub fn extras(&self) -> Extras {
+        let f = self.flags();
+        let gust = self.gust.max(self.wind * 1.3);
+        let vis = self.visibility.unwrap_or(f32::INFINITY);
+        let tc = self.temp_c();
+        let snowing = f.snow;
+        let precip_any = snowing || f.rain || f.drizzle || f.thunder;
+        let blizzard = snowing && (gust >= 56.0 || self.wind >= 40.0) && vis <= 1_500.0;
+        Extras {
+            gale: gust >= 62.0,
+            storm_wind: gust >= 89.0,
+            blizzard,
+            whiteout: blizzard && vis <= 400.0,
+            heat: tc >= 32.0,
+            extreme_heat: tc >= 38.0,
+            bitter_cold: tc <= -10.0,
+            mist: !f.fog && !f.dust && (1_000.0..5_000.0).contains(&vis),
+            haze: !precip_any && !f.fog && !f.dust && (5_000.0..10_000.0).contains(&vis),
         }
     }
 
@@ -129,7 +329,7 @@ impl Weather {
 /// snow depth).  No API key is sent.
 pub fn url_for(lat: f64, lon: f64) -> String {
     format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_2m,apparent_temperature,precipitation,visibility,snowfall&minutely_15=precipitation,weather_code&hourly=weather_code,precipitation_probability,temperature_2m&forecast_days=2&temperature_unit=fahrenheit&timezone=auto"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_2m,apparent_temperature,precipitation,visibility,snowfall,snow_depth&minutely_15=precipitation,weather_code&hourly=weather_code,precipitation_probability,temperature_2m&forecast_days=2&temperature_unit=fahrenheit&timezone=auto"
     )
 }
 
@@ -157,6 +357,7 @@ struct OmCurrent {
     precipitation: Option<f32>,
     visibility: Option<f32>,
     snowfall: Option<f32>,
+    snow_depth: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +395,8 @@ pub fn parse(body: &str, now_ms: i64) -> Result<Weather, String> {
         wind_dir: cur.wind_direction_10m,
         visibility: cur.visibility,
         snow: cur.snowfall,
+        // D140: Open-Meteo reports the standing pack in metres; we speak cm.
+        snow_depth: cur.snow_depth.map(|m| (m * 100.0).max(0.0)),
         code: cur.weather_code.unwrap_or(0),
         proj: Projection::default(),
     };
@@ -400,6 +603,7 @@ impl Weather {
             wind_dir: None,
             visibility: None,
             snow: None,
+            snow_depth: None,
             code: code as u16,
             proj: Projection::default(),
         }
@@ -563,5 +767,90 @@ mod tests {
         assert_eq!(w.precip, 0.0);
         assert!(matches!(w.code, 0 | 2 | 3), "fallback code is clear-ish: {w:?}");
         let _ = d;
+    }
+
+    fn at(code: u16) -> Weather {
+        Weather { code, ..Weather::default() }
+    }
+
+    /// B153a: every code Open-Meteo sends maps to its own condition.
+    #[test]
+    fn every_wmo_code_has_its_own_condition() {
+        let codes = [
+            0u16, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86,
+            95, 96, 99,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for c in codes {
+            let cond = at(c).condition();
+            assert!(seen.insert(format!("{cond:?}")), "code {c} shares a condition: {cond:?}");
+        }
+        assert_eq!(seen.len(), 28);
+        // light / moderate / heavy are distinct within a family.
+        assert_ne!(at(61).condition(), at(63).condition());
+        assert_ne!(at(63).condition(), at(65).condition());
+        assert_ne!(at(71).condition(), at(75).condition());
+        assert_ne!(at(80).condition(), at(82).condition());
+    }
+
+    #[test]
+    fn freezing_types_glaze_and_hail_is_not_rain() {
+        for c in [56u16, 57, 66, 67] {
+            let f = at(c).flags();
+            assert!(f.freezing, "{c}");
+        }
+        for c in [51u16, 53, 55, 61, 63, 65, 80, 82] {
+            assert!(!at(c).flags().freezing, "{c} must not glaze");
+        }
+        for c in [96u16, 99] {
+            let f = at(c).flags();
+            assert!(f.hail && f.thunder && !f.rain && !f.freezing, "{c}");
+        }
+        assert!(!at(95).flags().hail, "a plain thunderstorm has no hail");
+        assert!(!at(65).flags().hail, "rain is not hail");
+        assert!(at(48).flags().rime && at(48).flags().fog && !at(45).flags().rime);
+        assert!(at(77).flags().grains && at(77).flags().snow && !at(75).flags().grains);
+        assert!(at(81).flags().showers && at(85).flags().showers && !at(63).flags().showers);
+    }
+
+    #[test]
+    fn gust_wind_heat_cold_thresholds() {
+        let mut w = Weather { code: 3, gust: 60.0, wind: 30.0, ..Weather::default() };
+        assert!(!w.extras().gale, "60 km/h is not yet a gale");
+        w.gust = 62.0;
+        assert!(w.extras().gale && !w.extras().storm_wind);
+        w.gust = 90.0;
+        assert!(w.extras().storm_wind);
+        // Blizzard: snow + gusts + low visibility, and not otherwise.
+        let mut b = Weather { code: 75, gust: 70.0, wind: 45.0, visibility: Some(300.0), ..Weather::default() };
+        assert!(b.extras().blizzard && b.extras().whiteout);
+        b.visibility = Some(900.0);
+        assert!(b.extras().blizzard && !b.extras().whiteout);
+        b.visibility = Some(12_000.0);
+        assert!(!b.extras().blizzard, "good visibility is not a blizzard");
+        b.code = 63;
+        b.visibility = Some(300.0);
+        assert!(!b.extras().blizzard, "rain is not a blizzard");
+        // Heat is °C ≥ 32 (the field is °F).
+        let mut h = Weather::default();
+        h.temp = c_to_f(31.9);
+        assert!(!h.extras().heat);
+        h.temp = c_to_f(32.1);
+        assert!(h.extras().heat && !h.extras().extreme_heat);
+        h.temp = c_to_f(39.0);
+        assert!(h.extras().extreme_heat);
+        let mut c = Weather::default();
+        c.temp = c_to_f(-9.0);
+        assert!(!c.extras().bitter_cold);
+        c.temp = c_to_f(-12.0);
+        assert!(c.extras().bitter_cold);
+        // Mist and haze come from visibility, not from the code.
+        let mut m = Weather { code: 3, visibility: Some(3_000.0), ..Weather::default() };
+        assert!(m.extras().mist && !m.extras().haze);
+        m.visibility = Some(8_000.0);
+        assert!(m.extras().haze && !m.extras().mist);
+        m.code = 45;
+        m.visibility = Some(300.0);
+        assert!(!m.extras().mist, "fog is not mist");
     }
 }

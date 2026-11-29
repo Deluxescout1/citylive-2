@@ -195,6 +195,12 @@ pub fn draw_pole(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i
 /// The wires between two poles, with a sag that grows with the span (B49b: the
 /// poles stand every fourth tile, so a span is several tiles long and a single
 /// short segment would read as a floating stick).
+/// One span of overhead cable: a two-span catenary, cheap.
+///
+/// B153a round 2: `iced` is how hard freezing rain or rime fog has wrapped
+/// the line: above a quarter, each cable carries a pale casing a pixel above
+/// it, so the wires read as glassy against a dark sky.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_wire(
     fb: &mut Framebuffer,
     cam: &Camera,
@@ -204,6 +210,7 @@ pub fn draw_wire(
     bx: i32,
     by: i32,
     span: i32,
+    iced: f32,
 ) {
     let (_, (tx0, ty0), _) = pole_geom(cam, map, ax, ay);
     let (_, (tx1, ty1), _) = pole_geom(cam, map, bx, by);
@@ -219,6 +226,17 @@ pub fn draw_wire(
         fb.line(q1, mid, WIRE);
         fb.line(mid, q2, WIRE);
         fb.line(q2, b, WIRE);
+        if iced > 0.25 {
+            // The ice sleeve: lighter, a little above the cable, thickest at
+            // the sag where meltwater ran and froze.
+            let k = (0.30 + 0.35 * iced).min(0.62);
+            let ice = crate::palette::rgb(0x9c, 0xbc, 0xd6);
+            let up = -1.0;
+            fb.line_blended((a.0, a.1 + up), (q1.0, q1.1 + up), ice, k);
+            fb.line_blended((q1.0, q1.1 + up), (mid.0, mid.1 + up), ice, k * 1.15);
+            fb.line_blended((mid.0, mid.1 + up), (q2.0, q2.1 + up), ice, k * 1.15);
+            fb.line_blended((q2.0, q2.1 + up), (b.0, b.1 + up), ice, k);
+        }
     }
 }
 
@@ -310,21 +328,31 @@ pub fn draw_small_cell(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32
 /// The panel plane sits at the wall head plus the roof's own rise, and is inset
 /// from the walls, which reads as "on the roof" from this camera without a
 /// bespoke roof map per building kind.
+///
+/// B105 item 7 (D102): the roofs on the plan were "an identical pair of blue
+/// panels on every roof". The count and the layout now vary roof by roof from
+/// the building's own seed: a full row, one array on the left half, a 2x2 block
+/// on a big flat deck, a strip along the parapet, three small panels in a line,
+/// or a single panel on the visible pitch. The glass also varies in tone. Which
+/// roofs have panels at all is the sim's business (about 30 % of them).
 pub fn draw_solar_roof(
     fb: &mut Framebuffer,
     cam: &Camera,
     o: &crate::city::CityObj,
     style: u8,
+    variant: u8,
     top_px: i32,
 ) {
-    let base = o.level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = o.level as i32 * crate::iso::height_unit();
     let top = base + top_px - 2;
     // The glass, in this roof's own tone, so a street of panels does not read as
-    // one big blue sheet.
-    let tone = match style % 3 {
-        0 => PANEL,
-        1 => palette::mix(PANEL, rgb(0x2a, 0x2c, 0x40), 0.35),
-        _ => palette::mix(PANEL, rgb(0x1c, 0x40, 0x40), 0.30),
+    // one big blue sheet. Style and variant together give distinct cell & frame tones.
+    let (tone, frame_c) = match (style as usize + variant as usize * 3) % 5 {
+        0 => (PANEL, PANEL_FRAME),
+        1 => (rgb(0x1e, 0x24, 0x34), rgb(0x3a, 0x40, 0x4a)), // all-black monocrystalline
+        2 => (palette::mix(PANEL, rgb(0x2a, 0x3c, 0x70), 0.35), PANEL_FRAME),
+        3 => (palette::mix(PANEL, rgb(0x1c, 0x42, 0x44), 0.35), rgb(0x6e, 0x76, 0x80)),
+        _ => (rgb(0x28, 0x38, 0x52), rgb(0x4a, 0x50, 0x58)),
     };
     let mut quad =
         |a: (f32, f32, i32), b: (f32, f32, i32), c2: (f32, f32, i32), d: (f32, f32, i32)| {
@@ -335,7 +363,7 @@ pub fn draw_solar_roof(
                 cam.project(d.0, d.1, d.2),
             ];
             for i in 0..4 {
-                fb.line(p[i], p[(i + 1) % 4], PANEL_FRAME);
+                fb.line(p[i], p[(i + 1) % 4], frame_c);
             }
             fb.fill_poly(&p, tone);
             let hi = p
@@ -355,38 +383,104 @@ pub fn draw_solar_roof(
     if x1 - x0 < 0.35 || y1 - y0 < 0.35 {
         return;
     }
+    let wide = o.w.min(o.h) >= 3;
+    let along = |a: f32, b: f32, f: f32| a + (b - a) * f;
     if o.kind.is_massing() {
-        // A flat roof: the array lies on the deck, inset from the parapet, in one
-        // or two rows so a wide tower reads as a row of panels.
+        // A flat roof: the array lies on the deck, inset from the parapet, in
+        // varied non-twin layouts so no two neighbours' roofs match.
         let (dx0, dy0, dx1, dy1) = (x0 + 0.10, y0 + 0.10, x1 - 0.10, y1 - 0.10);
-        let cols = if o.w.min(o.h) >= 3 { 2 } else { 1 };
-        for c in 0..cols {
-            let ax = dx0 + (dx1 - dx0) * (c as f32 / cols as f32) + 0.05;
-            let bx = dx0 + (dx1 - dx0) * ((c + 1) as f32 / cols as f32) - 0.05;
+        let mut cell = |fx0: f32, fx1: f32, fy0: f32, fy1: f32| {
+            if fx1 - fx0 < 0.05 || fy1 - fy0 < 0.05 {
+                return;
+            }
             quad(
-                (ax, dy0, top),
-                (bx, dy0, top),
-                (bx, dy1, top),
-                (ax, dy1, top),
+                (along(dx0, dx1, fx0), along(dy0, dy1, fy0), top),
+                (along(dx0, dx1, fx1), along(dy0, dy1, fy0), top),
+                (along(dx0, dx1, fx1), along(dy0, dy1, fy1), top),
+                (along(dx0, dx1, fx0), along(dy0, dy1, fy1), top),
             );
+        };
+        if !wide {
+            match variant % 5 {
+                0 => cell(0.0, 0.42, 0.05, 0.95),
+                1 => cell(0.56, 0.96, 0.05, 0.85),
+                2 => cell(0.08, 0.92, 0.04, 0.44),
+                3 => {
+                    cell(0.04, 0.56, 0.04, 0.44);
+                    cell(0.04, 0.36, 0.54, 0.92);
+                }
+                _ => cell(0.18, 0.82, 0.52, 0.94),
+            }
+        } else {
+            match variant % 7 {
+                0 => cell(0.0, 1.0, 0.0, 0.38),
+                1 => {
+                    cell(0.0, 0.65, 0.0, 0.34);
+                    cell(0.25, 1.0, 0.54, 0.88);
+                }
+                2 => {
+                    cell(0.0, 0.42, 0.0, 0.42);
+                    cell(0.54, 1.0, 0.0, 0.32);
+                    cell(0.0, 0.60, 0.56, 0.96);
+                }
+                3 => cell(0.0, 0.95, 0.0, 0.24),
+                4 => cell(0.05, 0.48, 0.12, 0.88),
+                5 => {
+                    for r in 0..3 {
+                        let y_a = r as f32 * 0.33;
+                        cell(0.08, 0.88, y_a, y_a + 0.22);
+                    }
+                }
+                _ => {
+                    cell(0.05, 0.34, 0.08, 0.92);
+                    cell(0.44, 0.94, 0.08, 0.45);
+                }
+            }
         }
     } else {
-        // A pitched roof: one row of panels on the slope the camera sees, from
-        // the eave up toward the ridge, so it lies *on* the roof instead of
-        // floating over it.
-        let pitch = if o.w.min(o.h) >= 3 { 4 } else { 6 };
+        // A pitched roof: panels on the slope the camera sees, varied panel counts
+        // and asymmetrical cluster offsets (avoiding uniform twin-pair squares).
+        let pitch = if wide { 4 } else { 6 };
         let eave = top - pitch;
         let ymid = y0 + (y1 - y0) * 0.55;
-        let cols = if o.w.min(o.h) >= 3 { 2 } else { 1 };
-        for c in 0..cols {
-            let ax = x0 + (x1 - x0) * (c as f32 / cols as f32) + 0.06;
-            let bx = x0 + (x1 - x0) * ((c + 1) as f32 / cols as f32) - 0.06;
-            quad(
-                (ax, ymid, top),
-                (bx, ymid, top),
-                (bx, y1, eave),
-                (ax, y1, eave),
-            );
+        let band0 = 0.20 + 0.12 * (variant % 3) as f32;
+        match variant % 4 {
+            0 => {
+                // Continuous single bank along one end of the slope
+                let (ax, bx) = (along(x0, x1, 0.10), along(x0, x1, 0.68));
+                let (ya, yb) = (along(ymid, y1, band0), along(ymid, y1, (band0 + 0.52).min(0.95)));
+                quad((ax, ya, top), (bx, ya, top), (bx, yb, eave), (ax, yb, eave));
+            }
+            1 => {
+                // 3-4 varied cells across the slope
+                let cells = 3 + (variant as usize % 2);
+                for c in 0..cells {
+                    let f0 = c as f32 / cells as f32 + 0.04;
+                    let f1 = (c + 1) as f32 / cells as f32 - 0.04;
+                    let ax = along(x0, x1, f0);
+                    let bx = along(x0, x1, f1);
+                    let ya = along(ymid, y1, band0);
+                    let yb = along(ymid, y1, (band0 + 0.48).min(0.95));
+                    quad((ax, ya, top), (bx, ya, top), (bx, yb, eave), (ax, yb, eave));
+                }
+            }
+            2 => {
+                // Upper + lower staggered cluster (one wide, one short)
+                let spans = [(0.08f32, 0.78f32, 0.18f32, 0.48f32), (0.35, 0.90, 0.54, 0.86)];
+                for (fx0, fx1, fy0, fy1) in spans {
+                    let ax = along(x0, x1, fx0);
+                    let bx = along(x0, x1, fx1);
+                    let ya = along(ymid, y1, fy0);
+                    let yb = along(ymid, y1, fy1);
+                    quad((ax, ya, top), (bx, ya, top), (bx, yb, eave), (ax, yb, eave));
+                }
+            }
+            _ => {
+                // Off-center right bank
+                let (ax, bx) = (along(x0, x1, 0.36), along(x0, x1, 0.92));
+                let (ya, yb) = (along(ymid, y1, 0.22), along(ymid, y1, 0.76));
+                quad((ax, ya, top), (bx, ya, top), (bx, yb, eave), (ax, yb, eave));
+            }
         }
     }
 }
@@ -410,14 +504,18 @@ pub fn draw_solar_on_sprite(
     sx: i32,
     sy: i32,
     style: u8,
+    variant: u8,
 ) {
     if k.h < 10 || k.oy < 14 || k.w < 12 {
         return;
     }
     let hh = k.oy as f32;
-    // A tall block has a flat roof with a parapet; a cottage has a pitched roof
-    // whose near slope is the lower half of its top.
-    let flat = k.oy >= 36;
+    let real = crate::worldscale::is_real();
+    // Flat vs pitched roof: read the builder's own RoofInfo when present (form 0 is flat).
+    let flat = match k.roof {
+        Some(r) => r.form == 0,
+        None => k.oy >= if real { 72 } else { 36 },
+    };
     let (band_a, band_b) = if flat {
         (0.04f32, 0.18f32)
     } else {
@@ -451,28 +549,34 @@ pub fn draw_solar_on_sprite(
     deck_lum.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let deck = deck_lum[deck_lum.len() / 2];
     // Inset from the silhouette: the array keeps a clear margin from the parapet
-    // and the eaves.
-    let inset_x = ((x_hi - x_lo) as f32 * 0.16) as i32 + 2;
+    // and the eaves, and shifts slightly with `variant` so roofs do not look stamped.
+    let inset_left = ((x_hi - x_lo) as f32 * (0.14 + 0.05 * ((variant % 3) as f32))) as i32 + 2;
+    let inset_right = ((x_hi - x_lo) as f32 * 0.14) as i32 + 2;
     let (bx, by) = (sx - k.ox, sy - k.oy);
-    // The two roof axes on screen, and one cell's step along each (in tiles).
-    let (ax, ay) = (32.0f32, 16.0f32);
-    let cell_u = 0.28f32; // along +x (the ridge on a pitched roof)
-    let cell_v = 0.22f32; // down the near slope (+y)
+    // The two roof axes on screen, scaled with WorldScale (64x32 at real scale, 32x16 at old scale).
+    let (ax, ay) = (map::iso_consts::half_w() as f32, map::iso_consts::half_h() as f32);
+    let cell_u = 0.22f32 + 0.03 * (variant % 4) as f32; // along +x (the ridge)
+    let cell_v = 0.17f32 + 0.03 * ((variant / 4) % 3) as f32; // down the slope (+y)
     let (du, dv) = ((ax * cell_u, ay * cell_u), (-ax * cell_v, ay * cell_v));
-    let tone = match style % 3 {
-        0 => PANEL,
-        1 => palette::mix(PANEL, rgb(0x2a, 0x2c, 0x40), 0.35),
-        _ => palette::mix(PANEL, rgb(0x1c, 0x40, 0x40), 0.30),
+    let (tone, frame_c) = match (style as usize + variant as usize * 3) % 5 {
+        0 => (PANEL, PANEL_FRAME),
+        1 => (rgb(0x1e, 0x24, 0x34), rgb(0x3a, 0x40, 0x4a)),
+        2 => (palette::mix(PANEL, rgb(0x2a, 0x3c, 0x70), 0.35), PANEL_FRAME),
+        3 => (palette::mix(PANEL, rgb(0x1c, 0x42, 0x44), 0.35), rgb(0x6e, 0x76, 0x80)),
+        _ => (rgb(0x28, 0x38, 0x52), rgb(0x4a, 0x50, 0x58)),
     };
-    // The grid's origin: the roof band's top-left, stepped in by the margin.
     let origin = (
-        (bx + x_lo + inset_x) as f32,
-        (by + ra as i32) as f32 + (hh * 0.02),
+        (bx + x_lo + inset_left) as f32,
+        (by + ra as i32) as f32 + (hh * (0.02 + 0.015 * ((variant / 3) % 3) as f32)),
     );
-    let span_x = (x_hi - x_lo - inset_x * 2) as f32;
+    let span_x = (x_hi - x_lo - inset_left - inset_right) as f32;
     let span_y = (rb.saturating_sub(ra + 1)) as f32;
-    let n_u = ((span_x / (ax * cell_u)) as i32 + 1).clamp(1, 5);
+    let n_u = ((span_x / (ax * cell_u)) as i32 + 1).clamp(1, 6);
     let n_v = ((span_y / (ay * cell_v)) as i32 + 1).clamp(1, 3);
+    // Diverse cluster rules so neighbouring solar roofs avoid twin-pair uniformity:
+    // 0: full uneven strip, 1: single ridge row, 2: skip every 2nd/3rd bay,
+    // 3: L-cluster, 4: checkerboard staggered panels, 5: compact 3-panel block.
+    let layout = variant % 6;
     let opaque_at = |px: i32, py: i32| -> Option<palette::Color> {
         if px < 0 || py < 0 || px >= k.w as i32 || py >= k.h as i32 {
             return None;
@@ -480,24 +584,30 @@ pub fn draw_solar_on_sprite(
         let c = k.px[py as usize * k.w + px as usize];
         (c != palette::TRANSPARENT).then_some(c)
     };
+    let gap = if real { 2.0f32 } else { 1.0f32 };
     for iv in 0..n_v {
         for iu in 0..n_u {
+            let draw = match layout {
+                0 => !(iv > 0 && iu == 0),
+                1 => iv == 0,
+                2 => !(n_u > 2 && iu % 3 == 2),
+                3 => iv == 0 || iu >= n_u / 2,
+                4 => (iu + iv) % 2 == 0 || n_u <= 2,
+                _ => iu < 3 && (iv == 0 || iu == 0),
+            };
+            if !draw {
+                continue;
+            }
             let (ox, oy) = (
                 origin.0 + du.0 * iu as f32 + dv.0 * iv as f32,
                 origin.1 + du.1 * iu as f32 + dv.1 * iv as f32,
             );
-            // Cell corners, shrunk a pixel so the roof shows between rows.
-            // A two-pixel gap on every side, so the roof shows between the rows
-            // (and between the columns) at 1×.
             let quad = [
                 (ox + 0.5, oy + 1.0),
-                (ox + du.0 - 1.5, oy + du.1),
-                (ox + du.0 + dv.0 - 1.5, oy + du.1 + dv.1 - 1.5),
-                (ox + dv.0 + 0.5, oy + dv.1 - 1.5),
+                (ox + du.0 - gap, oy + du.1),
+                (ox + du.0 + dv.0 - gap, oy + du.1 + dv.1 - gap),
+                (ox + dv.0 + 0.5, oy + dv.1 - gap),
             ];
-            // Off the roof, or on a rooftop box (much brighter than the deck):
-            // no panel there. **All four corners** are tested, so a panel never
-            // hangs over an eave or half onto a plant room.
             let mut fits = true;
             for (qx, qy) in quad {
                 let Some(px) = opaque_at((qx - bx as f32) as i32, (qy - by as f32) as i32) else {
@@ -512,9 +622,8 @@ pub fn draw_solar_on_sprite(
             if !fits {
                 continue;
             }
-            // A light frame, the glass, and the cell rows a shade darker.
             for i in 0..4 {
-                fb.line(quad[i], quad[(i + 1) % 4], PANEL_FRAME);
+                fb.line(quad[i], quad[(i + 1) % 4], frame_c);
             }
             fb.fill_poly(&quad, tone);
             let mid = (
@@ -530,7 +639,6 @@ pub fn draw_solar_on_sprite(
                 quad[1].1 + (mid.1 - quad[1].1) * 0.55,
             );
             fb.line(a, b, palette::shade(tone, 0.80));
-            // A sheen along the highest edge: glass catching the light.
             fb.line(quad[0], quad[1], PANEL_LIT);
         }
     }

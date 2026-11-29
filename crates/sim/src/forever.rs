@@ -18,6 +18,10 @@
 use crate::{District, Era, LotKind, Sim, Stage, HOUSE_SECONDS};
 use map::rng::Rng;
 
+/// B121b: one shop per this many residents, and the reach a district's shop serves.
+pub const SHOP_RESIDENTS: u32 = 60;
+pub const SHOP_NEAR: i32 = 14;
+
 /// How tall a tower may get at this age of the city (B26c: the downtown keeps
 /// rising — 20 storeys at day 30, ~40 by day 180).
 // B39/D62: density is gated by **population**, not by the calendar, so a slow
@@ -41,6 +45,21 @@ impl Sim {
     /// The next denser thing this plot could become, or a taller rebuild.
     /// `None` means the plot is at its ceiling.
     fn rebuild_target(&self, i: usize, days: f64, lvl: u8) -> Option<(LotKind, u8)> {
+        let t = self.rebuild_target_free(i, days, lvl)?;
+        // B252 stage C: a block just in front of a big park stays low: a house
+        // may become a terrace, nothing goes taller. (Asked only of a lot that
+        // would grow: asked of every lot on every step it cost 0.35 s a sim day.)
+        let l = &self.lots[i];
+        if self.in_front_of_big_park(l.x, l.y) {
+            return match (l.kind, t.0) {
+                (LotKind::House, LotKind::Townhouse) if l.storeys < crate::blocks::FRONT_OF_PARK_STOREYS => Some(t),
+                _ => None,
+            };
+        }
+        Some(t)
+    }
+
+    fn rebuild_target_free(&self, i: usize, days: f64, lvl: u8) -> Option<(LotKind, u8)> {
         let l = &self.lots[i];
         let d = self.district_at(l.x, l.y);
         // B99: and never taller than the room under the land line.
@@ -53,14 +72,28 @@ impl Sim {
             (LotKind::House, District::Core) if days < 30.0 => None,
             (LotKind::House, District::Core) => Some((LotKind::Townhouse, 0)),
             (LotKind::House, District::Suburb) if lvl < 2 || days < 25.0 => None,
+            // D177/B194: the edge of town keeps its houses.
+            (LotKind::House, _) if self.lot_target(l.x, l.y, l.w, l.h) < 2.6 => None,
             (LotKind::House, _) => Some((LotKind::Townhouse, 0)),
             (LotKind::Townhouse, District::Suburb) if days < 40.0 => None,
-            (LotKind::Townhouse, _) if lvl >= 2 && self.residents() >= MID_RISE_MIN_POP => {
+            // B171: a land the grid cannot hold (islands, marsh: `cramped_land`) cannot
+            // spread, so it never reaches the mid-rise population by growing out; it
+            // stalled a few residents under the gate (764 of 800 on the islands seed,
+            // 118 terraces and no apartment for ever). Such a town goes up instead.
+            // B194: elsewhere terraces only become flats where the height plan is mid-rise.
+            (LotKind::Townhouse, _)
+                if lvl >= 2
+                    && (self.cramped_land()
+                        || (self.residents() >= MID_RISE_MIN_POP && self.lot_target(l.x, l.y, l.w, l.h) >= 4.0)) =>
+            {
                 Some((LotKind::Apartment, 0))
             }
             (LotKind::Townhouse, _) => None,
+            // B121b: a district keeps its shops. A shop is only built over when the
+            // town has more than its ratio of shops (one per SHOP_RESIDENTS) and another
+            // shop is near, so the people living round it still have somewhere to go.
             (LotKind::Shop | LotKind::Store, _)
-                if days >= 35.0 && self.residents() >= MID_RISE_MIN_POP =>
+                if days >= 35.0 && self.residents() >= MID_RISE_MIN_POP && self.can_spare_shop(i) =>
             {
                 Some((LotKind::Apartment, 0))
             }
@@ -70,21 +103,92 @@ impl Sim {
             (LotKind::Apartment, _)
                 if days >= 45.0
                     && self.residents() >= TOWER_MIN_POP
-                    && self.in_downtown_ripple(l.x, l.y, days) =>
+                    && self.in_downtown_ripple(l.x, l.y, days)
+                    // D186 (Q2): towers stay in the core ring.
+                    && self.skyline_r(l.x + l.w / 2, l.y + l.h / 2) < crate::skyline::CORE_R
+                    && !self.downtown_front(l.x, l.y, l.w, l.h) =>
             {
                 if cap >= 14 { Some((LotKind::Tower, 0)) } else { None }
             }
+            // D174/B190 round 2: up before out. On a wide frame the city keeps
+            // to the middle of the picture, so its homes go up instead: an
+            // apartment block gains floors (two or three at a time).
+            // D177/B194: up to its own planned height (the skyline plan, with
+            // its per-lot variety), inside the room under the land line, so
+            // the core rises and the edge stays low.
+            (LotKind::Apartment, d)
+                if self.wide_frame()
+                    && d != District::HighEnd
+                    && days >= 40.0
+                    && (self.residents() >= TOWER_MIN_POP
+                        || (self.residents() >= MID_RISE_MIN_POP && self.boxed_in()))
+                    && l.storeys + 2
+                        <= self
+                            .skyline_storeys(LotKind::Apartment, l.x, l.y, l.w, l.h)
+                            .min(self.headroom_storeys(l.x, l.y)) =>
+            {
+                let cap = self
+                    .skyline_storeys(LotKind::Apartment, l.x, l.y, l.w, l.h)
+                    .min(self.headroom_storeys(l.x, l.y));
+                Some((LotKind::Apartment, (cap - l.storeys).min(3)))
+            }
             (LotKind::Apartment, _) => None,
             // Only the downtown grows towers (B26b item 4).
-            (LotKind::Office, District::Downtown) if self.residents() >= TOWER_MIN_POP && cap >= 14 => {
+            // B194: a boxed-in city (no block left to open) goes up a little
+            // sooner, so its homes and jobs are not capped by the land it lacks.
+            // D186: in the core ring of the height plan an office goes up as a
+            // tower whatever its district, so the people the low mid ring no
+            // longer houses work and live in the core instead. D189: outside
+            // the downtown district only in the inner core (0.6 of the core
+            // ring), so the towers make one peak, not a wide wall.
+            (LotKind::Office, d)
+                if (d == District::Downtown || self.skyline_r(l.x + l.w / 2, l.y + l.h / 2) < crate::skyline::CORE_R * 0.6)
+                    && (self.residents() >= TOWER_MIN_POP
+                    || (self.residents() >= TOWER_MIN_POP * 3 / 4 && self.boxed_in()))
+                    && cap >= 14
+                    && self.skyline_r(l.x + l.w / 2, l.y + l.h / 2) < crate::skyline::CORE_R
+                    && !self.downtown_front(l.x, l.y, l.w, l.h) =>
+            {
                 Some((LotKind::Tower, 0))
             }
             (LotKind::Office, _) if self.residents() >= MID_RISE_MIN_POP => None,
             (LotKind::Office, _) => None,
             // A tower gains floors for as long as the city ages, up to the cap.
-            (LotKind::Tower, _) if l.storeys + 1 < cap => Some((LotKind::Tower, 3)),
+            // D189: up to its own planned height (a stepped downtown).
+            (LotKind::Tower, _) if l.storeys + 1 < self.tower_plan_cap(l.x, l.y, l.w, l.h, cap) => {
+                Some((LotKind::Tower, 3.min(self.tower_plan_cap(l.x, l.y, l.w, l.h, cap) - l.storeys)))
+            }
             _ => None,
         }
+    }
+
+    /// B121b: may this shop be built over? Only while the town has a sensible
+    /// ratio of street shops (one per `SHOP_RESIDENTS` residents) and another shop stands within `SHOP_NEAR` tiles.
+    pub(crate) fn can_spare_shop(&self, i: usize) -> bool {
+        let l = &self.lots[i];
+        let (mut shops, mut near) = (0u32, false);
+        for (j, o) in self.lots.iter().enumerate() {
+            if !o.finished() {
+                continue;
+            }
+            match o.kind {
+                LotKind::Shop | LotKind::Store => {
+                    shops += 1;
+                    if j != i && (o.x - l.x).abs() + (o.y - l.y).abs() <= SHOP_NEAR {
+                        near = true;
+                    }
+                }
+                // (a ground-floor shop in a tower or block serves the district too, but
+                // the ratio counts street shops: the high street is not given up for it)
+                _ if crate::econ::has_front(o) => {
+                    if (o.x - l.x).abs() + (o.y - l.y).abs() <= SHOP_NEAR {
+                        near = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        near && shops > self.residents() / SHOP_RESIDENTS + 1
     }
 
     /// Is this plot inside the downtown's ripple? It starts at the district
@@ -103,6 +207,23 @@ impl Sim {
     }
 
     /// D6: one rebuild a decision — the best-placed plot that can go denser.
+    /// D174/B190: can the built city still go up? True while some finished
+    /// plot on a street has a denser or taller rebuild waiting.
+    pub(crate) fn can_go_up(&self) -> bool {
+        let days = self.days();
+        if days < 12.0 {
+            return false;
+        }
+        let lvl = self.density_level();
+        (0..self.lots.len()).any(|i| {
+            let l = &self.lots[i];
+            l.finished()
+                && !matches!(l.kind, LotKind::Park | LotKind::LogCabin | LotKind::ThemeSite)
+                && self.has_lane_near(l.x, l.y, l.w, l.h)
+                && self.rebuild_target(i, days, lvl).is_some()
+        })
+    }
+
     pub(crate) fn redevelop(&mut self, rng: &mut Rng) -> bool {
         let days = self.days();
         let lvl = self.density_level();
@@ -111,7 +232,7 @@ impl Sim {
         }
         let mut cand: Option<(usize, f32)> = None;
         for (i, l) in self.lots.iter().enumerate() {
-            if !l.finished() || matches!(l.kind, LotKind::Park | LotKind::LogCabin) {
+            if !l.finished() || matches!(l.kind, LotKind::Park | LotKind::LogCabin | LotKind::ThemeSite) {
                 continue;
             }
             // B39: a plot that fronts only a worn path is the settlement, not a
@@ -137,10 +258,26 @@ impl Sim {
         };
         let d = self.district_at(x, y);
         let storeys = if lift > 0 {
-            (self.lots[i].storeys + lift).min(tower_cap(self.residents()))
+            let s = if next == LotKind::Tower {
+                // D189: a tower rises to its own plan (the downtown's peak).
+                (self.lots[i].storeys + lift).min(self.tower_plan_cap(x, y, w, h, tower_cap(self.residents())))
+            } else {
+                (self.lots[i].storeys + lift).min(tower_cap(self.residents()))
+            };
+            if next == LotKind::Apartment {
+                // D177: a lift never lands on a neighbour's height.
+                let (lo, hi) = crate::skyline::kind_range(next);
+                self.distinct_height(x, y, w, h, s, lo, hi.max(s))
+            } else {
+                s
+            }
         } else {
-            (self.storeys_for(next, d, x, y) + rng.usize(3) as u8)
-                .min(self.headroom_storeys(x, y).max(2))
+            // D177/B194: the skyline plan's height (it carries its own per-lot
+            // variety and keeps off the neighbours' heights). B252: a block in
+            // front of a big park stays low.
+            let _ = rng.usize(3);
+            let s = self.storeys_for(next, d, x, y, w, h).min(self.headroom_storeys(x, y).max(2));
+            if self.in_front_of_big_park(x, y) { s.min(crate::blocks::FRONT_OF_PARK_STOREYS) } else { s }
         };
         let l = &mut self.lots[i];
         l.kind = next;

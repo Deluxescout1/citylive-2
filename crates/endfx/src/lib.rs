@@ -7,6 +7,8 @@
 
 pub mod civic;
 pub mod kinds;
+pub mod live;
+pub mod wildfire;
 
 use render::ending::Fx;
 use render::terrain::WeatherLook;
@@ -53,6 +55,7 @@ pub struct Tracker {
     pub overlay_epoch: u64,
     pub overlay_kind: u8,
     pub lots: usize,
+    pub vehicle_era: u8,
 }
 
 /// Burning and smouldering lots, for the smoke and the glow.
@@ -61,15 +64,15 @@ pub fn marks(s: &sim::Sim, objs: &[render::CityObj]) -> Vec<(f32, f32, u8, f32)>
     for (i, l) in s.lots.iter().enumerate() {
         let mut code = s.ruin_of(i);
         // The smog's smokestacks: every works chimney smokes.
-        if code != sim::ending::R_FIRE
-            && code != sim::ending::R_RUBBLE
+        if code != sim::ending::R_RUBBLE
             && l.kind == sim::LotKind::Industry
             && s.ending.kind == sim::ending::Ending::Smog
             && s.ending_phase().0 >= sim::ending::Phase::Warning
         {
             code = 20;
         }
-        if code != sim::ending::R_FIRE && code != sim::ending::R_RUBBLE && code != sim::ending::R_FROST && code != 20 {
+        // B161: a burning lot is the civic layer's animated fire, not a mark.
+        if code != sim::ending::R_RUBBLE && code != sim::ending::R_FROST && code != 20 {
             continue;
         }
         // Frost drifts on a share of the lots only (they are many).
@@ -77,10 +80,10 @@ pub fn marks(s: &sim::Sim, objs: &[render::CityObj]) -> Vec<(f32, f32, u8, f32)>
             continue;
         }
         let z = match (code, objs.get(i)) {
-            (20, Some(o)) => o.level as f32 * render::iso::HEIGHT_UNIT as f32 + o.wall_height() as f32 + 14.0,
+            (20, Some(o)) => o.level as f32 * render::iso::height_unit() as f32 + o.wall_height() as f32 + 14.0,
             (sim::ending::R_FROST, _) => 0.0,
-            (sim::ending::R_FIRE, Some(o)) => o.level as f32 * render::iso::HEIGHT_UNIT as f32 + o.wall_height() as f32 * 0.62,
-            (_, Some(o)) => o.level as f32 * render::iso::HEIGHT_UNIT as f32 + 8.0,
+            (sim::ending::R_FIRE, Some(o)) => o.level as f32 * render::iso::height_unit() as f32 + o.wall_height() as f32 * 0.62,
+            (_, Some(o)) => o.level as f32 * render::iso::height_unit() as f32 + 8.0,
             _ => 10.0,
         };
         out.push((l.x as f32 + l.w as f32 * 0.5, l.y as f32 + l.h as f32 * 0.5, code, z));
@@ -129,7 +132,9 @@ pub fn sync(
         tr.overlay_epoch = 0;
     }
     redraw |= scene.set_ending(f);
-    let rebuild = s.ruin_epoch() != tr.ruin_epoch || s.lots.len() != tr.lots;
+    let rebuild = s.ruin_epoch() != tr.ruin_epoch
+        || s.lots.len() != tr.lots
+        || s.tech.vehicle_era() != tr.vehicle_era;
     (redraw, rebuild)
 }
 
@@ -137,6 +142,7 @@ pub fn sync(
 pub fn rebuilt(tr: &mut Tracker, s: &sim::Sim) {
     tr.ruin_epoch = s.ruin_epoch();
     tr.lots = s.lots.len();
+    tr.vehicle_era = s.tech.vehicle_era();
 }
 
 /// Take out the converted residents (the AI ending's `lift == 255` marker) and
@@ -219,6 +225,18 @@ pub fn weather(look: &mut WeatherLook, s: &sim::Sim) {
             fog = 0.1 * r(u, 1.0, 1.6) * (1.0 - r(u, 2.4, 3.0));
         }
         Ending::Decline => {}
+        Ending::Nuke => {
+            // B246: the dust the shockwave lifts, then the ash pall: the light
+            // goes brown-grey and the clouds close over for the aftermath.
+            let secs = (u - 1.0).max(0.0) * v.dur.max(1.0);
+            let blast = if u >= 1.0 { r(secs, 3.0, 90.0) } else { 0.0 };
+            dust = 0.62 * blast * (1.0 - 0.6 * r(u, 2.5, 3.6));
+            fog = 0.18 * blast * (1.0 - r(u, 2.4, 3.2));
+            // The fair-weather clouds are blown away while the mushroom cloud
+            // stands (they would draw over it); the pall is the dust and the
+            // sky's ash wash. Then the overcast closes in.
+            cloud = if u >= 1.0 && u < 2.45 { -1.0 } else { 0.8 * blast * (1.0 - r(u, 2.8, 3.4)) };
+        }
     }
     look.dust = look.dust.max(dust);
     look.fog = look.fog.max(fog);

@@ -1,0 +1,19 @@
+[package]
+name = "fuelprice"
+description = "CityLive Iso fuel prices (B242): real local pump prices for the station price boards, from public keyless sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+# Only the live refresh needs the HTTPS client; `render` pulls this crate in for
+# the `Sign` type alone and never turns the feature on itself.
+world = { path = "../world", optional = true }
+
+[features]
+# The real HTTPS client (pure-Rust rustls) for the weekly refresh.
+net = ["dep:world", "world/net"]

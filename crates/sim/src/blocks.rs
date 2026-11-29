@@ -24,6 +24,17 @@ pub const PITCH: i32 = 9;
 const AVENUE_EVERY: i32 = 3;
 /// The cell being filled must be this full before the next one opens.
 const FILL_BEFORE_OPEN: f32 = 0.55;
+/// D174/B190: blocks a young town may open before density gates its spread.
+const SPREAD_FREE_BLOCKS: u32 = 24;
+/// D174/B190: residents per open block a city must hold before it opens
+/// another (the old map's city held ~76 per block at day 50 with no gate).
+const SPREAD_DENSITY: u32 = 100;
+/// D174/B190: the widest the planned city may grow, in tiles (162 - 2 x 16,
+/// the old desktop map inside its 10 % ring).
+pub const CITY_SPAN_MAX: i32 = 130;
+/// D174/B190 round 2: the share of a wide frame's width the planned city may
+/// fill; the rest, at both sides, stays countryside.
+pub const CITY_SIDE_SHARE: f32 = 0.60;
 
 /// What a planned lot is for; the kind follows the district and the era at the
 /// moment it is staked, so a block reserved in the town era can go mid-rise
@@ -76,7 +87,68 @@ pub struct Blocks {
     /// Why cells were skipped: out of bounds, steep, old core, water line,
     /// did not reach the network, countryside ring.
     pub skip_why: [u32; 6],
+    /// B194: the last answer to "is the city boxed in?", keyed on the open and
+    /// skipped cell counts (the only things that change it), so the height
+    /// plan can ask per lot without a ring scan each time. `u64::MAX` = none.
+    pub(crate) boxed_memo: std::sync::atomic::AtomicU64,
+    /// B252 stage B (D209): the parks the grid plans, worked out once from the
+    /// alignment and the map (never saved: a loaded city works them out again
+    /// the same way, and reads which are built off its lots).
+    reserves: std::sync::OnceLock<Vec<ParkReserve>>,
+    /// Set while a planned park is being staked (its own ground is not barred).
+    opening_park: bool,
 }
+
+/// B252 stage B (D209, D202): a park planned on the grid, a run of whole cells
+/// (`ni` x `nj` from cell `(i0, j0)`). Its outer streets are laid; the street
+/// lines inside it never are, so it is one lot: a neighbourhood park of one or
+/// two blocks, or the central park of three blocks by two or three, framed by
+/// avenues.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParkReserve {
+    pub i0: i32,
+    pub j0: i32,
+    pub ni: i32,
+    pub nj: i32,
+    pub central: bool,
+}
+
+impl ParkReserve {
+    pub fn has(&self, c: (i32, i32)) -> bool {
+        c.0 >= self.i0 && c.0 < self.i0 + self.ni && c.1 >= self.j0 && c.1 < self.j0 + self.nj
+    }
+    pub fn cells(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        (self.j0..self.j0 + self.nj).flat_map(move |j| (self.i0..self.i0 + self.ni).map(move |i| (i, j)))
+    }
+    /// B252 stage C (the supervisor's stage-B answer 1): the blocks just in
+    /// front of the park on screen, one block deep, the corner included. The
+    /// camera looks from larger x + y, so a tall building there stands over the
+    /// park in the picture.
+    pub fn in_front(&self, c: (i32, i32)) -> bool {
+        let (i, j) = c;
+        let (ei, ej) = (self.i0 + self.ni, self.j0 + self.nj);
+        (i == ei && j >= self.j0 && j <= ej) || (j == ej && i >= self.i0 && i <= ei)
+    }
+    /// Within `n` blocks of the park (any direction, corners included).
+    pub fn within(&self, c: (i32, i32), n: i32) -> bool {
+        c.0 >= self.i0 - n && c.0 < self.i0 + self.ni + n && c.1 >= self.j0 - n && c.1 < self.j0 + self.nj + n
+    }
+}
+
+/// B252 stage C: a building in a block just in front of a big park keeps to
+/// this many storeys (a terrace's height), so the park is seen.
+pub const FRONT_OF_PARK_STOREYS: u8 = 3;
+/// B252 stage C (D202): a block this many blocks or fewer from a planned
+/// neighbourhood or central park keeps one pocket green in three: its people
+/// have the big park a minute or two away.
+pub const POCKET_GREEN_REACH: i32 = 2;
+
+/// B252 stage B: the central park waits for a city of this many blocks (a town
+/// keeps the ground as a common until then).
+pub const CENTRAL_PARK_DUE: usize = 30;
+/// B252 stage B: maps smaller than this (the unit-test villages) plan no parks
+/// on the grid.
+pub const PARK_PLAN_MIN_SIDE: i32 = 90;
 
 impl Default for Blocks {
     fn default() -> Self {
@@ -95,6 +167,9 @@ impl Default for Blocks {
             stood: 0,
             refuse: [0; 4],
             skip_why: [0; 6],
+            boxed_memo: std::sync::atomic::AtomicU64::new(u64::MAX),
+            reserves: std::sync::OnceLock::new(),
+            opening_park: false,
         }
     }
 }
@@ -195,6 +270,20 @@ impl Sim {
         if why != 0 && why != 3 {
             return false;
         }
+        // B171: and never a cell with a civic building the town cannot build again
+        // (the rail line already spares them, B77): the street grid laid over the
+        // old core swept away a school, and a full land (islands, lagoon) had no
+        // plot left to put the school back on, so it never had one again.
+        let r = self.blocks.rect(c.0, c.1);
+        if self.lots.iter().any(|l| {
+            matches!(l.kind, LotKind::Hall | LotKind::Church | LotKind::Cemetery | LotKind::Landmark(_))
+                && l.x <= r.x1
+                && l.x + l.w > r.x0
+                && l.y <= r.y1
+                && l.y + l.h > r.y0
+        }) {
+            return false;
+        }
         self.blocks.reclaimed.insert(c);
         self.blocks.skip.remove(&c);
         if why == 3 {
@@ -209,8 +298,39 @@ impl Sim {
 
     /// How many tiles of countryside are kept at the frame edges: ~10 % of the
     /// frame width (D52, B24 item 2), never less than 5 tiles.
+    ///
+    /// D174/B190: and the planned city never spans more than [`CITY_SPAN_MAX`]
+    /// tiles, the room the old 162x162 desktop map left inside its ring. The
+    /// 90 % view shows a map ~11 % bigger each way (180x180 on the owner's desk);
+    /// that extra land stays farms, woods and villages instead of more city.
+    /// Smaller maps (and old saves) keep the 10 % ring unchanged.
     pub fn countryside_ring(&self) -> i32 {
-        ((self.map.w.min(self.map.h) as f32) * 0.10).round().max(5.0) as i32
+        let side = self.map.w.min(self.map.h);
+        let ring = ((side as f32) * 0.10).round().max(5.0) as i32;
+        ring.max((side - CITY_SPAN_MAX) / 2)
+    }
+
+    /// D174/B190 round 2: is the frame a wide panorama (2.5:1 or wider, like
+    /// the owner's 7040x1440 desk)? There the city keeps to the middle of the
+    /// picture and goes up instead of out.
+    pub fn wide_frame(&self) -> bool {
+        let (_, _, w, h) = self.viewport;
+        self.frame_known() && w * 2 >= h * 5
+    }
+
+    /// D174/B190 round 2: is this tile out at the sides of a wide frame, where
+    /// the planned city leaves the land to farms, woods and villages? The city
+    /// keeps to the middle [`CITY_SIDE_SHARE`] of the frame's width (measured
+    /// on screen, so the green is where the viewer looks, not at map edges the
+    /// camera never shows). Frames narrower than 2.5:1 and worlds with no
+    /// frame are unchanged.
+    pub fn beyond_city_sides(&self, x: i32, y: i32) -> bool {
+        if !self.wide_frame() {
+            return false;
+        }
+        let (ox, _, w, _) = self.viewport;
+        let sx = ox + (x - y) * map::iso_consts::half_w();
+        ((sx - w / 2).abs() as f32) > CITY_SIDE_SHARE * 0.5 * w as f32
     }
 
     /// Is this tile inside a block the planner has opened (B26b: dense buildings
@@ -277,6 +397,11 @@ impl Sim {
         if self.behind_horizon(r.x0, r.y0) {
             return 5;
         }
+        // D174/B190 round 2: on a wide frame the city keeps to the middle of
+        // the picture, so farms and woods stay in view at both sides.
+        if self.beyond_city_sides((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2) {
+            return 5;
+        }
         let ring = self.countryside_ring();
         if r.x0 < ring
             || r.y0 < ring
@@ -332,6 +457,31 @@ impl Sim {
                 return 4;
             }
         }
+        // B201: nor across a landform. A massif's footprint (bare rock, drawn
+        // as one sprite; the route planners already refuse it) used to get the
+        // grid's two street lines laid over it, which left a 4-lane road
+        // climbing a grey plateau and ending in a cliff.
+        // B244: the footprint itself, not any `Rock` tile. Refusing a cell for
+        // one stray outcrop on a line closed eleven cells of the alpine seed-3
+        // town (lines touching 1 to 6 rock tiles at levels 4 to 14, none of them
+        // a massif): it stalled at 75 lots with no free plot for its school
+        // (125 lots and a school on master), and moved the tundra and highland
+        // fixtures too. Loose rock under a block is already left out of its
+        // `free` count above.
+        let on_massif = |x: i32, y: i32| {
+            self.map.landforms.iter().any(|m| {
+                let r = m.radius + 0.5;
+                let (dx, dy) = (x as f32 + 0.5 - m.cx, y as f32 + 0.5 - m.cy);
+                dx * dx + dy * dy <= r * r
+            })
+        };
+        // Only the mountain lands for now: the rule moves the grid, and seven
+        // layout-sensitive fixtures (H201) are seeded on the other lands.
+        if matches!(self.map.biome, map::Biome::Alpine | map::Biome::Highlands | map::Biome::Tundra)
+            && (0..PITCH).any(|k| on_massif(r.sx, r.sy + k) || on_massif(r.sx + k, r.sy))
+        {
+            return 4;
+        }
         0
     }
 
@@ -354,7 +504,7 @@ impl Sim {
     /// The next cell to open: the nearest ring of cells around the founding,
     /// among those that touch a cell already open (so the network always grows
     /// outward from the core, D32).
-    fn next_cell(&self) -> Option<(i32, i32)> {
+    pub(crate) fn next_cell(&self) -> Option<(i32, i32)> {
         let (fi, fj) = self.blocks.cell_of(self.founding.0, self.founding.1);
         // Nearest first, so the town grows evenly round the old core instead of
         // running off to one corner of the frame (D35, D52).
@@ -364,6 +514,12 @@ impl Sim {
                 for di in -ring..=ring {
                     let c = (fi + di, fj + dj);
                     if self.blocks.open.contains(&c) || self.blocks.skip.contains(&c) {
+                        continue;
+                    }
+                    // B252 stage B: the central park's ground waits for the city.
+                    // (B256: not while the town has no block at all: seed 5's
+                    // only way out of its old core lies through it.)
+                    if !self.blocks.open.is_empty() && self.pending_reserve_of(c).map(|r| !self.reserve_due(&r)).unwrap_or(false) {
                         continue;
                     }
                     if !self.blocks.open.is_empty()
@@ -392,6 +548,28 @@ impl Sim {
         if let Some((c, _)) = best {
             return Some(c);
         }
+        // B256: no other ground for the streets to go to: the central park's
+        // own opens as ordinary blocks. (On a narrow frame the town never
+        // reaches the park's `CENTRAL_PARK_DUE` blocks, so the ground it kept
+        // was kept for good.)
+        for ring in 0..=10i32 {
+            for dj in -ring..=ring {
+                for di in -ring..=ring {
+                    if di.abs() != ring && dj.abs() != ring {
+                        continue;
+                    }
+                    let c = (fi + di, fj + dj);
+                    if self.blocks.open.contains(&c) || self.blocks.skip.contains(&c) || self.pending_reserve_of(c).is_none() {
+                        continue;
+                    }
+                    if self.blocks.open.is_empty()
+                        || [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(a, b)| self.blocks.open.contains(&(c.0 + a, c.1 + b)))
+                    {
+                        return Some(c);
+                    }
+                }
+            }
+        }
         // Nothing touches the network any more: try the nearest free cell
         // anyway. `open_cell` keeps it only if its streets reach the network,
         // so a grid broken by a river or the old core can still grow past it.
@@ -403,6 +581,9 @@ impl Sim {
                     }
                     let c = (fi + di, fj + dj);
                     if self.blocks.open.contains(&c) || self.blocks.skip.contains(&c) {
+                        continue;
+                    }
+                    if self.pending_reserve_of(c).map(|r| !self.reserve_due(&r)).unwrap_or(false) {
                         continue;
                     }
                     let r = self.blocks.rect(c.0, c.1);
@@ -423,34 +604,45 @@ impl Sim {
     /// Lay the street lines of a cell: its row (north) and column (west).
     /// Returns the tiles it overwrote so a failed connection can be undone.
     fn lay_cell_streets(&mut self, i: i32, j: i32) -> (Vec<(i32, i32)>, Vec<((i32, i32), Tile)>) {
+        self.lay_cell_lines(i, j, true, true)
+    }
+
+    /// The row (north edge) and/or the column (west edge) of a cell.
+    fn lay_cell_lines(&mut self, i: i32, j: i32, row: bool, col: bool) -> (Vec<(i32, i32)>, Vec<((i32, i32), Tile)>) {
         let r = self.blocks.rect(i, j);
         let ave_row = self.blocks.avenue(j);
         let ave_col = self.blocks.avenue(i);
         let mut undo: Vec<((i32, i32), Tile)> = Vec::new();
         let mut laid: Vec<(i32, i32)> = Vec::new();
         // The row runs east from the cell's corner, the column south.
-        let segs: Vec<(Vec<(i32, i32)>, Kind)> = vec![
-            (
-                (0..PITCH).map(|k| (r.sx + k, r.sy)).collect(),
-                if ave_row { Kind::Road } else { Kind::Paved },
-            ),
-            (
-                (1..PITCH).map(|k| (r.sx, r.sy + k)).collect(),
-                if ave_col { Kind::Road } else { Kind::Paved },
-            ),
-        ];
-        for (seg, kind) in segs {
-            for &(x, y) in &seg {
-                let t = self.map.at(x, y);
-                if t.kind.is_lane() {
-                    continue; // already street: keep the older surface
+        // B309 r2: `lay_lane` refuses a whole segment that would cross a park,
+        // the railway's ground, the airfield or the horizon. The column used to
+        // start one tile below the corner on the row's word that it laid the
+        // corner; when the row was refused nobody did, and the column stood
+        // alone below a gap (highlands-11-long day 28.83: the connector joined
+        // the row's side, the column was cut off at (113,55): the gate's last
+        // `road-unjoined`). So the row goes first, and the column starts at the
+        // corner unless the corner is street by then; and only tiles that
+        // really became street count as laid.
+        let mut lay = |this: &mut Self, seg: Vec<(i32, i32)>, kind: Kind| {
+            let before: Vec<Tile> = seg.iter().map(|&(x, y)| this.map.at(x, y)).collect();
+            this.lay_lane(&seg, kind);
+            for (&(x, y), t) in seg.iter().zip(before) {
+                if t.kind.is_lane() || !this.map.at(x, y).kind.is_lane() {
+                    continue; // already street (the older surface kept), or not laid
                 }
                 if !t.is_water() {
                     undo.push(((x, y), t));
                 }
                 laid.push((x, y));
             }
-            self.lay_lane(&seg, kind);
+        };
+        if row {
+            lay(self, (0..PITCH).map(|k| (r.sx + k, r.sy)).collect(), if ave_row { Kind::Road } else { Kind::Paved });
+        }
+        if col {
+            let from = if row && self.map.at(r.sx, r.sy).kind.is_lane() { 1 } else { 0 };
+            lay(self, (from..PITCH).map(|k| (r.sx, r.sy + k)).collect(), if ave_col { Kind::Road } else { Kind::Paved });
         }
         (laid, undo)
     }
@@ -461,19 +653,19 @@ impl Sim {
         }
     }
 
-    /// Do the tiles just laid touch a street that was already there? That is the
-    /// local form of D32's "the network is one piece", and it is what a block
-    /// needs before it may keep its streets.
+    /// Do the tiles just laid join the town's network? That is the local form
+    /// of D32's "the network is one piece", and it is what a block needs before
+    /// it may keep its streets.
+    ///
+    /// B309: *the* network, the largest piece of lanes, not just any lane. A
+    /// cell whose new streets touched a stretch that was itself cut off (an
+    /// older orphan, a stub left by an undo) counted as joined, so in a 40-day
+    /// city whole block fronts stood alone (the gate's `road-unjoined`: 8 to
+    /// 146 tiles in nine of the ten lands).
     fn reaches_network(&self, laid: &[(i32, i32)]) -> bool {
-        let new: BTreeSet<(i32, i32)> = laid.iter().copied().collect();
-        laid.iter().any(|&(x, y)| {
-            [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                .iter()
-                .any(|(dx, dy)| {
-                    let p = (x + dx, y + dy);
-                    !new.contains(&p) && self.map.at(p.0, p.1).kind.is_lane()
-                })
-        })
+        let main = crate::grid::main_network(&self.map);
+        let w = self.map.w;
+        laid.iter().any(|&(x, y)| self.map.in_bounds(x, y) && main[(y * w + x) as usize])
     }
 
     /// Lay a street from a cell's corner to the network along the cell's own
@@ -490,9 +682,13 @@ impl Sim {
         let r = self.blocks.rect(i, j);
         let (fx, fy) = self.founding;
         let own: BTreeSet<(i32, i32)> = laid.iter().copied().collect();
-        // Is this tile the network, outside the streets we just laid?
+        // Is this tile the network, outside the streets we just laid? B309: the
+        // main network, so a connector never stops at a stretch that is itself
+        // cut off.
+        let main = crate::grid::main_network(&self.map);
+        let mw = self.map.w;
         let hit = |map: &map::TileMap, p: (i32, i32)| {
-            !own.contains(&p) && map.at(p.0, p.1).kind.is_lane()
+            !own.contains(&p) && map.in_bounds(p.0, p.1) && main[(p.1 * mw + p.0) as usize]
         };
         let mut best: Option<Vec<(i32, i32)>> = None;
         for horiz in [true, false] {
@@ -573,7 +769,105 @@ impl Sim {
         true
     }
 
+    /// B94d: the grid's avenue lines are the main roads; they must not be cut.
+    /// A cell the planner refuses (the old core's organic lanes, D36) lays no
+    /// street, so an avenue that runs through it was left with a gap of grass
+    /// between two stretches of road (seed 7: (30,32) and (30,33)), and every
+    /// north-south trip had to weave through the organic lanes beside it.
+    /// Walk each avenue line of the map; a run of dry, free tiles with road on
+    /// both ends is laid as avenue. Returns the number of tiles laid.
+    pub(crate) fn join_avenues(&mut self) -> usize {
+        let gaps = self.avenue_gaps();
+        let mut n = 0;
+        for gap in gaps {
+            n += gap.len();
+            self.lay_lane(&gap, Kind::Road);
+        }
+        n
+    }
+
+    /// The gaps `join_avenues` fills: runs of non-lane tiles on an avenue line
+    /// with a lane tile on each end of the same line.
+    pub(crate) fn avenue_gaps(&self) -> Vec<Vec<(i32, i32)>> {
+        let (ox, oy) = (self.blocks.ox, self.blocks.oy);
+        let mut out = Vec::new();
+        let (w, h) = (self.map.w, self.map.h);
+        for horiz in [false, true] {
+            let (lines, len) = if horiz { (h, w) } else { (w, h) };
+            let origin = if horiz { oy } else { ox };
+            let first = (-origin).div_euclid(PITCH) - 1;
+            let last = (lines - origin).div_euclid(PITCH) + 1;
+            for i in first..=last {
+                if !self.blocks.avenue(i) {
+                    continue;
+                }
+                let line = origin + i * PITCH;
+                if line < 0 || line >= lines {
+                    continue;
+                }
+                let at = |k: i32| if horiz { (k, line) } else { (line, k) };
+                let mut k = 0;
+                while k < len {
+                    let (x, y) = at(k);
+                    if !self.map.at(x, y).kind.is_lane() {
+                        k += 1;
+                        continue;
+                    }
+                    // A lane tile: look for the next lane tile on this line.
+                    let mut j = k + 1;
+                    while j < len && !{
+                        let (x, y) = at(j);
+                        self.map.at(x, y).kind.is_lane()
+                    } {
+                        j += 1;
+                    }
+                    // Both ends must be stretches of the avenue (two tiles of
+                    // road in line), not just two streets crossing the line.
+                    let lane_at = |q: i32| {
+                        q >= 0 && q < len && {
+                            let (x, y) = at(q);
+                            self.map.at(x, y).kind.is_lane()
+                        }
+                    };
+                    if j < len && j - k > 1 && j - k - 1 <= PITCH && lane_at(k - 1) && lane_at(j + 1) {
+                        let gap: Vec<(i32, i32)> = (k + 1..j).map(at).collect();
+                        let free = gap.iter().all(|&(x, y)| {
+                            let t = self.map.at(x, y);
+                            !t.kind.is_water()
+                                && !self.on_rail_ground(x, y)
+                                && !self.on_airfield(x, y)
+                                && !self.behind_horizon(x, y)
+                        });
+                        if free {
+                            out.push(gap);
+                        }
+                    }
+                    k = j;
+                }
+            }
+        }
+        out
+    }
+
     /// Open the next cell: lay its streets, then plan its lots.
+    /// D174/B190: up before out. A new block opens only once the blocks the
+    /// city already has are lived in densely enough (residents per open block,
+    /// [`SPREAD_DENSITY`] in a city, half that in a town), or when nothing in
+    /// them can be rebuilt taller any more. Otherwise the opportunity goes to
+    /// infill and redevelopment, and the countryside stays countryside.
+    pub(crate) fn may_spread(&self) -> bool {
+        let open = self.blocks.open.len() as u32;
+        if open < SPREAD_FREE_BLOCKS {
+            return true;
+        }
+        let per = match self.era() {
+            Era::Settlement | Era::Village => return true,
+            Era::Town => SPREAD_DENSITY / 2,
+            Era::City | Era::Metropolis => SPREAD_DENSITY,
+        };
+        self.residents() >= open * per || !self.can_go_up()
+    }
+
     pub(crate) fn open_cell(&mut self) -> bool {
         self.open_cell_with(false)
     }
@@ -623,6 +917,19 @@ impl Sim {
             self.blocks.skip_why[why] += 1;
             self.blocks.skip.insert(c);
             return false;
+        }
+        // B252 stage B: a planned park opens whole, as one lot. If its ground
+        // will not take it (an old lane, a lot, a pit), the plan is dropped and
+        // the cell opens as an ordinary block.
+        if !isolated_ok {
+            if let Some(r) = self.pending_reserve_of(c).filter(|r| self.reserve_due(r)) {
+                if self.open_park(r) {
+                    return true;
+                }
+                if std::env::var("SIM_DEBUG").is_ok() {
+                    eprintln!("park reserve {r:?} dropped: its ground will not take it");
+                }
+            }
         }
         let (mut laid, mut undo) = self.lay_cell_streets(c.0, c.1);
         if isolated_ok {
@@ -674,6 +981,7 @@ impl Sim {
         let cy = r.y0 + h / 2;
         let d = self.district_at(cx, cy);
         let era = self.era();
+        let green = self.block_green(i, j);
         let mut plan: Vec<PlanLot> = Vec::new();
         let mut push = |x: i32, y: i32, lw: i32, lh: i32, role: Role| {
             plan.push(PlanLot {
@@ -699,11 +1007,27 @@ impl Sim {
                 // Slender 2x2 towers at the corners of the block, a plaza in the
                 // middle: at 1x a tower has to be taller than it is wide to read
                 // as a tower (B26b item 4).
+                // D189: two towers a block, not three: one side corner (by
+                // the block) is a small green, so the cluster has sky and
+                // ground between its towers instead of a wall of masts.
+                let skip = if map::rng::hash2(i, j, self.map.seed ^ 0x2C0A_7E55) < 0.5 { (6, 0) } else { (0, 6) };
                 for (dx, dy) in [(0, 0), (6, 0), (0, 6)] {
-                    push(r.x0 + dx, r.y0 + dy, 2, 2, Role::High);
+                    if (dx, dy) == skip {
+                        push(r.x0 + dx, r.y0 + dy, 2, 2, Role::Green);
+                    } else {
+                        push(r.x0 + dx, r.y0 + dy, 2, 2, Role::High);
+                    }
                 }
-                push(r.x1 - 1, r.y1 - 1, 2, 2, Role::Mid);
-                push(r.x0 + 2, r.y0 + 2, 4, 4, Role::Green);
+                // D189: on the pocket-park lattice the plaza runs out to the
+                // camera-side corner (no office in front of it), so the
+                // tower cluster opens onto a square at its foot; elsewhere the
+                // corner office is a low podium (`downtown_front`).
+                if crate::skyline::pocket_park_cell(i, j) {
+                    push(r.x0 + 2, r.y0 + 2, 6, 6, Role::Green);
+                } else {
+                    push(r.x1 - 1, r.y1 - 1, 2, 2, Role::Mid);
+                    push(r.x0 + 2, r.y0 + 2, 4, 4, Role::Green);
+                }
             }
             District::Downtown => {
                 // Offices: a solid block of 2x2 lots.
@@ -717,16 +1041,27 @@ impl Sim {
                 // The old core: a continuous street wall round a courtyard
                 // (B26b item 4). 2x2 lots on a 4x4 lattice, the middle four
                 // left as a shared garden.
+                // D186: a block with no pocket park or belt is an open-fronted
+                // U: the row on one camera side is left out, so the yard runs
+                // to the street and its trees, benches and people show; the
+                // other camera-side arm stays low (`lot_target`).
+                let u = green == crate::skyline::BlockGreen::Plain;
+                let open_x = self.court_open_x(i, j);
                 for gy in 0..4 {
                     for gx in 0..4 {
                         let inner = (gx == 1 || gx == 2) && (gy == 1 || gy == 2);
-                        if inner {
+                        let open = u && ((open_x && gx == 3 && gy > 0) || (!open_x && gy == 3 && gx > 0));
+                        if inner || open {
                             continue;
                         }
                         push(r.x0 + gx * 2, r.y0 + gy * 2, 2, 2, Role::Mid);
                     }
                 }
-                push(r.x0 + 2, r.y0 + 2, 4, 4, Role::Green);
+                match (u, open_x) {
+                    (true, true) => push(r.x0 + 2, r.y0 + 2, 6, 4, Role::Green),
+                    (true, false) => push(r.x0 + 2, r.y0 + 2, 4, 6, Role::Green),
+                    _ => push(r.x0 + 2, r.y0 + 2, 4, 4, Role::Green),
+                }
             }
             District::HighEnd => {
                 // Four villas with room for gardens.
@@ -743,11 +1078,11 @@ impl Sim {
                     0 => {
                         for gy in 0..3 {
                             for gx in 0..3 {
-                                let role = if gx == 1 && gy == 1 {
-                                    Role::Green
-                                } else {
-                                    Role::Low
-                                };
+                                // B252 stage B (D202): no 7 m "park" in the
+                                // middle of a ring of houses; the block's park
+                                // is the neighbourhood park on the grid.
+                                let role = Role::Low;
+                                let _ = (gx, gy);
                                 push(r.x0 + gx * 3, r.y0 + gy * 3, 2, 2, role);
                             }
                         }
@@ -783,6 +1118,44 @@ impl Sim {
                 }
             }
         }
+        // D177/B194: one block in five (on a lattice, so a green turns up every
+        // 4-6 blocks) gives its front corner to a pocket park, at the street
+        // corner nearest the viewer: the corner is open from two streets and
+        // the buildings behind it show their faces down to the ground. Works
+        // yards and downtown (which has its plazas) keep their plans. A green
+        // the corner cuts into (a courtyard's yard) keeps the rest of itself.
+        // D186: bigger in the mid ring (6x6), and a belt block is all park.
+        if green == crate::skyline::BlockGreen::Belt && !matches!(d, District::Industrial | District::Downtown) {
+            plan = vec![PlanLot { x: r.x0, y: r.y0, w, h, role: Role::Green }];
+        } else if let crate::skyline::BlockGreen::Pocket(sz) = green {
+            let (fx, fy, fw, fh) = (r.x0 + w - sz, r.y0 + h - sz, sz, sz);
+            let hit = |l: &PlanLot| !(l.x + l.w <= fx || l.y + l.h <= fy || l.x >= fx + fw || l.y >= fy + fh);
+            let mut kept: Vec<PlanLot> = Vec::new();
+            for l in plan.iter().copied() {
+                if !hit(&l) {
+                    kept.push(l);
+                } else if l.role == Role::Green {
+                    // The part above the corner, then the part to its left.
+                    if l.y < fy {
+                        kept.push(PlanLot { h: fy - l.y, ..l });
+                    }
+                    if l.x < fx && l.y + l.h > fy {
+                        let y0 = l.y.max(fy);
+                        kept.push(PlanLot { y: y0, w: fx - l.x, h: l.y + l.h - y0, ..l });
+                    }
+                }
+            }
+            plan = kept;
+            // The green goes first, so the park is there before the houses.
+            plan.insert(0, PlanLot { x: fx, y: fy, w: fw, h: fh, role: Role::Green });
+        }
+        // B252 stage C (D202, the supervisor's stage-B answer 4): fewer, bigger
+        // parks. Near a planned neighbourhood or central park a block keeps
+        // one pocket green in three; the others stay the block's open yard.
+        // (B256: a D186 green-belt block is all park and stays so.)
+        if green != crate::skyline::BlockGreen::Belt && self.park_reserves().iter().any(|pr| pr.within((i, j), POCKET_GREEN_REACH)) {
+            plan.retain(|p| p.role != Role::Green || self.map.tile_hash(p.x + 7, p.y + 3) < 0.34);
+        }
         self.blocks.plan = plan;
     }
 
@@ -805,7 +1178,12 @@ impl Sim {
                 // (B26b item 4: no mid-rise boxes out in the fields).
                 let c = self.downtown_centre();
                 let dist = (p.x - c.0).abs() + (p.y - c.1).abs();
-                if dist as f32 <= 0.26 * self.span() {
+                // D186 (Q2): and only inside the core ring of the height plan;
+                // B252: never a tower in front of a big park.
+                if dist as f32 <= 0.26 * self.span()
+                    && self.skyline_r(p.x + p.w / 2, p.y + p.h / 2) < crate::skyline::CORE_R
+                    && !self.in_front_of_big_park(p.x, p.y)
+                {
                     LotKind::Tower
                 } else {
                     LotKind::Office
@@ -825,11 +1203,16 @@ impl Sim {
             let h = self.map.tile_hash(p.x, p.y);
             if kind == LotKind::Townhouse && h > 0.62 {
                 kind = LotKind::Shop;
+            } else if kind == LotKind::Townhouse && self.main_street_office(d, h) {
+                kind = LotKind::Office;
             } else if kind == LotKind::Tower && h < 0.22 {
                 kind = LotKind::Office;
             } else if kind == LotKind::Apartment && h > 0.80 {
                 kind = LotKind::Office;
             }
+            // D177/B194: flats where the plan is mid-rise, terraces, small
+            // shops and houses where it steps down toward the countryside.
+            let kind = self.skyline_kind(kind, p.x, p.y, p.w, p.h);
             if self.place_planned(p, kind) {
                 return true;
             }
@@ -866,11 +1249,17 @@ impl Sim {
         }
         if kind != LotKind::Cemetery && self.near_cemetery(p.x, p.y, p.w, p.h) {
             self.blocks.refuse[0] += 1;
+            if dbg {
+                eprintln!("plan refused {:?}: near a cemetery", p);
+            }
             return false;
         }
         // Nothing is built on the railway's own ground either (B58d).
         if (p.y..p.y + p.h).any(|y| (p.x..p.x + p.w).any(|x| self.on_rail_ground(x, y))) {
             self.blocks.refuse[0] += 1;
+            if dbg {
+                eprintln!("plan refused {:?}: on rail ground", p);
+            }
             return false;
         }
         // B58c/D73: nothing is built on the airfield — a station hall on a
@@ -888,6 +1277,15 @@ impl Sim {
             self.blocks.refuse[0] += 1;
             if dbg {
                 eprintln!("plan refused {:?}: under the horizon", p);
+            }
+            return false;
+        }
+        // B252 stage B: nothing is built on a planned park's ground but the park.
+        let keep = if self.blocks.opening_park { Vec::new() } else { self.pending_park_rects() };
+        if keep.iter().any(|k| p.x <= k.2 && p.x + p.w - 1 >= k.0 && p.y <= k.3 && p.y + p.h - 1 >= k.1) {
+            self.blocks.refuse[3] += 1;
+            if dbg {
+                eprintln!("plan refused {:?}: a planned park's ground", p);
             }
             return false;
         }
@@ -1010,15 +1408,46 @@ impl Sim {
             }
             l
         });
+        // B138: no building in a pit (see `Sim::bank_over_pad`): the ground the
+        // camera looks across stands over the walls of whatever is built here.
+        if !matches!(kind, LotKind::Landmark(_)) && self.bank_over_pad(p.x, p.y, p.w, p.h, level) > 0 {
+            self.blocks.refuse[3] += 1;
+            if dbg {
+                eprintln!("plan refused {:?}: in a pit at {p:?}", kind);
+            }
+            return false;
+        }
+        // B138: nothing in the lee of a rock landform, which the painter draws
+        // over the plot whatever stands there.
+        if !matches!(kind, LotKind::Landmark(_)) && self.behind_a_massif(p.x, p.y, p.w, p.h) {
+            self.blocks.refuse[3] += 1;
+            if dbg {
+                eprintln!("plan refused {:?}: behind a massif", p);
+            }
+            return false;
+        }
+        // B202: no wall across a neighbour's door, and no door into a wall.
+        if self.blocks_a_door(p.x, p.y, p.w, p.h, kind, front) {
+            self.blocks.refuse[3] += 1;
+            return false;
+        }
+        // B251: a derelict site a tool is watching go wild.
+        if self.nature_held(p.x, p.y, p.w, p.h) {
+            return false;
+        }
         self.grade_lot(p.x, p.y, p.w, p.h, level);
         let mut rng = self.rng(0x9E00 + (p.x.rem_euclid(997) * 31 + p.y.rem_euclid(997)) as u64);
         let d = self.district_at(p.x, p.y);
-        let mut storeys = self.storeys_for(kind, d, p.x, p.y);
+        let mut storeys = self.storeys_for(kind, d, p.x, p.y, p.w, p.h);
         if kind == LotKind::Park {
             storeys = 0;
         } else {
             // B99: a block near the land line stays low enough not to be cut.
             storeys = storeys.min(self.headroom_storeys(p.x, p.y).max(2));
+            // B252 stage C: and one just in front of a big park stays low.
+            if self.in_front_of_big_park(p.x, p.y) {
+                storeys = storeys.min(FRONT_OF_PARK_STOREYS);
+            }
         }
         self.blocks.stood += 1;
         // B58b item 4: a park's `style` is *what kind of park it is*, chosen so
@@ -1044,6 +1473,7 @@ impl Sim {
             stage_end: self.time + HOUSE_SECONDS / 6.0,
             started: self.time,
         });
+        self.refront_covered_doors();
         true
     }
 
@@ -1074,19 +1504,25 @@ impl Sim {
                 kind = map::ParkKind::Lawn;
             }
         }
+        // B252 stage B (D205): a half court (15 x 14 m) is the smallest sports
+        // ground there is; a 10 m green is a playground instead.
+        if kind == map::ParkKind::Sports && w.min(h) < 4 {
+            kind = map::ParkKind::Playground;
+        }
         kind.index()
     }
 
     /// Heights read as a city (B26b item 4): the tallest downtown, mid-rise on
     /// the main street, low houses in the suburbs, works low by the water.
-    pub(crate) fn storeys_for(&self, kind: LotKind, _d: District, x: i32, y: i32) -> u8 {
-        let h = self.map.tile_hash(x, y);
+    pub(crate) fn storeys_for(&self, kind: LotKind, _d: District, x: i32, y: i32, w: i32, h: i32) -> u8 {
+        let hash = self.map.tile_hash(x, y);
         let s = match kind {
-            // A terrace street is 2-4 storeys and the neighbours differ, so the
-            // roofline is not a ruler (D40).
-            LotKind::Townhouse | LotKind::Shop => 2 + (h * 3.0) as u8,
-            LotKind::Apartment => 4 + (h * 6.0) as u8,
-            LotKind::Office => 3 + (h * 4.0) as u8,
+            // D177/B194: terraces, flats and offices follow the skyline plan:
+            // tallest at the downtown core, tapering to 2-3 storeys at the
+            // edge, ±30 % per lot and never the height of a touching neighbour.
+            LotKind::Townhouse | LotKind::Shop | LotKind::Apartment | LotKind::Office => {
+                self.skyline_storeys(kind, x, y, w, h)
+            }
             LotKind::Tower => {
                 // Tallest in the middle of downtown, stepping down outward, and
                 // no two neighbours the same height (D40). The radius is a
@@ -1096,7 +1532,9 @@ impl Sim {
                 let dist = ((x - c.0).abs() + (y - c.1).abs()) as f32;
                 let span = self.span().max(1.0);
                 let lift = ((0.40 - dist / span) * 24.0).max(0.0);
-                (10.0 + h * 8.0 + lift).clamp(10.0, 34.0) as u8
+                let s = (10.0 + hash * 8.0 + lift).clamp(10.0, 34.0) as u8;
+                // D189: never over its own planned height (a stepped downtown).
+                s.min(self.tower_plan_cap(x, y, w, h, crate::forever::tower_cap(self.residents())))
             }
             LotKind::Hall => 4,
             _ => kind.base_storeys().max(1),
@@ -1112,6 +1550,18 @@ impl Sim {
             }
         }
         self.founding
+    }
+
+    /// B247: a town's main street has a few small offices among its terraces
+    /// and shops from the town era on (an estate agent, a solicitor, the
+    /// bank's branch), not only once a downtown opens: an 82x82 town of 120
+    /// homes had no office at all by day 45, so nobody worked at a desk and
+    /// no office window was lit. One terrace in eight in the old core (the
+    /// main street), by the lot's own hash, so it is stable. (The European
+    /// quarter too put the big seed-5 city's 17:30 street just under its
+    /// B120b bar: offices let out later than the works.)
+    pub(crate) fn main_street_office(&self, d: District, h: f32) -> bool {
+        self.era() >= Era::Town && d == District::Core && h < 0.125
     }
 
     /// The old core keeps its organic lanes (D36); the town era fills the gaps
@@ -1149,7 +1599,10 @@ impl Sim {
                         y + along.1 * step + side.1 * 2,
                     );
                     let d = self.district_at(px, py);
-                    let kind = self.demanded_kind(d);
+                    let mut kind = self.demanded_kind(d);
+                    if kind == LotKind::Townhouse && self.main_street_office(d, self.map.tile_hash(px, py)) {
+                        kind = LotKind::Office;
+                    }
                     let p = PlanLot {
                         x: px,
                         y: py,
@@ -1206,7 +1659,15 @@ impl Sim {
                 .iter()
                 .filter(|l| l.kind == LotKind::Park && self.district_at(l.x, l.y) == d)
                 .count();
-            if n == 0 {
+            // B252 stage C (D202): a district with a planned neighbourhood or
+            // central park in it has its green (its pocket greens were thinned
+            // for it); asking for a 6x6 one there searched for a site on every
+            // decision and found none (0.37 s of a sim day on seed 7).
+            let planned = self.park_reserves().iter().any(|r| {
+                let (x0, y0, x1, y1) = self.reserve_rect(r);
+                self.district_at((x0 + x1) / 2, (y0 + y1) / 2) == d
+            });
+            if n == 0 && !planned {
                 // A proper town park, not a courtyard: 6x6, so the renderer can
                 // put a pond, paths and a ring of trees in it (B26c item 3).
                 if let Some(p) = self.free_spot_in(d, 6) {
@@ -1248,6 +1709,21 @@ impl Sim {
     /// founding (deterministic).
     pub(crate) fn free_spot_in(&self, d: District, size: i32) -> Option<(i32, i32)> {
         let (fx, fy) = self.founding;
+        let keep = self.pending_park_rects();
+        // B252 stage C: the lots' ground as a grid, built once: asking every
+        // lot about every tile of every candidate cost 0.4-0.6 s a sim day on
+        // seed 7 once a district's green or an owed park found no site (the
+        // same answers, found faster).
+        let (mw, mh) = (self.map.w.max(0) as usize, self.map.h.max(0) as usize);
+        let mut built = vec![false; mw * mh];
+        for l in &self.lots {
+            for ty in l.y.max(0)..(l.y + l.h).min(self.map.h) {
+                for tx in l.x.max(0)..(l.x + l.w).min(self.map.w) {
+                    built[ty as usize * mw + tx as usize] = true;
+                }
+            }
+        }
+        let covered = |tx: i32, ty: i32| tx >= 0 && ty >= 0 && (tx as usize) < mw && (ty as usize) < mh && built[ty as usize * mw + tx as usize];
         for ring in 2..36i32 {
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -1261,6 +1737,9 @@ impl Sim {
                     if self.district_at(x + size / 2, y + size / 2) != d {
                         continue;
                     }
+                    if keep.iter().any(|k| x - 1 <= k.2 && x + size >= k.0 && y - 1 <= k.3 && y + size >= k.1) {
+                        continue;
+                    }
                     let mut ok = true;
                     for ty in y - 1..y + size + 1 {
                         for tx in x - 1..x + size + 1 {
@@ -1268,7 +1747,7 @@ impl Sim {
                             if t.is_water() || t.kind.is_lane() || t.relief() > 1 {
                                 ok = false;
                             }
-                            if self.lots.iter().any(|l| l.covers(tx, ty)) {
+                            if covered(tx, ty) {
                                 ok = false;
                             }
                         }
@@ -1349,5 +1828,451 @@ impl Blocks {
         } else {
             0
         }
+    }
+}
+
+/// B252 stage B (D209, D202, D205): parks planned on the grid at real sizes.
+impl Sim {
+    /// How many blocks the grid has opened.
+    pub fn blocks_open(&self) -> usize {
+        self.blocks.open.len()
+    }
+
+    /// B252 stage C: is this tile in a block just in front of a planned
+    /// neighbourhood or central park (see [`ParkReserve::in_front`])?
+    pub fn in_front_of_big_park(&self, x: i32, y: i32) -> bool {
+        let rs = self.park_reserves();
+        if rs.is_empty() {
+            return false;
+        }
+        let c = self.blocks.cell_of(x, y);
+        rs.iter().any(|r| r.in_front(c))
+    }
+
+    /// The grid's planned parks (none before the grid is aligned, and none on
+    /// the small unit-test maps).
+    pub fn park_reserves(&self) -> &[ParkReserve] {
+        if !self.blocks.ready || self.map.w.min(self.map.h) < PARK_PLAN_MIN_SIDE {
+            return &[];
+        }
+        self.blocks.reserves.get_or_init(|| self.plan_park_reserves())
+    }
+
+    /// Plan the parks again (the railway is laid once, at the town era, and
+    /// may cross ground planned before it; a park already opened is an open
+    /// block and is never planned over).
+    pub(crate) fn replan_park_reserves(&mut self) {
+        self.blocks.reserves = std::sync::OnceLock::new();
+    }
+
+    /// Can this cell ever hold a park: on the map, inside the countryside ring,
+    /// in the frame, and dry (cell and its two street lines)? Only things that
+    /// do not change as the city grows, so a loaded city plans the same parks.
+    fn cell_static_ok(&self, i: i32, j: i32) -> bool {
+        let r = self.blocks.rect(i, j);
+        let ring = self.countryside_ring();
+        if r.sx < ring || r.sy < ring || r.x1 >= self.map.w - ring || r.y1 >= self.map.h - ring {
+            return false;
+        }
+        if self.behind_horizon(r.x0, r.y0) || self.beyond_city_sides((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2) {
+            return false;
+        }
+        // In the picture: a park is a place to be seen (a planned park cut by
+        // the bottom of the frame was the first render's central park).
+        // (Ground level, not the terrain's: the plan must not move when a pad
+        // is graded.)
+        let seen = |x: i32, y: i32| !self.frame_known() || self.in_frame(x, y, 0, 0);
+        if !(seen(r.x0, r.y0) && seen(r.x1 + 1, r.y1 + 1) && seen(r.x0, r.y1 + 1) && seen(r.x1 + 1, r.y0)) {
+            return false;
+        }
+        for y in r.sy..=r.y1 {
+            for x in r.sx..=r.x1 {
+                if self.map.at(x, y).is_water() {
+                    return false;
+                }
+            }
+        }
+        // Nor across the railway (seed 7: the line crossed the central park's
+        // ground and its lot was refused for good). One pass over the line's
+        // tiles, not a search of it per tile.
+        let inside = |&(x, y): &(i32, i32)| x >= r.sx && x <= r.x1 && y >= r.sy && y <= r.y1;
+        if self.rail.line.iter().chain(&self.rail.twin).chain(&self.rail.sidings).any(inside) {
+            return false;
+        }
+        if let Some(sb) = &self.rail.station_build {
+            let b = sb.building;
+            if sb.platforms.iter().any(|q| inside(&(q.0, q.1))) || sb.forecourt.iter().any(inside) {
+                return false;
+            }
+            if b.x <= r.x1 && b.x + b.w > r.sx && b.y <= r.y1 && b.y + b.h > r.sy {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where the parks go. The central park (on a big map): three blocks by two
+    /// (three on the biggest maps) between two avenues, so no avenue runs
+    /// through it, as near the founding as the old core allows (it keeps a ring
+    /// of one block round the founding cell). The neighbourhood parks: one
+    /// block in every four by four, two blocks where no avenue splits them,
+    /// never touching another park.
+    fn plan_park_reserves(&self) -> Vec<ParkReserve> {
+        let (fi, fj) = self.blocks.cell_of(self.founding.0, self.founding.1);
+        if std::env::var("B252_PARK_DEBUG").is_ok() {
+            let mut rows = Vec::new();
+            for j in fj - 6..=fj + 6 {
+                let mut row = String::new();
+                for i in fi - 6..=fi + 6 {
+                    let r = self.blocks.rect(i, j);
+                    let seen = |x: i32, y: i32| !self.frame_known() || self.in_frame(x, y, 0, 0);
+                    let ch = if (i, j) == (fi, fj) {
+                        'F'
+                    } else if !(seen(r.x0, r.y0) && seen(r.x1 + 1, r.y1 + 1) && seen(r.x0, r.y1 + 1) && seen(r.x1 + 1, r.y0)) {
+                        ' '
+                    } else if self.rail.line.iter().any(|&(x, y)| x >= r.sx && x <= r.x1 && y >= r.sy && y <= r.y1) {
+                        'R'
+                    } else if self.cell_static_ok(i, j) {
+                        '.'
+                    } else {
+                        'x'
+                    };
+                    row.push(ch);
+                }
+                rows.push(row);
+            }
+            eprintln!("B252 park plan at day {:.1} (rail planned {}):\n{}", self.days(), self.rail.planned, rows.join("\n"));
+        }
+        let side = self.map.w.min(self.map.h);
+        let mut out: Vec<ParkReserve> = Vec::new();
+        let interior_ok = |i0: i32, n: i32| (1..n).all(|k| !self.blocks.avenue(i0 + k));
+        if side >= 110 {
+            // The biggest shape that fits in the picture, the nearest of that
+            // shape: three blocks by three on the biggest maps, then three by
+            // two, then two by two (a wide, short frame shows a narrow band of
+            // the map).
+            let mut shapes: Vec<(i32, i32)> = Vec::new();
+            if side >= 150 {
+                shapes.push((3, 3));
+            }
+            // B252 stage C (the supervisor's stage-B answer 3): two blocks by
+            // one when no two by two fits.
+            shapes.extend([(3, 2), (2, 3), (2, 2)]);
+            // Not on a wet land (marsh, islands: water over 8 % of the map, the
+            // static half of `cramped_land`): where a 2x2 does not fit the dry
+            // ground is short, and a reserved 2x1 park held the swamp town to a
+            // third of the best land's residents at day 30 (2200 against 6849,
+            // was 2846 without it).
+            let wet = self.map.water_class.iter().filter(|c| **c != 0).count() * 100 >= self.map.water_class.len().max(1) * 8;
+            if !wet {
+                shapes.extend([(2, 1), (1, 2)]);
+            }
+            // B252 stage C (answer 1): prefer ground with no downtown in front
+            // of it (the towers are downtown; the blocks in front of a park are
+            // kept low, which would cut the skyline).
+            let downtown_front = |r: &ParkReserve| {
+                let mut n = 0;
+                for j in r.j0..=r.j0 + r.nj {
+                    for i in r.i0..=r.i0 + r.ni {
+                        if r.in_front((i, j)) {
+                            let c = self.blocks.rect(i, j);
+                            if self.district_at((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2) == District::Downtown {
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+                n
+            };
+            let mut best: Option<(i32, i32, ParkReserve)> = None;
+            for (ni, nj) in shapes {
+                let area = ni * nj;
+                if best.map(|(ba, _, _)| ba > area).unwrap_or(false) {
+                    break;
+                }
+                for j0 in fj - 6..=fj + 6 {
+                    for i0 in fi - 6..=fi + 6 {
+                        let r = ParkReserve { i0, j0, ni, nj, central: true };
+                        if !interior_ok(i0, ni) || !interior_ok(j0, nj) {
+                            continue;
+                        }
+                        if r.cells().any(|(i, j)| (i - fi).abs() <= 1 && (j - fj).abs() <= 1) {
+                            continue;
+                        }
+                        // Twice the distance from the founding cell to the
+                        // park's middle, in cells, and a downtown block in
+                        // front counts as twenty cells further.
+                        let (ci, cj) = (2 * i0 + ni - 1 - 2 * fi, 2 * j0 + nj - 1 - 2 * fj);
+                        let d = ci * ci + cj * cj + 1600 * downtown_front(&r);
+                        if best.map(|(ba, bd, _)| ba > area || (ba == area && d >= bd)).unwrap_or(false) {
+                            continue;
+                        }
+                        if r.cells().all(|(i, j)| self.cell_static_ok(i, j)) {
+                            best = Some((area, d, r));
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, r)) = best {
+                out.push(r);
+            }
+        }
+        let clear_of = |r: &ParkReserve, out: &[ParkReserve]| {
+            out.iter().all(|o| {
+                r.i0 > o.i0 + o.ni || o.i0 > r.i0 + r.ni || r.j0 > o.j0 + o.nj || o.j0 > r.j0 + r.nj
+            })
+        };
+        for j in fj - 14..=fj + 14 {
+            for i in fi - 14..=fi + 14 {
+                if (i - fi).rem_euclid(4) != 2 || (j - fj).rem_euclid(4) != 2 {
+                    continue;
+                }
+                let c = self.blocks.rect(i, j);
+                let h = self.map.tile_hash(c.sx, c.sy);
+                let mut shapes: Vec<(i32, i32)> = Vec::new();
+                if h < 0.35 && interior_ok(i, 2) {
+                    shapes.push((2, 1));
+                } else if h < 0.70 && interior_ok(j, 2) {
+                    shapes.push((1, 2));
+                }
+                shapes.push((1, 1));
+                for (ni, nj) in shapes {
+                    let r = ParkReserve { i0: i, j0: j, ni, nj, central: false };
+                    if clear_of(&r, &out) && r.cells().all(|(a, b)| self.cell_static_ok(a, b)) {
+                        out.push(r);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The tile rectangle (inclusive) a reserve's park takes: its cells and the
+    /// street lines between them.
+    pub fn reserve_rect(&self, r: &ParkReserve) -> (i32, i32, i32, i32) {
+        let a = self.blocks.rect(r.i0, r.j0);
+        let b = self.blocks.rect(r.i0 + r.ni - 1, r.j0 + r.nj - 1);
+        (a.x0, a.y0, b.x1, b.y1)
+    }
+
+    fn reserve_pending(&self, r: &ParkReserve) -> bool {
+        !r.cells().any(|c| self.blocks.open.contains(&c))
+    }
+
+    /// The planned park, not yet laid out, that holds this cell.
+    pub(crate) fn pending_reserve_of(&self, c: (i32, i32)) -> Option<ParkReserve> {
+        self.park_reserves().iter().copied().find(|r| r.has(c) && self.reserve_pending(r))
+    }
+
+    /// Is the park ready to be laid out? A neighbourhood park opens when the
+    /// town reaches it; the central park once the city has
+    /// [`CENTRAL_PARK_DUE`] blocks.
+    pub(crate) fn reserve_due(&self, r: &ParkReserve) -> bool {
+        !r.central || self.blocks.open.len() >= CENTRAL_PARK_DUE
+    }
+
+    /// The ground the planned parks keep (inclusive tile rectangles).
+    pub(crate) fn pending_park_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        self.park_reserves().iter().filter(|r| self.reserve_pending(r)).map(|r| self.reserve_rect(r)).collect()
+    }
+
+    /// Lay a planned park out: the streets round its north and west sides (the
+    /// south and east come with the blocks beyond), one park lot over its cells
+    /// and the lines between them, every cell open. False (and nothing changed)
+    /// when its ground will not take it.
+    fn open_park(&mut self, r: ParkReserve) -> bool {
+        let dbg = std::env::var("B252_PARK_DEBUG").is_ok();
+        if let Some(c) = r.cells().find(|&(i, j)| self.cell_why(i, j) != 0) {
+            if dbg {
+                eprintln!("B252 park {r:?}: cell {c:?} refused, why {}", self.cell_why(c.0, c.1));
+            }
+            return false;
+        }
+        let mut laid: Vec<(i32, i32)> = Vec::new();
+        let mut undo: Vec<((i32, i32), Tile)> = Vec::new();
+        for i in r.i0..r.i0 + r.ni {
+            let (l, u) = self.lay_cell_lines(i, r.j0, true, false);
+            laid.extend(l);
+            undo.extend(u);
+        }
+        for j in r.j0..r.j0 + r.nj {
+            let (l, u) = self.lay_cell_lines(r.i0, j, false, true);
+            laid.extend(l);
+            undo.extend(u);
+        }
+        if !self.reaches_network(&laid) && !self.connect_cell(r.i0, r.j0, &mut laid, &mut undo) {
+            undo.reverse();
+            self.undo_tiles(undo);
+            return false;
+        }
+        if !self.reaches_network(&laid) {
+            undo.reverse();
+            self.undo_tiles(undo);
+            return false;
+        }
+        // B252 stage C: and its south and east streets where the ground takes
+        // them (dry, off the railway, nothing built there), so the people
+        // beyond can walk in from that side. With the north and west only
+        // (the rest "came with the blocks beyond"), seed 8's central park was
+        // walled off from the homes to its south: 22 of 57 routes to it found
+        // no street and those visits were spent out of sight.
+        let free = |s: &Self, tiles: &[(i32, i32)]| {
+            tiles.iter().all(|&(x, y)| {
+                x >= 0 && y >= 0 && x < s.map.w && y < s.map.h
+                    && !s.map.at(x, y).is_water()
+                    && !s.on_rail_ground(x, y)
+                    && !s.lots.iter().any(|l| l.covers(x, y))
+            })
+        };
+        for i in r.i0..r.i0 + r.ni {
+            let c = self.blocks.rect(i, r.j0 + r.nj);
+            let row: Vec<(i32, i32)> = (0..PITCH).map(|k| (c.sx + k, c.sy)).collect();
+            if free(self, &row) {
+                let (l, u) = self.lay_cell_lines(i, r.j0 + r.nj, true, false);
+                laid.extend(l);
+                undo.extend(u);
+            }
+        }
+        for j in r.j0..=r.j0 + r.nj {
+            let c = self.blocks.rect(r.i0 + r.ni, j);
+            let col: Vec<(i32, i32)> = (0..PITCH).map(|k| (c.sx, c.sy + k)).collect();
+            if free(self, &col) {
+                let (l, u) = self.lay_cell_lines(r.i0 + r.ni, j, false, true);
+                laid.extend(l);
+                undo.extend(u);
+            }
+        }
+        let (x0, y0, x1, y1) = self.reserve_rect(&r);
+        self.blocks.opening_park = true;
+        let ok = self.place_planned(PlanLot { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1, role: Role::Green }, LotKind::Park);
+        self.blocks.opening_park = false;
+        if dbg {
+            eprintln!("B252 park {r:?} at day {:.1}: lot {}", self.days(), if ok { "staked" } else { "refused" });
+        }
+        if !ok {
+            undo.reverse();
+            self.undo_tiles(undo);
+            return false;
+        }
+        for c in r.cells() {
+            self.blocks.open.insert(c);
+            self.blocks.opened += 1;
+            let cr = self.blocks.rect(c.0, c.1);
+            self.events.push(crate::Event { time: self.time, text: format!("block opened at {},{}", cr.sx, cr.sy) });
+        }
+        self.stats.cells = self.blocks.opened;
+        self.blocks.plan = Vec::new();
+        self.blocks.cell = Some((r.i0, r.j0));
+        self.blocks.at = 0;
+        let size = map::parks::park_size(x1 - x0 + 1, y1 - y0 + 1);
+        let (wm, hm) = ((x1 - x0 + 1) as f32 * map::parks::TILE_M, (y1 - y0 + 1) as f32 * map::parks::TILE_M);
+        self.events.push(crate::Event {
+            time: self.time,
+            text: format!("a {} is laid out, {:.0} by {:.0} metres", size.name(), wm, hm),
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod b309_tests {
+    use super::*;
+
+    /// B309 r2: a cell whose row is refused (a park across it) still lays its
+    /// column from the corner, so the column is never cut off from the row's
+    /// corner by a one-tile gap; and a refused row counts nothing as laid.
+    #[test]
+    fn a_refused_row_leaves_the_column_on_the_corner() {
+        let mut s = crate::Sim::new(11, crate::Pace::Month, 71, 71);
+        // a cell well inside the map whose lines are open ground
+        let (i, j) = (1, 1);
+        let r = s.blocks.rect(i, j);
+        for k in 0..PITCH {
+            for (x, y) in [(r.sx + k, r.sy), (r.sx, r.sy + k)] {
+                let mut t = s.map.at(x, y);
+                t.kind = Kind::Grass;
+                s.map.set(x, y, t);
+            }
+        }
+        // a neighbourhood park over the middle of the row
+        s.lots.push(Lot {
+            x: r.sx + 3,
+            y: r.sy - 3,
+            w: 7,
+            h: 7,
+            level: s.map.at(r.sx + 3, r.sy).min_level(),
+            kind: LotKind::Park,
+            storeys: 0,
+            style: 0,
+            seed: 1,
+            front: 1,
+            stage: crate::Stage::Finished,
+            stage_end: 0.0,
+            started: 0.0,
+        });
+        let (laid, _) = s.lay_cell_lines(i, j, true, true);
+        assert!(!s.map.at(r.sx + 4, r.sy).kind.is_lane(), "the row is refused across the park");
+        assert!(s.map.at(r.sx, r.sy).kind.is_lane(), "the column starts on the corner");
+        assert!(s.map.at(r.sx, r.sy + 1).kind.is_lane());
+        assert!(laid.iter().all(|&(x, y)| s.map.at(x, y).kind.is_lane()), "only real street counts as laid");
+        assert!(!laid.contains(&(r.sx + 4, r.sy)));
+    }
+}
+
+#[cfg(test)]
+mod b309_footbridge_tests {
+    use super::*;
+
+    /// B309 r3: a house whose door opens onto a stream gets a footbridge on
+    /// its doorstep, once; a door on dry ground is left alone.
+    #[test]
+    fn a_door_onto_a_stream_gets_a_footbridge() {
+        let mut s = crate::Sim::new(11, crate::Pace::Month, 71, 71);
+        let house = |x: i32, y: i32| Lot {
+            x,
+            y,
+            w: 2,
+            h: 2,
+            level: 2,
+            kind: LotKind::House,
+            storeys: 2,
+            style: 0,
+            seed: 1,
+            front: 1,
+            stage: Stage::Finished,
+            stage_end: 0.0,
+            started: 0.0,
+        };
+        let (wet, dry) = (house(30, 30), house(40, 30));
+        let (wd, dd) = (crate::people::door_tile(&wet), crate::people::door_tile(&dry));
+        let mut t = s.map.at(wd.0, wd.1);
+        t.kind = Kind::Water;
+        t.aux &= !map::AUX_BRIDGE;
+        s.map.set(wd.0, wd.1, t);
+        let mut t = s.map.at(dd.0, dd.1);
+        t.kind = Kind::Grass;
+        s.map.set(dd.0, dd.1, t);
+        // the street beyond the wet doorstep
+        let mut t = s.map.at(wd.0, wd.1 + 1);
+        t.kind = Kind::Road;
+        s.map.set(wd.0, wd.1 + 1, t);
+        // and a third house whose door opens onto water with no street beyond
+        let lone = house(50, 30);
+        let ld = crate::people::door_tile(&lone);
+        for (x, y) in [ld, (ld.0, ld.1 + 1), (ld.0 - 1, ld.1), (ld.0 + 1, ld.1)] {
+            let mut t = s.map.at(x, y);
+            t.kind = Kind::Water;
+            s.map.set(x, y, t);
+        }
+        s.lots.push(wet);
+        s.lots.push(dry);
+        s.lots.push(lone);
+        assert!(s.lay_door_footbridges() >= 1);
+        assert!(s.map.at(ld.0, ld.1).is_water(), "no lone deck where no street goes on");
+        assert_eq!(s.map.at(wd.0, wd.1).kind, Kind::Bridge);
+        assert!(!s.map.at(wd.0, wd.1).is_water());
+        assert_eq!(s.map.at(dd.0, dd.1).kind, Kind::Grass, "a dry doorstep is left alone");
+        assert_eq!(s.lay_door_footbridges(), 0, "laid once");
     }
 }

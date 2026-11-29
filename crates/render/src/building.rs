@@ -243,9 +243,12 @@ impl Building {
         // Entrance on the left face, if this building has one.
         if self.door && self.height >= 12 {
             let len = self.wall_len_px(1);
-            let dw = 4.0 / len;
+            // B103/D97: wide and tall enough for a person (18 px) to walk in.
+            let door_w = 9.0f32.min(len * 0.6).max(4.0);
+            let door_h = 20.0f32.min(self.height as f32 - 3.0).max(8.0);
+            let dw = door_w / len;
             let du = 0.5 - dw * 0.5;
-            let dv = 8.0 / self.height as f32;
+            let dv = door_h / self.height as f32;
             let q = [
                 self.wall_point(cam, 1, du, 1.0 - dv),
                 self.wall_point(cam, 1, du + dw, 1.0 - dv),
@@ -264,7 +267,7 @@ impl Building {
             cam.project(x0, y1, zt),
         ];
         let roof_face = if snow > 0.02 {
-            crate::palette::mix(self.roof, crate::palette::rgb(0xf4, 0xf8, 0xff), (0.95 * snow).min(0.96))
+            crate::palette::mix(self.roof, crate::snow::snow_colour(), (0.95 * snow).min(0.96))
         } else {
             self.roof
         };

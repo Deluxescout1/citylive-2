@@ -219,10 +219,29 @@ fn grime(fb: &mut Framebuffer, o: &CityObj, k: &KitSprite, x: i32, y: i32, band:
                 continue;
             }
             let (sxi, syi) = (sx as i32, sy as i32);
-            // A rain-wash column: two pixels wide, running from the eave down.
-            let streak = hash(sxi / 2 + o.x * 7, 0) % 11 == 0 && syi > band.top + 2;
-            // Damp patches: 6x5 blocks, the size a stain actually is.
-            let patch = hash(sxi / 6 + o.x * 3, syi / 5 + o.y * 5) % 6 == 0;
+            // B268 (H258 02a): the sprite's surface tags split the two kinds of
+            // age. A weathering roof only ever darkens towards soot — it keeps
+            // its hue and its value — so a dark slate or glass roof is never
+            // dusted over with the light dirt and chalk of "faded paint" (the
+            // tan slats that made the civic hall read see-through). Paint fades
+            // on walls.
+            let roof = matches!(
+                crate::snow::get(&k.surf, srow + sx),
+                crate::snow::FLAT
+                    | crate::snow::SLOPE_GENTLE
+                    | crate::snow::SLOPE_MEDIUM
+                    | crate::snow::SLOPE_STEEP
+                    | crate::snow::RIDGE
+                    | crate::snow::EQUIP_TOP
+            );
+            // A rain-wash column: short subtle drip under eaves on walls only,
+            // never vertical stripes cutting down roofs or full wall height.
+            let streak = !roof
+                && hash(sxi / 2 + o.x * 7, 0) % 11 == 0
+                && syi > band.top + 2
+                && syi < (band.top + 12).min(band_lo);
+            // Damp patches: 6x5 blocks on walls only, keeping roofs one clean tone.
+            let patch = !roof && hash(sxi / 6 + o.x * 3, syi / 5 + o.y * 5) % 6 == 0;
             // Soot gathers at the base of the wall, where the street throws it.
             let near_base = syi >= band_lo - 3;
             // Sun-faded paint: a chalky band high on the wall, above the dirt.
@@ -238,31 +257,41 @@ fn grime(fb: &mut Framebuffer, o: &CityObj, k: &KitSprite, x: i32, y: i32, band:
             // nothing to a neutral wall, so the dulling is a mix towards a warm
             // dirt grey plus a shade — a cream wall goes tired, a white one goes
             // dingy, red brick goes brown.
-            let base = palette::shade(
-                palette::mix(c, DIRT, (0.24 * g).min(0.30)),
-                1.0 - 0.12 * g,
-            );
+            let is_roof = roof;
+            let base = if is_roof {
+                // A roof only weathers: a light touch of dirt and a little
+                // dulling — its own hue and value stay readable.
+                palette::shade(
+                    palette::mix(c, DIRT, (0.10 * g).min(0.12)),
+                    1.0 - 0.06 * g,
+                )
+            } else {
+                palette::shade(
+                    palette::mix(c, DIRT, (0.24 * g).min(0.30)),
+                    1.0 - 0.12 * g,
+                )
+            };
             let mut out = base;
             if patch {
                 out = palette::mix(out, SOOT, 0.22 * g);
             }
             if streak {
-                out = palette::mix(out, SOOT, 0.36 * g);
+                out = palette::mix(out, SOOT, 0.10 * g);
             }
-            if near_base {
+            if near_base && !is_roof {
                 out = palette::mix(out, SOOT, 0.22 * g);
             }
-            if faded {
+            if faded && !is_roof {
                 out = palette::mix(out, CHALK, 0.16 * g);
             }
-            // Moss and lichen: patches on the roof band of a wet land, thicker
-            // the older the roof.
-            if w.wet && (r0..(r0 + moss_band as i32)).contains(&syi) {
+            // Moss and lichen: subtle patches on roof planes of a wet land, never
+            // heavy black blobs or gable-wall streaks.
+            if is_roof && w.wet && (r0..(r0 + moss_band as i32)).contains(&syi) {
                 let patches = hash(sxi / 3 + o.x * 11, syi / 3 + o.y * 5);
                 let p = if o.wear.grime >= 2 { 3 } else { 5 };
                 if patches % p == 0 {
                     let target = if patches % 2 == 0 { MOSS } else { LICHEN };
-                    out = palette::mix(out, target, (0.34 + 0.14 * g).min(0.55));
+                    out = palette::mix(out, target, (0.14 + 0.08 * g).min(0.22));
                 }
             }
             let fx = x + sxi;
@@ -563,7 +592,7 @@ mod tests {
             h,
             ox: w as i32 / 2,
             oy: h as i32,
-            px: std::sync::Arc::new(px),
+            px: std::sync::Arc::new(crate::scene::KitPixels::from_colors(&px)),
             ..Default::default()
         }
     }
@@ -584,6 +613,8 @@ mod tests {
             t: 0.0,
             kit: 1,
             wear: Wear::default(),
+            driveway: 0,
+            arch: 0,
         }
     }
 
@@ -602,6 +633,9 @@ mod tests {
         k.panes = vec![crate::scene::KitSpritePane {
             px: vec![(3, 9), (4, 9), (3, 10), (4, 10)],
             warm: true,
+            sealed: false,
+            floor: 0,
+            floors: 1,
         }];
         let mut o = lot(crate::city::ObjKind::Shop);
         o.wear = Wear { grime: 3, boarded: true, ..Default::default() };
@@ -616,5 +650,64 @@ mod tests {
         assert_ne!(pane & 0x00FF_FFFF, 0x984e3c, "the pane is covered");
         let wall = fb.px()[(5 + 9) * 40 + 5 + 8];
         assert!(palette::luma(wall) < palette::luma(rgb(0x98, 0x4e, 0x3c)));
+    }
+
+    /// B268 (H258 02a): a dark roof under grime keeps its hue and its value —
+    /// soot stains at most — while the walls still take the light dirt and the
+    /// chalky "faded paint" band. The old code chalked the roof band too, and a
+    /// navy roof read as rows of tan slats in the sun.
+    #[test]
+    fn grime_darkens_a_roof_but_never_chalks_it() {
+        const W: usize = 40;
+        let ro = rgb(0x40, 0x4a, 0x58);
+        let mut px = vec![palette::TRANSPARENT; W * 40];
+        // A wide dark roof from row 2 to 23, then the wall to the ground.
+        for sy in 2..24 {
+            for sx in 2..W - 2 {
+                px[sy * W + sx] = ro;
+            }
+        }
+        for sy in 24..38 {
+            for sx in 2..W - 2 {
+                px[sy * W + sx] = rgb(0x98, 0x4e, 0x3c);
+            }
+        }
+        let mut tags = vec![0u8; W * 40];
+        for sy in 2..24 {
+            for sx in 2..W - 2 {
+                tags[sy * W + sx] = crate::snow::FLAT;
+            }
+        }
+        let k = KitSprite {
+            w: W,
+            h: 40,
+            ox: W as i32 / 2,
+            oy: 40,
+            px: std::sync::Arc::new(crate::scene::KitPixels::from_colors(&px)),
+            surf: crate::snow::pack(&tags),
+            ..Default::default()
+        };
+        let mut fb = Framebuffer::new(64, 64);
+        let mut o = lot(crate::city::ObjKind::Office);
+        o.wear = Wear { grime: 3, ..Default::default() };
+        over(&mut fb, &o, &k, 10, 10);
+        // Every roof pixel: within a stain's darkening of its own value, and
+        // uniform across columns (no vertical soot stripes cutting down the roof).
+        let row4 = fb.px()[(10 + 4) * 64 + 10 + 2];
+        for sy in 2..24 {
+            for sx in 2..W - 2 {
+                let got = fb.px()[(10 + sy) * 64 + 10 + sx];
+                assert_ne!(got, palette::TRANSPARENT, "roof px ({sx},{sy}) vanished");
+                let lo = palette::luma(ro) as i32;
+                let l = palette::luma(got) as i32;
+                assert!(
+                    l <= lo + 12,
+                    "roof px ({sx},{sy}) brightened from {lo} to {l}: chalked"
+                );
+                assert_eq!(got, row4, "roof px ({sx},{sy}) streaked/non-uniform vs ({got:08x} != {row4:08x})");
+            }
+        }
+        // The roof kept its hue; the wall below is still aged (the old
+        // `grime_darkens_and_a_board_covers_the_panes` pins the wall's darkening).
     }
 }

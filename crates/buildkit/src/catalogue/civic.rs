@@ -24,15 +24,6 @@ pub fn draw_school(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: 
     parts::paint_brick(&rf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_R, age);
     parts::corner_seam(sprite, light, w, d, 0, z_wall, pal::STONE_LIMESTONE, ox, oy);
 
-    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 4, pal::STONE_LIMESTONE, ox, oy, age);
-
-    // Central cupola with school bell
-    let (cx, cy, cw, cd) = (w / 2.0 - 0.22, d / 2.0 - 0.22, 0.44, 0.44);
-    let (c_lf, c_rf) = box_faces(cx, cy, cx + cw, cy + cd, z_wall + 4, z_wall + 4 + cupola_h, ox, oy);
-    c_lf.fill(sprite, color::surf(pal::TRIM_WHITE, light, FACE_L));
-    c_rf.fill(sprite, color::surf(pal::TRIM_WHITE, light, FACE_R));
-    parts::spire_needle(sprite, light, w / 2.0, d / 2.0, z_wall + 4 + cupola_h, 8, ox, oy);
-
     // Large classroom windows on both faces
     let len = rf.top_len();
     let wo = WinOpts {
@@ -62,6 +53,15 @@ pub fn draw_school(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: 
 
     // Central portico entrance
     parts::draw_door(&rf, sprite, light, len / 2 - 5, z_wall - 13, 10, 13, pal::STONE_BROWNSTONE, pal::TRIM_WHITE, 0);
+
+    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 4, pal::STONE_LIMESTONE, ox, oy, age);
+
+    // Central cupola with school bell
+    let (cx, cy, cw, cd) = (w / 2.0 - 0.22, d / 2.0 - 0.22, 0.44, 0.44);
+    let (c_lf, c_rf) = box_faces(cx, cy, cx + cw, cy + cd, z_wall + 4, z_wall + 4 + cupola_h, ox, oy);
+    c_lf.fill(sprite, color::surf(pal::TRIM_WHITE, light, FACE_L));
+    c_rf.fill(sprite, color::surf(pal::TRIM_WHITE, light, FACE_R));
+    parts::spire_needle(sprite, light, w / 2.0, d / 2.0, z_wall + 4 + cupola_h, 8, ox, oy);
 }
 
 pub fn draw_town_hall(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: f32, oy: f32) {
@@ -86,29 +86,6 @@ pub fn draw_town_hall(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, o
         parts::paint_stone_ashlar(&rf, sprite, light, stone_c, FACE_R, age);
     }
     parts::corner_seam(sprite, light, w, d, 0, z_wall, pal::STONE_GRANITE, ox, oy);
-
-    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 5, pal::STONE_GRANITE, ox, oy, age);
-
-    // Central Clock Tower
-    let (tx, ty, tw, td) = (w / 2.0 - 0.32, d / 2.0 - 0.32, 0.64, 0.64);
-    let (t_lf, t_rf) = box_faces(tx, ty, tx + tw, ty + td, z_wall + 5, z_wall + 5 + tower_h, ox, oy);
-    t_lf.fill(sprite, color::surf(stone_c, light, FACE_L));
-    t_rf.fill(sprite, color::surf(color::shade(stone_c, 0.85), light, FACE_R));
-
-    // Illuminated clock on tower
-    let (clock_x, clock_y) = project(tx + tw / 2.0, ty + td, (z_wall + 5 + tower_h - 10) as f32, ox, oy);
-    let clock_c = if light.is_night { color::WIN_WARM } else { pal::TRIM_WHITE };
-    for dy in -3..=3 {
-        for dx in -3..=3 {
-            if dx * dx + dy * dy <= 8 {
-                sprite.set_pixel(clock_x.round() as i32 + dx, clock_y.round() as i32 + dy, clock_c, (z_wall + 5 + tower_h) as u16);
-            }
-        }
-    }
-    sprite.set_pixel(clock_x.round() as i32, clock_y.round() as i32, pal::SHUTTER_BLACK, (z_wall + 5 + tower_h) as u16);
-    sprite.set_pixel(clock_x.round() as i32, clock_y.round() as i32 - 1, pal::SHUTTER_BLACK, (z_wall + 5 + tower_h) as u16);
-
-    parts::spire_needle(sprite, light, tx + tw / 2.0, ty + td / 2.0, z_wall + 5 + tower_h, 14, ox, oy);
 
     // Windows on both faces
     let len = rf.top_len();
@@ -136,6 +113,29 @@ pub fn draw_town_hall(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, o
 
     // Monumental columned entrance portico
     parts::draw_door(&rf, sprite, light, len / 2 - 5, z_wall - 14, 10, 14, pal::METAL_CHAMPAGNE, pal::STONE_GRANITE, 0);
+
+    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 5, pal::STONE_GRANITE, ox, oy, age);
+
+    // Central Clock Tower
+    let (tx, ty, tw, td) = (w / 2.0 - 0.32, d / 2.0 - 0.32, 0.64, 0.64);
+    let (t_lf, t_rf) = box_faces(tx, ty, tx + tw, ty + td, z_wall + 5, z_wall + 5 + tower_h, ox, oy);
+    t_lf.fill(sprite, color::surf(stone_c, light, FACE_L));
+    t_rf.fill(sprite, color::surf(color::shade(stone_c, 0.85), light, FACE_R));
+
+    // Illuminated clock on tower
+    let (clock_x, clock_y) = project(tx + tw / 2.0, ty + td, (z_wall + 5 + tower_h - 10) as f32, ox, oy);
+    let clock_c = if light.is_night { color::WIN_WARM } else { pal::TRIM_WHITE };
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            if dx * dx + dy * dy <= 8 {
+                sprite.set_pixel(clock_x.round() as i32 + dx, clock_y.round() as i32 + dy, clock_c, (z_wall + 5 + tower_h) as u16);
+            }
+        }
+    }
+    sprite.set_pixel(clock_x.round() as i32, clock_y.round() as i32, pal::SHUTTER_BLACK, (z_wall + 5 + tower_h) as u16);
+    sprite.set_pixel(clock_x.round() as i32, clock_y.round() as i32 - 1, pal::SHUTTER_BLACK, (z_wall + 5 + tower_h) as u16);
+
+    parts::spire_needle(sprite, light, tx + tw / 2.0, ty + td / 2.0, z_wall + 5 + tower_h, 14, ox, oy);
 }
 
 pub fn draw_library(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: f32, oy: f32) {
@@ -155,8 +155,6 @@ pub fn draw_library(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox:
     parts::paint_stone_ashlar(&lf, sprite, light, stone_c, FACE_L, age);
     parts::paint_stone_ashlar(&rf, sprite, light, stone_c, FACE_R, age);
     parts::corner_seam(sprite, light, w, d, 0, z_wall, pal::STONE_GRANITE, ox, oy);
-
-    parts::roof_hip_tile(sprite, light, -0.05, -0.05, w + 0.05, d + 0.05, z_wall, rise, roof_c, ox, oy, age);
 
     // Arched reading room windows on both faces
     let len = rf.top_len();
@@ -182,6 +180,8 @@ pub fn draw_library(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox:
 
     // Carved stone portal entrance
     parts::draw_door(&rf, sprite, light, len / 2 - 5, z_wall - 14, 10, 14, pal::METAL_CHAMPAGNE, pal::STONE_LIMESTONE, 0);
+
+    parts::roof_hip_tile(sprite, light, -0.05, -0.05, w + 0.05, d + 0.05, z_wall, rise, roof_c, ox, oy, age);
 }
 
 pub fn draw_fire_station(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: f32, oy: f32) {
@@ -202,15 +202,6 @@ pub fn draw_fire_station(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
     parts::paint_brick(&lf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_L, age);
     parts::paint_brick(&rf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_R, age);
     parts::corner_seam(sprite, light, w, d, 0, z_wall, pal::STONE_LIMESTONE, ox, oy);
-
-    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 4, pal::STONE_LIMESTONE, ox, oy, age);
-
-    // Corner hose-drying tower
-    let (tx, ty, tw, td) = (0.05, 0.05, 0.38, 0.38);
-    let (t_lf, t_rf) = box_faces(tx, ty, tx + tw, ty + td, z_wall, z_wall + tower_h, ox, oy);
-    parts::paint_brick(&t_lf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_L, age);
-    parts::paint_brick(&t_rf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_R, age);
-    parts::roof_flat(sprite, light, tx, ty, tx + tw, ty + td, z_wall + tower_h, 3, pal::STONE_LIMESTONE, ox, oy, age);
 
     // Overhead red apparatus bay doors
     let _len = rf.top_len();
@@ -246,6 +237,15 @@ pub fn draw_fire_station(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
 
     let len_l = lf.top_len();
     parts::draw_window(&lf, sprite, light, len_l - 12, 3, wo, z_wall);
+
+    parts::roof_flat(sprite, light, 0.0, 0.0, w, d, z_wall, 4, pal::STONE_LIMESTONE, ox, oy, age);
+
+    // Corner hose-drying tower
+    let (tx, ty, tw, td) = (0.05, 0.05, 0.38, 0.38);
+    let (t_lf, t_rf) = box_faces(tx, ty, tx + tw, ty + td, z_wall, z_wall + tower_h, ox, oy);
+    parts::paint_brick(&t_lf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_L, age);
+    parts::paint_brick(&t_rf, sprite, light, brick_c, pal::BRICK_MORTAR, FACE_R, age);
+    parts::roof_flat(sprite, light, tx, ty, tx + tw, ty + td, z_wall + tower_h, 3, pal::STONE_LIMESTONE, ox, oy, age);
 }
 
 pub fn draw_hospital(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: f32, oy: f32) {

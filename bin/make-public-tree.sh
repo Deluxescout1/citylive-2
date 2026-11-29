@@ -9,10 +9,11 @@
 # vm/, design/, tools/, .claude/, .lanes/, measure/, screenshots, *.sav, and the internal bin/
 # scripts. Then it
 #   * drops the tools/ members from the workspace Cargo.toml and prunes Cargo.lock,
-#   * rewrites the owner's first name in comments to "the owner",
+#   * rewrites the owner's personal words (from a local words file, see below) to "the owner",
 #   * checks the result: no forbidden path, no home paths, e-mail addresses, IP addresses,
-#     key or token patterns, no mention of the owner's home town, and detect-secrets (when
-#     installed: `pip install detect-secrets`, or set DETECT_SECRETS=/path/to/detect-secrets),
+#     key or token patterns, no personal word from the words file, detect-secrets (when
+#     installed: `pip install detect-secrets`, or set DETECT_SECRETS=/path/to/detect-secrets)
+#     and gitleaks (`gitleaks detect --no-git`, or set GITLEAKS=/path/to/gitleaks),
 #   * with --verify: builds the exported tree's tests (cargo check --tests, offline, in an 8 GB scope).
 # Exit status is 1 when any check finds something.
 set -eu
@@ -36,7 +37,9 @@ install.sh uninstall.sh README.md CHANGELOG.md LICENSE Cargo.toml Cargo.lock
 bin/build-windows.sh bin/build-installer.sh bin/package-linux.sh bin/make-public-tree.sh"
 
 LIST=$(mktemp)
-trap 'rm -f "$LIST"' EXIT INT TERM
+PATTERNS=$(mktemp)
+GLREPORT=$(mktemp)
+trap 'rm -f "$LIST" "$PATTERNS" "$GLREPORT"' EXIT INT TERM
 # shellcheck disable=SC2086
 git ls-files -co --exclude-standard -z -- $INCLUDE > "$LIST"
 # Copy (skip anything that looks like a save, a screenshot dump or build output).
@@ -65,10 +68,43 @@ if grep -q 'tools/' "$DEST/Cargo.toml"; then echo "tools/ members are still in C
 ( cd "$DEST" && PATH="$HOME/.cargo/bin:$PATH" cargo metadata --offline --format-version 1 >/dev/null )
 
 # --------------------------------------------------------------------- scrub
-# The owner's first name appears in code comments; say "the owner" instead (comments only).
+# The owner's personal words (first name, home town, handles, e-mail fragments) live OUTSIDE the
+# repo so this script never publishes them itself: one extended regex per line, blank lines and
+# '#' comments ignored, in $CITYLIVE_SCRUB_WORDS (default ~/.config/citylive/scrub-words.txt).
+# Without that file the export is refused rather than published unscanned.
+WORDS=${CITYLIVE_SCRUB_WORDS:-$HOME/.config/citylive/scrub-words.txt}
+if [ ! -r "$WORDS" ]; then
+    echo "FINDING: scrub words file $WORDS is missing; refusing to export without the personal-word checks" >&2
+    exit 1
+fi
+grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$WORDS" > "$PATTERNS"
+if [ ! -s "$PATTERNS" ]; then
+    echo "FINDING: scrub words file $WORDS holds no patterns; refusing to export unscanned" >&2
+    exit 1
+fi
+# Any text that names the owner, his home town or his machines says "the owner" instead.
 find "$DEST" -type f \( -name '*.rs' -o -name '*.cpp' -o -name '*.h' -o -name '*.md' -o -name '*.sh' -o -name '*.toml' \
-    -o -name '*.js' -o -name '*.json' -o -name '*.yml' -o -name '*.nsi' -o -name '*.txt' -o -name '*.qml' -o -name '*.cjs' \) \
-    -exec perl -pi -e "s/\bNick's\b/the owner's/g; s/\bNick\b/the owner/g" {} +
+    -o -name '*.js' -o -name '*.json' -o -name '*.yml' -o -name '*.nsi' -o -name '*.txt' -o -name '*.qml' -o -name '*.cjs' \) -print0 \
+    | xargs -0 -r perl -e '
+        my $words = shift @ARGV;
+        open my $wf, "<", $words or die "$words: $!";
+        my @pat;
+        while (my $l = <$wf>) { chomp $l; next if $l =~ /^\s*(#|$)/; push @pat, $l; }
+        close $wf;
+        for my $f (@ARGV) {
+            open my $in, "<", $f or next;
+            my $text = do { local $/; <$in> };
+            close $in;
+            my $orig = $text;
+            for my $p (@pat) {
+                $text =~ s/$p/do { substr($&, -2) eq "\x27s" ? "the owner\x27s" : "the owner" }/ge;
+            }
+            next if $text eq $orig;
+            open my $out, ">", $f or die "$f: $!";
+            print $out $text;
+            close $out;
+        }
+    ' "$WORDS"
 
 # --------------------------------------------------------------------- checks
 FAIL=0
@@ -87,9 +123,18 @@ if [ -n "$(find "$DEST" \( -name '*.sav' -o -name '*.sav.*' -o \( -name '*.png' 
     FAIL=1
 fi
 
+echo "== personal words"
+# Report only the file and line of a hit: the words themselves must never reach a log or a screen.
+HITS=$(grep -rIniE -f "$PATTERNS" "$DEST" --exclude-dir=.git --exclude=Cargo.lock 2>/dev/null | cut -d: -f1,2 | head -n 20)
+if [ -n "$HITS" ]; then
+    printf '%s\n' "$HITS"
+    bad "a personal word from $WORDS is in the export"
+fi
+
 echo "== text greps"
-# Known harmless strings: documentation-style fixtures, the GNOME extension id, a version resource.
-ALLOW='noreply\.github\.com|/home/user/|C:/Users/N/|c:\\users\\n\\|"1\.2\.3\.4"|"5\.6\.7\.8"|"9\.9\.9\.9"|"8\.8\.4\.4"|citylive-iso@citylive\.org|version="1\.0\.0\.0"'
+# Known harmless strings: documentation-style fixtures, the GNOME extension id, a version resource,
+# loopback/VM addresses that the updater's own tests use, and the public UK government fixture files.
+ALLOW='noreply\.github\.com|/home/user/|C:/Users/N/|c:\\users\\n\\|"1\.2\.3\.4"|"5\.6\.7\.8"|"9\.9\.9\.9"|"8\.8\.4\.4"|citylive-iso@citylive\.org|version="1\.0\.0\.0"|127\.0\.0\.1|10\.0\.2\.2|192\.168\.122\.1|192\.168\.1\.10|\[::1\]|/crates/fuelprice/fixtures/'
 G() { # G label pattern [extra grep args]
     label=$1; pat=$2; shift 2
     if grep -rIniE "$@" -e "$pat" "$DEST" --exclude-dir=.git --exclude=Cargo.lock --exclude=make-public-tree.sh 2>/dev/null \
@@ -97,14 +142,6 @@ G() { # G label pattern [extra grep args]
         bad "$label"
     fi
 }
-# Owner-specific words (home town, coordinates, names, machines) live OUTSIDE the repo so this script never
-# publishes them itself: one "label<TAB>regex" per line in ~/.config/citylive-publish/private-patterns.
-PRIV=${CITYLIVE_PRIVATE_PATTERNS:-$HOME/.config/citylive-publish/private-patterns}
-if [ -r "$PRIV" ]; then
-    while IFS=$'\t' read -r plabel ppat; do [ -n "$ppat" ] && G "$plabel" "$ppat" < /dev/null; done < "$PRIV"
-else
-    bad "private pattern file $PRIV missing: refusing to publish without the owner-specific checks"
-fi
 G "home paths and LAN addresses" '/home/[a-z]{2,}|/Users/[A-Za-z]{2,}|C:\\\\Users\\\\[A-Za-z]{2,}|192\.168\.[0-9]+\.[0-9]+'
 G "e-mail addresses" '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' --exclude-dir=gnome-extension
 G "IPv4 addresses" '(^|[^0-9.])((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])([^0-9.]|$)' --exclude=installer.nsi
@@ -126,6 +163,22 @@ for f,v in d["results"].items():
     fi
 else
     echo "detect-secrets not installed (pip install detect-secrets); skipped"
+fi
+
+echo "== gitleaks"
+GL=${GITLEAKS:-$(command -v gitleaks || true)}
+if [ -n "$GL" ]; then
+    ( cd "$DEST" && "$GL" detect --no-git -s . --no-banner --redact --exit-code 0 -f json -r "$GLREPORT" >/dev/null 2>&1 ) || true
+    COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])) or []))' "$GLREPORT" 2>/dev/null || echo 0)
+    echo "gitleaks: $COUNT finding(s)"
+    if [ "$COUNT" != 0 ]; then
+        python3 -c 'import json,sys
+for f in json.load(open(sys.argv[1])) or []:
+    print("FINDING:", f.get("File"), f.get("StartLine"), f.get("RuleID"))' "$GLREPORT"
+        FAIL=1
+    fi
+else
+    bad "gitleaks is not installed: the secret scan did not run"
 fi
 
 if [ "$VERIFY" = 1 ]; then

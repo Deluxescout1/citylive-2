@@ -36,6 +36,7 @@
 //! palette tables for season/night swaps (planner's call).
 
 pub mod ease;
+pub mod extras;
 pub mod intensities;
 pub mod look;
 
@@ -51,16 +52,30 @@ use render::palette::{self, Color, rgb};
 /// clearly visible at phone size once downsampled, still inside the 2 ms budget.
 pub const RAIN_POOL: usize = 5000;
 
-/// Maximum flakes in the snow pool.
-pub const SNOW_POOL: usize = 600;
+/// Maximum flakes in the snow pool. B153a: 600 was a 960x540 pool; across the
+/// 7040x1440 union a heavy snowfall was a handful of faint dots, so it is sized
+/// like the rain's.
+pub const SNOW_POOL: usize = 5000;
 
 /// Fixed ring of splash slots (heavy rain only). B85 round 2: a downpour lands
 /// thousands of drops a second, so the ring is large enough that the ground
 /// "boils" with crowns instead of overwriting them before they fade.
 const SPLASH_SLOTS: usize = 512;
 
-/// Fixed ring of water-ripple slots (heavy rain on water).
-const RIPPLE_SLOTS: usize = 192;
+/// Fixed ring of water-ripple slots (rain on water and puddles).
+const RIPPLE_SLOTS: usize = 384;
+
+/// B189: rain this light already splashes and rings (a drizzle is not dry ground).
+const RIPPLE_LIFE: f32 = 0.85;
+const PUDDLE_LIFE: f32 = 0.45;
+const SPLASH_LIFE: f32 = 0.12;
+const RING_MIN: f32 = 0.08;
+
+const SURF_WATER: u8 = 1;
+const SURF_LANE: u8 = 2;
+const SURF_GROUND: u8 = 3;
+const SURF_ROOF: u8 = 4;
+const SURF_WALL: u8 = 5;
 
 const TAU: f32 = std::f32::consts::TAU;
 
@@ -72,15 +87,19 @@ const TAU: f32 = std::f32::consts::TAU;
 // the strip tools and the tests keep using one source of truth.
 pub use render::weather::{DIM, FLASH, FOG, MIST, SNOW_HAZE};
 
-/// Thin raindrop streak (B61b: the particles keep their own colours here).
-const RAIN: Color = rgb(0xd4, 0xe5, 0xf5);
 /// Splash dot (a bright water pop).
 const SPLASH: Color = rgb(0xe8, 0xf7, 0xff);
+/// Night streetlamp warmth caught by falling drops and splashes.
+const LAMP_WARM: Color = rgb(0xff, 0xd4, 0x8a);
 /// Snow flake (bright, near-white, faintly blue).
 const SNOW: Color = rgb(0xf2, 0xf7, 0xff);
 /// Sandstorm streaks and the dust veil (D66): bleached ochre, the colour the
 /// old CityLive's dune sea gave its air.
 const DUST: Color = rgb(0xd8, 0xb4, 0x80);
+/// B153a: a hailstone: white with a trace of blue.
+const HAILC: Color = rgb(0xf6, 0xfa, 0xff);
+/// A hailstone's shaded belly (blue-white).
+const SHADER: Color = rgb(0xb4, 0xd0, 0xec);
 
 /// One pooled rain streak (B85: the pool also carries the sandstorm's grit).
 ///
@@ -125,16 +144,24 @@ struct Splash {
     t: f32,
 }
 
-/// One expanding ring ripple on water (B85 r2): `t` is the remaining life, s;
-/// the ring grows from nothing to its full radius as `t` runs out.
+/// One expanding ring ripple on water or a puddle (B85 r2 / B189): `t` is the
+/// remaining life, s; the ring grows from nothing to its full radius as `t`
+/// runs out.
 #[derive(Clone, Copy, Debug)]
 struct Ripple {
     x: f32,
     y: f32,
     t: f32,
+    puddle: bool,
 }
 
 /// Lightning flash scheduling + envelope.
+///
+/// B207 (NOAA NSSL): an ordinary storm flashes 1-10 times a minute; a flash
+/// lasts 0.2-0.5 s. About a quarter are cloud-to-ground, and a ground flash is
+/// 3-4 return strokes 40-60 ms apart down the same channel, each a sharp
+/// spike; the rest are in-cloud — broader, dimmer pulses that light the cloud
+/// deck from inside. The envelope is the brightest of its pulses at `t`.
 #[derive(Clone, Copy, Debug)]
 struct Flash {
     /// Elapsed time since the flash started, s (only while `live`).
@@ -146,6 +173,15 @@ struct Flash {
     /// Time until the next flash, s (only while idle).
     next_in: f32,
     live: bool,
+    /// The pulses: start (s), relative amplitude, rise (s), decay (s).
+    pulses: [(f32, f32, f32, f32); 4],
+    n: usize,
+}
+
+impl Default for Flash {
+    fn default() -> Self {
+        Self { t: 0.0, peak: 0.0, dur: 0.0, next_in: 0.0, live: false, pulses: [(0.0, 0.0, 0.035, 0.075); 4], n: 0 }
+    }
 }
 
 impl Flash {
@@ -157,26 +193,46 @@ impl Flash {
         self.live = false;
     }
 
+    /// One pulse (the pre-B207 shape: a ~35 ms attack, then a 75 ms decay).
     fn begin(&mut self, peak: f32, dur: f32) {
+        self.begin_pulses(peak, dur, &[(0.0, 1.0, 0.035, 0.075)]);
+    }
+
+    fn begin_pulses(&mut self, peak: f32, dur: f32, p: &[(f32, f32, f32, f32)]) {
         self.t = 0.0;
         self.peak = peak;
         self.dur = dur;
         self.live = true;
         self.next_in = 0.0;
+        self.n = p.len().min(4);
+        self.pulses[..self.n].copy_from_slice(&p[..self.n]);
     }
 
-    /// Current white alpha (0 .. peak).  Sharp ~35 ms attack, then an
-    /// exponential decay — reads as a lightning strike, not a fade.
+    /// Current white alpha (0 .. peak).
     fn alpha(&self) -> f32 {
         if !self.live {
             return 0.0;
         }
-        if self.t < 0.035 {
-            self.peak * (self.t / 0.035)
-        } else {
-            let x = -((self.t - 0.035) / 0.075);
-            self.peak * x.exp()
+        let mut a = 0.0f32;
+        for &(t0, amp, rise, decay) in &self.pulses[..self.n] {
+            let dt = self.t - t0;
+            if dt < 0.0 {
+                continue;
+            }
+            let e = if dt < rise { dt / rise } else { (-((dt - rise) / decay)).exp() };
+            a = a.max(amp * e);
         }
+        self.peak * a
+    }
+}
+
+/// B207: flashes per minute for a thunderstorm code (NSSL: 1-10 in an
+/// ordinary storm; a hail-bearing cell is the busy end).
+pub fn flash_rate_per_min(code: u16) -> f32 {
+    match code {
+        96 => 5.0,
+        99 => 8.0,
+        _ => 3.0,
     }
 }
 
@@ -195,6 +251,9 @@ pub struct Fx {
     splash_i: usize,
     ripples: [Ripple; RIPPLE_SLOTS],
     ripple_i: usize,
+    /// B189: how bright the sky is, 0 (night) .. 1 (day): rain is a pale
+    /// grey-blue that darkens with it instead of glowing white at night.
+    light: f32,
     flash: Flash,
     /// Active prefix length of each pool (density from intensity).
     drops_n: usize,
@@ -211,9 +270,35 @@ pub struct Fx {
     /// B85 r2: the water surface per column (frame y, or -1 = no water) — a drop
     /// that lands on it makes a ring ripple instead of a ground crown.
     water: Option<Vec<i32>>,
+    /// B189: 4x4-cell surface classification (`0=sky, 1=water, 2=lane, 3=ground,
+    /// 4=roof, 5=wall`) so ripples land on all water and puddles and splashes
+    /// never stick on vertical walls.
+    surfaces: Option<(Vec<u8>, usize, usize)>,
+    /// B189: 16x16-cell streetlamp cone intensity (0..255) for night rain.
+    lamp_map: Vec<u8>,
+    lamp_gw: usize,
+    lamp_gh: usize,
+    /// Precomputed 2:1 elliptical ring pixel offsets for radii `rx = 1..=9`.
+    rings: [([(i8, i8); 48], u8); 9],
     /// B61b: the static contribution (washes + cloud shadows), kept up to date by
     /// `update` so reading it allocates nothing and the scene can paint it.
     ambient: render::Ambient,
+    /// B153a: hail bounces, gale debris, heat shimmer, diamond dust, bolts.
+    extra: extras::Extra,
+    /// B153a: seconds of weather this overlay has lived (shower bursts).
+    clock: f32,
+    /// B153a: the shower cell passing over, 0..1 (1 = under its core).
+    burst: f32,
+    /// B153a: kind of the current strike: 0 sheet, 1 ground bolt, 2 flicker.
+    strike_kind: u8,
+    /// B207: where the tallest structure's roof is (frame fraction, top row),
+    /// and whether the last ground stroke went to it.
+    tall: Option<(f32, i32)>,
+    struck_tall: bool,
+    force_tall: bool,
+    /// B207 r3: flashes begun so far (the wallpaper tells the feed about a
+    /// new one that hit the tallest roof).
+    strikes: u32,
 }
 
 /// What the particles can paint on (B61b): the whole-frame `Framebuffer` of a
@@ -225,6 +310,13 @@ pub trait Surface {
     /// must be skipped rather than walked over and clipped pixel by pixel.
     fn world_bounds(&self) -> render::Rect;
     fn put_blended(&mut self, x: i32, y: i32, c: Color, cov: f32);
+    /// Fast integer alpha blend (`a` in 0..=255).
+    #[inline]
+    fn put_alpha(&mut self, x: i32, y: i32, c: Color, a: u8) {
+        if a > 0 {
+            self.put_blended(x, y, c, a as f32 * (1.0 / 255.0));
+        }
+    }
 }
 
 impl Surface for Framebuffer {
@@ -239,6 +331,10 @@ impl Surface for Framebuffer {
     #[inline]
     fn put_blended(&mut self, x: i32, y: i32, c: Color, cov: f32) {
         Framebuffer::put_blended(self, x, y, c, cov);
+    }
+    #[inline]
+    fn put_alpha(&mut self, x: i32, y: i32, c: Color, a: u8) {
+        Framebuffer::put_alpha(self, x, y, c, a);
     }
 }
 
@@ -263,6 +359,33 @@ impl<S: Surface> Surface for Shifted<'_, S> {
     fn put_blended(&mut self, x: i32, y: i32, c: Color, cov: f32) {
         self.s.put_blended(x - self.ox, y - self.oy, c, cov);
     }
+    #[inline]
+    fn put_alpha(&mut self, x: i32, y: i32, c: Color, a: u8) {
+        self.s.put_alpha(x - self.ox, y - self.oy, c, a);
+    }
+}
+
+/// Precompute 2:1 elliptical ring pixel offsets for radii `rx = 1..=9`.
+fn build_ring_tables() -> [([(i8, i8); 48], u8); 9] {
+    let mut out = [([(0i8, 0i8); 48], 0u8); 9];
+    for i in 0..9usize {
+        let rx = (i + 1) as f32;
+        let ry = (rx * 0.45).round().max(1.0);
+        let mut pts = [(0i8, 0i8); 48];
+        let mut n = 0usize;
+        let steps = 64;
+        for k in 0..steps {
+            let a = TAU * k as f32 / steps as f32;
+            let dx = (a.cos() * rx).round() as i8;
+            let dy = (a.sin() * ry).round() as i8;
+            if !pts[..n].contains(&(dx, dy)) && n < 48 {
+                pts[n] = (dx, dy);
+                n += 1;
+            }
+        }
+        out[i] = (pts, n as u8);
+    }
+    out
 }
 
 impl Fx {
@@ -303,7 +426,7 @@ impl Fx {
             flakes.push(Flake {
                 x: rng.range_f32(-20.0, wf + 20.0),
                 y: rng.range_f32(-hf, hf),
-                size: if rng.chance(0.25) { 2 } else { 1 },
+                size: if rng.chance(0.08) { 3 } else if rng.chance(0.42) { 2 } else { 1 },
                 speed: rng.range_f32(16.0, 44.0),
                 sway_a: rng.range_f32(6.0, 18.0),
                 sway_w: rng.range_f32(0.4, 1.2),
@@ -311,6 +434,7 @@ impl Fx {
                 drift: rng.range_f32(-8.0, 8.0),
             });
         }
+        let rings = build_ring_tables();
         let mut fx = Self {
             w,
             h,
@@ -321,15 +445,14 @@ impl Fx {
             flakes,
             splashes: [Splash { x: 0.0, y: 0.0, t: 0.0 }; SPLASH_SLOTS],
             splash_i: 0,
-            ripples: [Ripple { x: 0.0, y: 0.0, t: 0.0 }; RIPPLE_SLOTS],
+            ripples: [Ripple { x: 0.0, y: 0.0, t: 0.0, puddle: false }; RIPPLE_SLOTS],
             ripple_i: 0,
-            flash: Flash {
-                t: 0.0,
-                peak: 0.0,
-                dur: 0.0,
-                next_in: 10.0,
-                live: false,
-            },
+            light: 1.0,
+            flash: Flash { next_in: 10.0, ..Flash::default() },
+            tall: None,
+            struck_tall: false,
+            force_tall: false,
+            strikes: 0,
             drops_n: 0,
             flakes_n: 0,
             dust_n: 0,
@@ -337,9 +460,18 @@ impl Fx {
             ambient: render::Ambient::default(),
             ground: None,
             water: None,
+            surfaces: None,
+            lamp_map: Vec::new(),
+            lamp_gw: 0,
+            lamp_gh: 0,
+            rings,
+            extra: extras::Extra::new(seed, w, h),
+            clock: 0.0,
+            burst: 1.0,
+            strike_kind: 1,
         };
         // Start idle, first strike 6-20 s in (the stream keeps determinism).
-        fx.flash.scheduled(fx.rng.range_f32(6.0, 20.0));
+        fx.flash.scheduled(fx.rng.range_f32(2.0, 20.0));
         fx
     }
 
@@ -353,8 +485,21 @@ impl Fx {
         let inten = self.ease.step(&Intensity::from_weather(weather), dt_real);
         self.inten = inten;
 
+        // B153a: showers come in cells with sun between: a slow wave, sharpened
+        // so the gaps are real gaps, quantised so the dim wash only moves a few
+        // times a minute (a moving wash recomposites the frame).
+        self.clock += dt;
+        self.burst = if inten.showers {
+            let wave = 0.5 + 0.5 * (self.clock * TAU / 64.0 + 1.3).sin();
+            let sharp = ((wave - 0.30) / 0.45).clamp(0.0, 1.0);
+            (0.12 + 0.88 * sharp * sharp * (3.0 - 2.0 * sharp)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let burst = (self.burst * 6.0).round() / 6.0;
+
         // ---- rain: grow/shrink the active prefix, step every active drop ---
-        let n = (inten.rain * RAIN_POOL as f32) as usize;
+        let n = (inten.rain * burst * RAIN_POOL as f32) as usize;
         if n > self.drops_n {
             for i in self.drops_n..n {
                 self.respawn_drop(i);
@@ -364,8 +509,9 @@ impl Fx {
         let wf = self.w as f32;
         let hf = self.h as f32;
         for i in 0..n {
+            let stone = inten.hail > 0.01 && (i % 100) < (inten.hail * 60.0) as usize + 5;
             let d = &mut self.drops[i];
-            d.y += d.speed * dt;
+            d.y += d.speed * if stone { 1.2 } else { 1.0 } * dt;
             d.x += inten.wind_x * dt;
             // B85: the drop lands at the surface of its own depth layer. The
             // ground profile is the *far* surface (the topmost opaque pixel per
@@ -382,30 +528,82 @@ impl Fx {
                 .unwrap_or(hf + 10.0);
             let landing = ground + d.depth * (hf - ground);
             if d.y > landing {
-                let land_x = d.x;
-                let land_y = landing.clamp(0.0, hf - 1.0);
-                d.y -= hf + 20.0;
-                d.x = self.rng.range_f32(-60.0, wf + 60.0);
-                if inten.rain >= 0.45 {
-                    // On water the drop makes a ring ripple, on ground a crown.
-                    let xi = land_x as i32;
-                    let on_water = self.water.as_ref().is_some_and(|w| {
-                        xi >= 0 && (xi as usize) < w.len() && w[xi as usize] >= 0
-                    });
-                    if on_water {
-                        self.ripples[self.ripple_i] = Ripple {
-                            x: land_x,
-                            y: land_y,
-                            t: 0.5,
-                        };
-                        self.ripple_i = (self.ripple_i + 1) % RIPPLE_SLOTS;
-                    } else {
-                        self.splashes[self.splash_i] = Splash {
-                            x: land_x,
-                            y: land_y,
-                            t: 0.12,
-                        };
-                        self.splash_i = (self.splash_i + 1) % SPLASH_SLOTS;
+                let (dx, dy) = (d.x, d.y);
+                let surf = Self::surface_at_opt(self.surfaces.as_ref(), dx, dy);
+                if surf == Some(SURF_WALL) && dy < hf - 2.0 {
+                    // Keep falling past vertical building walls until hitting ground/street/water.
+                } else {
+                    let land_x = dx;
+                    let land_y = dy.clamp(0.0, hf - 1.0);
+                    d.y -= hf + 20.0;
+                    d.x = self.rng.range_f32(-60.0, wf + 60.0);
+                    if stone && inten.hail >= 0.2 {
+                        self.extra.bounce(land_x, land_y);
+                    } else if inten.rain >= RING_MIN {
+                        if let Some(ref surfs) = self.surfaces {
+                            match Self::surface_at_opt(Some(surfs), dx, dy) {
+                                Some(SURF_WATER) => {
+                                    self.ripples[self.ripple_i] = Ripple {
+                                        x: land_x,
+                                        y: land_y,
+                                        t: RIPPLE_LIFE,
+                                        puddle: false,
+                                    };
+                                    self.ripple_i = (self.ripple_i + 1) % RIPPLE_SLOTS;
+                                }
+                                Some(SURF_LANE) => {
+                                    if render::terrain::puddle_factor(land_x as i32, land_y as i32) > 0.15 {
+                                        self.ripples[self.ripple_i] = Ripple {
+                                            x: land_x,
+                                            y: land_y,
+                                            t: PUDDLE_LIFE,
+                                            puddle: true,
+                                        };
+                                        self.ripple_i = (self.ripple_i + 1) % RIPPLE_SLOTS;
+                                    } else {
+                                        self.splashes[self.splash_i] = Splash {
+                                            x: land_x,
+                                            y: land_y,
+                                            t: SPLASH_LIFE,
+                                        };
+                                        self.splash_i = (self.splash_i + 1) % SPLASH_SLOTS;
+                                    }
+                                }
+                                Some(SURF_GROUND | SURF_ROOF) => {
+                                    self.splashes[self.splash_i] = Splash {
+                                        x: land_x,
+                                        y: land_y,
+                                        t: SPLASH_LIFE,
+                                    };
+                                    self.splash_i = (self.splash_i + 1) % SPLASH_SLOTS;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            let xi = land_x as i32;
+                            let on_water = self.water.as_ref().is_some_and(|w| {
+                                xi >= 0
+                                    && (xi as usize) < w.len()
+                                    && w[xi as usize] >= 0
+                                    && (land_y - w[xi as usize] as f32).abs() < 34.0
+                            });
+                            if on_water {
+                                self.ripples[self.ripple_i] = Ripple {
+                                    x: land_x,
+                                    y: land_y,
+                                    t: RIPPLE_LIFE,
+                                    puddle: false,
+                                };
+                                self.ripple_i = (self.ripple_i + 1) % RIPPLE_SLOTS;
+                            } else {
+                                self.splashes[self.splash_i] = Splash {
+                                    x: land_x,
+                                    y: land_y,
+                                    t: SPLASH_LIFE,
+                                };
+                                self.splash_i = (self.splash_i + 1) % SPLASH_SLOTS;
+                            }
+                        }
                     }
                 }
             } else if d.x < -70.0 {
@@ -429,7 +627,7 @@ impl Fx {
         // Same pool as the rain (a desert never rains), but blown sideways:
         // a sandstorm is a horizontal wall of grit, not a vertical shower.
         let dust_n = if self.inten.dust > 0.01 {
-            (self.inten.dust * RAIN_POOL as f32) as usize
+            (self.inten.dust * 5000.0) as usize
         } else {
             0
         };
@@ -460,7 +658,7 @@ impl Fx {
         }
 
         // ---- snow ----------------------------------------------------------
-        let m = (inten.snow * SNOW_POOL as f32) as usize;
+        let m = (inten.snow * burst * SNOW_POOL as f32) as usize;
         if m > self.flakes_n {
             for i in self.flakes_n..m {
                 self.respawn_flake(i);
@@ -469,9 +667,12 @@ impl Fx {
         self.flakes_n = m;
         for i in 0..m {
             let f = &mut self.flakes[i];
-            f.y += f.speed * dt;
+            let fast = 1.0 + 1.6 * inten.grains + 0.8 * inten.blizzard;
+            f.y += f.speed * fast * dt;
             f.phase = (f.phase + f.sway_w * TAU * dt) % TAU;
-            f.x += (inten.wind_x * 0.5 + f.drift) * dt;
+            // a blizzard drives the flakes along the wind, not just down
+            let drive = 0.5 + 1.1 * inten.blizzard;
+            f.x += (inten.wind_x * drive + f.drift) * dt;
             if f.y > hf + 4.0 {
                 f.y -= hf + 8.0;
                 f.x = self.rng.range_f32(-20.0, wf + 20.0);
@@ -487,19 +688,14 @@ impl Fx {
         // shouldn't clip it); only the *scheduling* is weather-driven.
         if self.flash.live {
             self.flash.t += dt;
-            if self.flash.t > self.flash.dur || self.flash.alpha() < 0.004 {
-                self.flash
-                    .scheduled(if inten.thunder {
-                        self.rng.range_f32(6.0, 20.0)
-                    } else {
-                        10.0
-                    });
+            if self.flash.t > self.flash.dur || (self.flash.t > 0.1 && self.flash.alpha() < 0.004) {
+                let next = if inten.thunder { self.next_interval(weather.code) } else { 10.0 };
+                self.flash.scheduled(next);
             }
         } else {
             self.flash.next_in -= dt;
             if inten.thunder && self.flash.next_in <= 0.0 {
-                self.flash
-                    .begin(self.rng.range_f32(0.35, 0.65), self.rng.range_f32(0.3, 0.6));
+                self.begin_strike();
             } else if !inten.thunder {
                 // Not storming: hold the timer at a fixed re-arm delay
                 // (state-only, no RNG — determinism preserved).
@@ -507,22 +703,189 @@ impl Fx {
             }
         }
 
-        self.active = self.inten.any() || self.flash.alpha() > 0.004;
+        self.extra.update(dt, &self.inten, self.inten.rain > 0.05 || self.inten.snow > 0.05);
+        self.active = self.inten.any() || self.flash.alpha() > 0.004 || self.extra.any();
         // B61b: the ambient the caller paints, refreshed in place (no
         // allocation after the first frame, so `update` stays alloc-free).
         let active = self.active;
+        let flash_now = self.flash_alpha();
         let a = &mut self.ambient;
-        a.dim = if active { self.inten.dim } else { 0.0 };
+        // B260: no flat grey wash for an overcast. The cover already takes the
+        // light down (`WeatherLook::tint`, a third at a full overcast) and softens
+        // the shadows; mixing a blue-grey over every finished row on top of that
+        // counted the overcast twice and laid an even veil over the whole map,
+        // the street at the viewer's feet included: the "dark and muted"
+        // wallpaper of 2026-11-23. (B153a's shower gaps lifted this wash
+        // between cells; with no wash there is nothing to lift.)
+        a.dim = 0.0;
         a.fog = if active { self.inten.fog } else { 0.0 };
         a.mist = if active { self.inten.rain } else { 0.0 };
         a.haze = if active { self.inten.snow } else { 0.0 };
-        a.flash = self.flash.alpha();
+        a.flash = flash_now;
+        // B207: the drawn stroke flickers with the return strokes.
+        let env = if self.flash.peak > 0.0 { (flash_now / self.flash.peak).clamp(0.0, 1.0) } else { 0.0 };
+        self.extra.set_bolt_env(env);
+        // B153a round 2: the strike's kind and place travel with the flash, so
+        // the scene can light the clouds (and stay off the overlay's stroke).
+        a.flash_kind = self.strike_kind;
+        a.flash_x = (self.extra.strike_x() * 1024.0) as u32;
+        // B153a: in a whiteout the fog reaches the street at the viewer's feet.
+        a.near = if active { self.inten.blizzard } else { 0.0 };
     }
 
     /// Force a lightning strike to start now (tests / the strip tool).
     pub fn trigger_lightning(&mut self) {
-        self.flash
-            .begin(self.rng.range_f32(0.35, 0.65), self.rng.range_f32(0.3, 0.6));
+        self.begin_strike();
+    }
+
+    /// B153a: three kinds of strike. A cloud-to-ground bolt (a drawn stroke
+    /// and a short sharp flash), sheet lightning (no stroke, a broad dim flash
+    /// that lasts) and an in-cloud flicker (two quick pulses).
+    fn begin_strike(&mut self) {
+        // B207 (NSSL): about a quarter of flashes reach the ground.
+        let r = self.rng.f32();
+        self.strike_kind = if r < 0.25 { 1 } else if r < 0.70 { 0 } else { 2 };
+        self.begin_strike_of(self.strike_kind);
+    }
+
+    /// B207: seconds to the next flash — a Poisson process at the storm's
+    /// NSSL rate, so the gaps are irregular (a quick double, then a lull).
+    fn next_interval(&mut self, code: u16) -> f32 {
+        let rate = flash_rate_per_min(code) / 60.0;
+        let u = self.rng.f32().clamp(1e-4, 0.9999);
+        (-(1.0 - u).ln() / rate).clamp(1.0, 45.0)
+    }
+
+    /// B207: the tallest structure's x (frame fraction): now and then a ground
+    /// stroke goes to it instead of the open ground.
+    pub fn set_tall_target(&mut self, target: Option<(f32, i32)>) {
+        self.tall = target;
+    }
+
+    /// B207: the current flash's pulse start times (s) and its duration (s),
+    /// for the tests and the strip tools.
+    pub fn strike_pulses(&self) -> (Vec<f32>, f32) {
+        (self.flash.pulses[..self.flash.n].iter().map(|p| p.0).collect(), self.flash.dur)
+    }
+
+    /// B207: strike a ground flash at the tall target now (tools: the storm
+    /// sequence frames).
+    pub fn trigger_lightning_tall(&mut self) {
+        self.force_tall = true;
+        self.strike_kind = 1;
+        self.begin_strike_of(1);
+        self.force_tall = false;
+    }
+
+    /// B207: did the last ground stroke go to the tall target?
+    pub fn struck_tall(&self) -> bool {
+        self.struck_tall
+    }
+
+    /// B207 r3: how many flashes have begun (a new one bumps it).
+    pub fn strikes(&self) -> u32 {
+        self.strikes
+    }
+
+    /// Strike now with a chosen kind: 0 sheet, 1 cloud-to-ground bolt, 2 flicker
+    /// (the weather lab and the tests).
+    pub fn trigger_lightning_kind(&mut self, kind: u8) {
+        self.strike_kind = kind.min(2);
+        self.begin_strike_of(self.strike_kind);
+    }
+
+    /// Where the next bolt should strike, as a fraction of the frame width (the
+    /// weather lab aims it into its crop); `None` lets it fall where it likes.
+    pub fn aim_bolt(&mut self, x_frac: Option<f32>) {
+        self.extra.aim(x_frac);
+    }
+
+    /// Kind of the current/last strike.
+    pub fn strike_kind(&self) -> u8 {
+        self.strike_kind
+    }
+
+    fn begin_strike_of(&mut self, _kind: u8) {
+        self.strikes = self.strikes.wrapping_add(1);
+        // B153a round 2: the whole-frame wash now carries the kind's share.
+        // The bolt's stroke carries most of its read, a sheet lights the
+        // clouds from inside (the overlay's glow) and keeps the frame out of
+        // a night-washing white flood: the old peaks (0.31-0.65 on every
+        // kind) washed the whole scene milky at 23:00.
+        // B207: real timing. A ground flash: 3-4 return strokes 40-60 ms
+        // apart, each a 5 ms spike decaying in ~30 ms, the first the
+        // brightest; 0.2-0.5 s end to end. In-cloud: a sheet is two or three
+        // broad pulses, a flicker two or three quick ones.
+        let mut p = [(0.0f32, 1.0f32, 0.005f32, 0.030f32); 4];
+        let (peak, n) = match self.strike_kind {
+            1 => {
+                let n = if self.rng.chance(0.5) { 3 } else { 4 };
+                let mut t = 0.0;
+                for (k, q) in p.iter_mut().enumerate().take(n) {
+                    if k > 0 {
+                        t += self.rng.range_f32(0.040, 0.060);
+                    }
+                    let amp = if k == 0 { 1.0 } else { self.rng.range_f32(0.55, 0.90) };
+                    *q = (t, amp, 0.005, self.rng.range_f32(0.025, 0.040));
+                }
+                (self.rng.range_f32(0.32, 0.48), n)
+            }
+            0 => {
+                let n = 2 + self.rng.chance(0.5) as usize;
+                let mut t = 0.0;
+                for (k, q) in p.iter_mut().enumerate().take(n) {
+                    if k > 0 {
+                        t += self.rng.range_f32(0.07, 0.14);
+                    }
+                    let amp = if k == 0 { 1.0 } else { self.rng.range_f32(0.5, 0.95) };
+                    *q = (t, amp, 0.04, self.rng.range_f32(0.06, 0.10));
+                }
+                (self.rng.range_f32(0.18, 0.24), n)
+            }
+            _ => {
+                let n = 2 + self.rng.chance(0.5) as usize;
+                let mut t = 0.0;
+                for (k, q) in p.iter_mut().enumerate().take(n) {
+                    if k > 0 {
+                        t += self.rng.range_f32(0.08, 0.15);
+                    }
+                    let amp = if k == 0 { 1.0 } else { self.rng.range_f32(0.6, 0.9) };
+                    *q = (t, amp, 0.02, self.rng.range_f32(0.03, 0.05));
+                }
+                (self.rng.range_f32(0.20, 0.28), n)
+            }
+        };
+        let last = p[n - 1];
+        let dur = (last.0 + last.2 + 4.0 * last.3).clamp(0.2, 0.5);
+        self.flash.begin_pulses(peak, dur, &p[..n]);
+        let x_frac = self.rng.range_f32(0.08, 0.92);
+        self.extra.place_strike(x_frac);
+        self.struck_tall = false;
+        if self.strike_kind == 1 {
+            let g = self.ground.take();
+            // About one ground stroke in three finds the tallest structure.
+            let force = self.force_tall;
+            let tall = self.tall.filter(|_| force || self.rng.chance(0.33));
+            let keep = self.extra.aim_value();
+            if let Some((tx, _)) = tall {
+                self.extra.aim(Some(tx));
+                self.struck_tall = true;
+            }
+            self.extra.strike_to(g.as_ref(), tall.map(|t| t.1), dur);
+            self.extra.aim(keep);
+            self.ground = g;
+        }
+    }
+
+    /// Where the current/last strike sits, as a fraction of the frame width
+    /// (the scene lights its clouds there).
+    pub fn strike_x_frac(&self) -> f32 {
+        self.extra.strike_x()
+    }
+
+    /// B153a: the shower cell over the frame now, 0..1 (1 under its core).
+    pub fn burst(&self) -> f32 {
+        self.burst
     }
 
     /// Intensity state from the last `update`.
@@ -532,6 +895,7 @@ impl Fx {
 
     /// Alpha of the current flash (0 when none — public for tests/benches).
     pub fn flash_alpha(&self) -> f32 {
+        // B207: the pulses (return strokes, in-cloud pulses) are the envelope.
         self.flash.alpha()
     }
 
@@ -553,6 +917,95 @@ impl Fx {
     /// that lands on it makes a ring ripple instead of a ground crown.
     pub fn set_water(&mut self, water: Option<Vec<i32>>) {
         self.water = water;
+    }
+
+    /// B189: the sky's brightness 0 (night) .. 1 (day), from the same tint the
+    /// water takes. Rain, splashes and ripples are drawn in a colour that follows.
+    pub fn set_light(&mut self, light: f32) {
+        self.light = light.clamp(0.0, 1.0);
+    }
+
+    /// B189: hand over the 4x4-pixel surface classification (`Scene::rain_surfaces`).
+    pub fn set_surfaces(&mut self, surfaces: Option<(Vec<u8>, usize, usize)>) {
+        self.surfaces = surfaces.filter(|(v, cw, ch)| !v.is_empty() && *cw > 0 && *ch > 0 && v.len() == cw * ch);
+    }
+
+    /// B189: register streetlamp head positions `(hx, hy)` so night rain
+    /// falling through a lamp's cone catches its warm light.
+    pub fn set_lamps(&mut self, lamps: &[(i32, i32)]) {
+        let gw = self.w.div_ceil(16);
+        let gh = self.h.div_ceil(16);
+        self.lamp_gw = gw;
+        self.lamp_gh = gh;
+        self.lamp_map.clear();
+        self.lamp_map.resize(gw * gh, 0);
+        for &(lx, ly) in lamps {
+            let cx = lx >> 4;
+            let cy = ly >> 4;
+            for dy in 0i32..=4 {
+                let gy = cy + dy;
+                if gy < 0 || gy as usize >= gh {
+                    continue;
+                }
+                let vy = (1.0 - (dy as f32 - 1.5).abs() / 3.0).clamp(0.0, 1.0);
+                for dx in -2i32..=2 {
+                    let gx = cx + dx;
+                    if gx < 0 || gx as usize >= gw {
+                        continue;
+                    }
+                    let vx = (1.0 - dx.abs() as f32 / 2.6).clamp(0.0, 1.0);
+                    let w = (vx * vy * 255.0) as u8;
+                    let idx = gy as usize * gw + gx as usize;
+                    if w > self.lamp_map[idx] {
+                        self.lamp_map[idx] = w;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn surface_at_opt(surfaces: Option<&(Vec<u8>, usize, usize)>, x: f32, y: f32) -> Option<u8> {
+        let (v, cw, ch) = surfaces?;
+        let cx = (x as i32) >> 2;
+        let cy = (y as i32) >> 2;
+        if cx < 0 || cy < 0 || cx as usize >= *cw || cy as usize >= *ch {
+            return None;
+        }
+        Some(v[cy as usize * *cw + cx as usize])
+    }
+
+    #[inline]
+    fn lamp_at(&self, x: i32, y: i32) -> u8 {
+        if self.lamp_map.is_empty() {
+            return 0;
+        }
+        let gx = x >> 4;
+        let gy = y >> 4;
+        if gx < 0 || gy < 0 || gx as usize >= self.lamp_gw || gy as usize >= self.lamp_gh {
+            return 0;
+        }
+        self.lamp_map[gy as usize * self.lamp_gw + gx as usize]
+    }
+
+    /// The rain's colour now: a cool grey-blue that follows the sky, never white.
+    fn rain_colour(&self) -> Color {
+        let l = self.light;
+        let f = |night: f32, day: f32| (night + (day - night) * l) as u8;
+        rgb(f(0x80 as f32, 0xc8 as f32), f(0x98 as f32, 0xda as f32), f(0xb8 as f32, 0xee as f32))
+    }
+
+    /// One drop's streak: its lean (px of x per px of fall) and visible length.
+    /// B189: long, thin, near-vertical streaks (slant only with real wind),
+    /// scaling in length with intensity and depth.
+    #[inline]
+    fn streak(&self, d: &Drop) -> (f32, f32) {
+        let s = self.inten.wind_x / d.speed * 0.36;
+        let slant = s.clamp(-0.22, 0.22);
+        let rain = self.inten.rain;
+        let len_scale = 0.72 + 0.50 * rain;
+        let vis_len = ((13.0 + 14.0 * d.depth) * len_scale * (0.85 + 0.30 * d.bright)).clamp(11.0, 32.0);
+        (slant, vis_len)
     }
 
     fn respawn_drop(&mut self, i: usize) {
@@ -601,6 +1054,7 @@ impl Fx {
         self.draw_rain(&mut shifted);
         self.draw_snow(&mut shifted);
         self.draw_dust(&mut shifted);
+        self.extra.draw(&mut shifted, &self.inten);
     }
 
     /// Draw the moving half of the weather: the drifting cloud shadows, then the
@@ -615,6 +1069,19 @@ impl Fx {
         self.draw_rain(&mut shifted);
         self.draw_snow(&mut shifted);
         self.draw_dust(&mut shifted);
+        self.extra.draw(&mut shifted, &self.inten);
+        // B153a round 2: a sheet or a flicker lights the clouds from inside
+        // (the bolt has its own stroke). The land line is the overlay's own
+        // ground profile's nearest row, or a 30 % band without one.
+        if self.flash_alpha() > 0.01 && self.strike_kind != 1 {
+            let land = self
+                .ground
+                .as_ref()
+                .and_then(|g| g.iter().copied().filter(|&y| y >= 0).min())
+                .map(|v| v as usize)
+                .unwrap_or(self.h * 3 / 10);
+            self.extra.draw_glow(&mut shifted, land.min(self.h), self.flash_alpha().min(1.0) * 0.95);
+        }
     }
 
     /// The screen rectangles the overlay covers this frame, for the scene's
@@ -640,11 +1107,15 @@ impl Fx {
 
         for i in 0..self.drops_n {
             let d = &self.drops[i];
+            if self.inten.hail > 0.01 && (i % 100) < (self.inten.hail * 60.0) as usize + 5 {
+                let (x, y) = (d.x as i32, d.y as i32);
+                out.push(render::Rect::new(x, y - 2, x + 3, y + 2));
+                continue;
+            }
             // The same bounding box `draw_rain` covers: the streak leans with
             // the wind and its length grows with depth. A drop is restored by
             // this exact rectangle next frame, so a moving streak never trails.
-            let slant = self.inten.wind_x / d.speed;
-            let vis_len = (d.len as f32 * (0.7 + d.depth * 2.6)).max(3.0);
+            let (slant, vis_len) = self.streak(d);
             let top_x = d.x - slant * vis_len;
             let top_y = d.y - vis_len;
             let x0 = top_x.min(d.x).floor() as i32;
@@ -673,34 +1144,49 @@ impl Fx {
                         k0 = k1;
                     }
                 }
-                None => out.push(render::Rect::new(x0, y0, x1, y1)),
+                None => out.push(render::Rect::new(x0 - 1, y0, x1 + 1, y1)),
             }
         }
-        if self.inten.rain >= 0.45 {
+        if self.inten.rain >= RING_MIN {
             for s in &self.splashes {
                 if s.t <= 0.0 {
                     continue;
                 }
                 let x = s.x as i32;
                 let y = s.y as i32;
-                out.push(render::Rect::new(x - 1, y - 2, x + 2, y + 1));
+                out.push(render::Rect::new(x - 2, y - 3, x + 3, y + 2));
             }
-            // A ripple's ring can reach ~7 px, so name its whole bounding box.
+            // A ripple's ring can reach rx = 9, ry = 4, so name its bounding box.
             for r in &self.ripples {
                 if r.t <= 0.0 {
                     continue;
                 }
                 let x = r.x as i32;
                 let y = r.y as i32;
-                out.push(render::Rect::new(x - 7, y - 7, x + 8, y + 8));
+                out.push(render::Rect::new(x - 10, y - 5, x + 11, y + 6));
             }
         }
+        let tr = self.flake_trail();
+        let left = self.inten.wind_x < 0.0;
         for i in 0..self.flakes_n {
             let f = &self.flakes[i];
-            let x = (f.x + f.sway_a * f.phase.sin()) as i32;
+            let x = (f.x + f.sway_a * self.sway_k() * f.phase.sin()) as i32;
             let y = f.y as i32;
-            let n = if f.size == 2 { 2 } else { 1 };
-            out.push(render::Rect::new(x, y, x + n, y + n));
+            let n = if self.inten.grains >= 0.5 { 1 } else { f.size as i32 };
+            // the blizzard's streak trails behind the flake, against the wind
+            let (xa, xb) = if left { (x, x + n + tr) } else { (x - tr, x + n) };
+            out.push(render::Rect::new(xa, y, xb, y + n));
+        }
+        self.extra.rects(out);
+        // B153a round 2: the in-cloud glow of a sheet or a flicker.
+        if self.flash.live && self.strike_kind != 1 && self.flash_alpha() > 0.01 {
+            let land = self
+                .ground
+                .as_ref()
+                .and_then(|g| g.iter().copied().filter(|&y| y >= 0).min())
+                .map(|v| v as usize)
+                .unwrap_or(self.h * 3 / 10);
+            out.push(self.extra.glow_rect(land.min(self.h)));
         }
         let d = self.inten.dust;
         if d > 0.01 {
@@ -758,16 +1244,44 @@ impl Fx {
         }
         let world = fb.world_bounds();
         let rain = self.inten.rain;
+        let hail = self.inten.hail;
+        let col = self.rain_colour();
+        let night_k = (1.0 - self.light * 2.2).clamp(0.0, 1.0);
+        let has_lamps = night_k > 0.02 && !self.lamp_map.is_empty();
         for i in 0..self.drops_n {
             let d = &self.drops[i];
-            // The streak leans with the wind: the horizontal offset per pixel of
-            // fall is the wind's px/s over the drop's own fall speed, so a light
-            // breeze is near-vertical and a gale is a real slant (B85 — the old
-            // fixed 45° slant read as a wall of dashes).
-            let slant = self.inten.wind_x / d.speed;
-            // The visible streak is the drop's trail: longer and brighter near,
-            // fine and faint far (depth layers).
-            let vis_len = (d.len as f32 * (0.7 + d.depth * 2.6)).max(3.0);
+            // B153a: a hailstone is a bright stone with a short tail, not a streak.
+            if hail > 0.01 && (i % 100) < (hail * 60.0) as usize + 5 {
+                let (x, y) = (d.x as i32, d.y as i32);
+                if y < world.y0 - 3 || y > world.y1 + 3 {
+                    continue;
+                }
+                // Round 2: 3 wide, 4 tall with a shaded lower edge — a round
+                // 1 stone read as a rain drop at phone size; a stone that a
+                // person can tell from rain is 3 px across and lit.
+                fb.put_blended(x, y - 2, HAILC, 0.30);
+                fb.put_blended(x + 2, y - 2, HAILC, 0.30);
+                fb.put_blended(x + 1, y - 2, HAILC, 0.55);
+                for (dx, dy, a) in [
+                    (0, -1, 0.95),
+                    (1, -1, 1.0),
+                    (2, -1, 0.85),
+                    (0, 0, 0.95),
+                    (1, 0, 1.0),
+                    (2, 0, 0.90),
+                    (0, 1, 0.70),
+                    (1, 1, 0.85),
+                    (2, 1, 0.75),
+                ] {
+                    fb.put_blended(x + dx, y + dy, HAILC, a);
+                }
+                // The shaded belly: stones fall bright, not flat white.
+                fb.put_blended(x + 2, y + 1, SHADER, 0.5);
+                continue;
+            }
+            // B189: a long, thin, tapered streak (see `streak`): faint at the
+            // tail, brightest at the drop, in the sky's cool grey-blue.
+            let (slant, vis_len) = self.streak(d);
             let top_x = d.x - slant * vis_len;
             let top_y = d.y - vis_len;
             let x0 = top_x.min(d.x).floor() as i32;
@@ -777,65 +1291,126 @@ impl Fx {
             if x1 < world.x0 || x0 > world.x1 || y1 < world.y0 || y0 > world.y1 {
                 continue;
             }
-            // Translucent and scene-lit: the blend picks up whatever is behind
-            // the drop, so rain darkens at night and catches a bright window.
-            // Round 2: brighter and denser, so a rain reads everywhere and a
-            // downpour is a curtain.
-            let cov = ((0.32 + 0.36 * d.depth) * (0.7 + 0.6 * rain) * d.bright)
-                .clamp(0.12, 0.85);
+            // Translucent and scene-lit; lighter rain is fainter as well as
+            // sparser, a downpour a denser, firmer sheet.
+            let mut cov = ((0.40 + 0.38 * d.depth) * (0.45 + 0.72 * rain) * d.bright)
+                .clamp(0.14, 0.88);
+            let mut drop_col = col;
+            if has_lamps {
+                let lw = self.lamp_at(d.x as i32, d.y as i32);
+                if lw > 4 {
+                    let l_str = (lw as f32 / 255.0) * night_k;
+                    drop_col = palette::blend(col, LAMP_WARM, 0.78 * l_str);
+                    cov = (cov + 0.24 * l_str).min(0.90);
+                }
+            }
             let n = vis_len as i32;
-            let mut fx = top_x;
+            let inv = 1.0 / n.max(1) as f32;
             for k in 0..n {
-                fb.put_blended(fx as i32, y0 + k, RAIN, cov);
-                fx += slant;
+                let t = (k + 1) as f32 * inv;
+                let a = (cov * (0.28 + 0.72 * t) * 255.0) as u8;
+                let px = (top_x + slant * k as f32) as i32;
+                fb.put_alpha(px, y0 + k, drop_col, a);
             }
         }
-        if rain >= 0.45 {
-            for s in &self.splashes {
+        if rain >= RING_MIN {
+            // Splash and ripple colour: the rain's grey-blue, lifted slightly so
+            // a landing reads against wet dark ground or water without looking white.
+            let sp = palette::blend(col, SPLASH, 0.30);
+            // B189: a splash is a tiny, short-lived tick where the drop landed.
+            for (idx, s) in self.splashes.iter().enumerate() {
                 if s.t <= 0.0 {
                     continue;
                 }
                 let x = s.x as i32;
                 let y = s.y as i32;
-                // A crown splash (B85 round 2): a small bright V that reads as a
-                // drop bursting where it hit, fading as its life runs out.
-                let life = (s.t / 0.12).clamp(0.0, 1.0);
-                fb.put_blended(x, y, SPLASH, 0.70 * life);
-                fb.put_blended(x - 1, y - 1, SPLASH, 0.50 * life);
-                fb.put_blended(x + 1, y - 1, SPLASH, 0.50 * life);
-                fb.put_blended(x, y - 2, SPLASH, 0.36 * life);
+                if x < world.x0 - 3 || x > world.x1 + 3 || y < world.y0 - 4 || y > world.y1 + 2 {
+                    continue;
+                }
+                let life = (s.t / SPLASH_LIFE).clamp(0.0, 1.0);
+                let mut sc = sp;
+                let mut mul = 1.0f32;
+                if has_lamps {
+                    let lw = self.lamp_at(x, y);
+                    if lw > 4 {
+                        let l_str = (lw as f32 / 255.0) * night_k;
+                        sc = palette::blend(sp, LAMP_WARM, 0.65 * l_str);
+                        mul = 1.0 + 0.35 * l_str;
+                    }
+                }
+                let a = (0.48 * life * mul).min(0.85);
+                let a0 = (a * 255.0) as u8;
+                let a1 = (a * 0.70 * 255.0) as u8;
+                let dir = if idx & 1 == 0 { -1 } else { 1 };
+                fb.put_alpha(x, y, sc, a0);
+                fb.put_alpha(x + dir, y - 1, sc, a1);
+                if life > 0.45 {
+                    fb.put_alpha(x, y - 2, sc, a1);
+                }
             }
-            // Ring ripples on water (B85 r2): an octagon that grows from nothing
-            // to a few pixels across as its life runs out, then fades.
+            // Ring ripples on water (and puddles): precomputed 2:1 elliptical rings.
             for r in &self.ripples {
                 if r.t <= 0.0 {
                     continue;
                 }
-                let x = r.x as i32;
-                let y = r.y as i32;
-                let life = (r.t / 0.5).clamp(0.0, 1.0);
-                let rad = ((1.0 - life) * 7.0).max(0.0);
-                let ri = rad as i32;
-                let cov = 0.55 * life;
-                if ri <= 0 {
-                    fb.put_blended(x, y, SPLASH, cov);
+                let rx_i = r.x as i32;
+                let ry_i = r.y as i32;
+                if rx_i < world.x0 - 11 || rx_i > world.x1 + 11 || ry_i < world.y0 - 6 || ry_i > world.y1 + 6 {
                     continue;
                 }
-                let di = (ri as f32 * 0.7) as i32;
-                for &(dx, dy) in &[
-                    (ri, 0),
-                    (-ri, 0),
-                    (0, ri),
-                    (0, -ri),
-                    (di, di),
-                    (-di, di),
-                    (di, -di),
-                    (-di, -di),
-                ] {
-                    fb.put_blended(x + dx, y + dy, SPLASH, cov);
+                let mut rc = sp;
+                let mut mul = 1.0f32;
+                if has_lamps {
+                    let lw = self.lamp_at(rx_i, ry_i);
+                    if lw > 4 {
+                        let l_str = (lw as f32 / 255.0) * night_k;
+                        rc = palette::blend(sp, LAMP_WARM, 0.65 * l_str);
+                        mul = 1.0 + 0.35 * l_str;
+                    }
+                }
+                if r.puddle {
+                    let life = (r.t / PUDDLE_LIFE).clamp(0.0, 1.0);
+                    let p = 1.0 - life;
+                    let ri = (p * 4.0).round() as usize;
+                    let a = (0.52 * (1.0 - p) * mul).min(0.85);
+                    let a_u8 = (a * 255.0) as u8;
+                    let (pts, len) = &self.rings[ri.min(4)];
+                    for &(dx, dy) in &pts[..*len as usize] {
+                        fb.put_alpha(rx_i + dx as i32, ry_i + dy as i32, rc, a_u8);
+                    }
+                } else {
+                    let life = (r.t / RIPPLE_LIFE).clamp(0.0, 1.0);
+                    let p = 1.0 - life;
+                    let ri = (p * 7.5).round() as usize;
+                    let a = (0.58 * (1.0 - p) * (1.0 - p * 0.25) * mul).min(0.88);
+                    let a_u8 = (a * 255.0) as u8;
+                    let (pts, len) = &self.rings[ri.min(8)];
+                    for &(dx, dy) in &pts[..*len as usize] {
+                        fb.put_alpha(rx_i + dx as i32, ry_i + dy as i32, rc, a_u8);
+                    }
+                    if p > 0.28 {
+                        let q = (p - 0.28) / 0.72;
+                        let ri2 = (q * 4.5).round() as usize;
+                        let a2 = (0.36 * (1.0 - q) * mul).min(0.75);
+                        let a2_u8 = (a2 * 255.0) as u8;
+                        let (pts2, len2) = &self.rings[ri2.min(5)];
+                        for &(dx, dy) in &pts2[..*len2 as usize] {
+                            fb.put_alpha(rx_i + dx as i32, ry_i + dy as i32, rc, a2_u8);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// B153a: the length of a driven flake's trail, px (0 outside a blizzard).
+    fn flake_trail(&self) -> i32 {
+        (self.inten.blizzard * self.inten.wind_x.abs() * 0.03) as i32
+    }
+
+    /// B153a: snow grains hardly sway.
+    fn sway_k(&self) -> f32 {
+        1.0 - 0.85 * self.inten.grains
     }
 
     fn draw_snow<S: Surface>(&self, fb: &mut S) {
@@ -843,15 +1418,27 @@ impl Fx {
             return;
         }
         let world = fb.world_bounds();
+        let tr = self.flake_trail();
+        let left = self.inten.wind_x < 0.0;
+        let sk = self.sway_k();
         for i in 0..self.flakes_n {
             let f = &self.flakes[i];
-            let x = (f.x + f.sway_a * f.phase.sin()) as i32;
+            let x = (f.x + f.sway_a * sk * f.phase.sin()) as i32;
             let y = f.y as i32;
             if x < world.x0 - 2 || x > world.x1 + 2 || y < world.y0 - 2 || y > world.y1 + 2 {
                 continue;
             }
             fb.put(x, y, SNOW);
-            if f.size == 2 {
+            for k in 1..=tr {
+                let px = if left { x + k } else { x - k };
+                fb.put_blended(px, y, SNOW, 0.55 * (1.0 - k as f32 / (tr as f32 + 1.0)));
+            }
+            if f.size == 3 && self.inten.grains < 0.5 {
+                // a big near flake: a soft 3x3
+                for (dx, dy, a) in [(1, 0, 0.7), (0, 1, 0.7), (2, 1, 0.7), (1, 2, 0.7), (1, 1, 1.0), (0, 0, 0.35), (2, 0, 0.35), (0, 2, 0.35), (2, 2, 0.35)] {
+                    fb.put_blended(x + dx, y + dy, SNOW, a);
+                }
+            } else if f.size == 2 && self.inten.grains < 0.5 {
                 // 2×2 flake, slightly dimmer so it reads as further away.
                 fb.put_blended(x + 1, y, SNOW, 0.8);
                 fb.put_blended(x, y + 1, SNOW, 0.8);
@@ -998,7 +1585,7 @@ mod tests {
         assert!((i.snow - 1.0).abs() < 0.001, "snow: {i:?}");
         // B76: a snowfall gets a quarter of the visibility mist — its own flakes
         // and its lifted light are the snow's veil, and a full fog wash hid it.
-        assert!((i.fog - 0.25).abs() < 0.01, "fog (low visibility in snow): {i:?}");
+        assert!((i.fog - 0.165).abs() < 0.01, "fog (low visibility in snow): {i:?}");
         assert!(i.rain <= 0.01);
 
         let w = weather(|w| {
@@ -1061,7 +1648,7 @@ mod tests {
             w.precip = 1.0;
             w.cloud = 100.0;
         });
-        // 60 s in 1/30 s steps: strikes every 6-20 s → several of them.
+        // 60 s in 1/30 s steps: ~3 flashes a minute (NSSL, code 95).
         fn strikes(seed: u64, w: &world::Weather) -> Vec<f32> {
             let mut fx = Fx::new(seed, 960, 540);
             let mut out = Vec::new();
@@ -1080,7 +1667,9 @@ mod tests {
             .count();
         assert!(strikes >= 2, "60 s of storm should give ≥ 2 strikes, got {strikes}");
         let peak = a.iter().cloned().fold(0.0f32, f32::max);
-        assert!(peak > 0.3 && peak <= 0.65, "peak alpha out of range: {peak}");
+        // B207: most flashes are in-cloud (0.18-0.28); a ground flash reaches
+        // 0.32-0.48, and a 30 fps sample can miss a 5 ms spike's top.
+        assert!(peak > 0.1 && peak <= 0.65, "peak alpha out of range: {peak}");
         assert_eq!(*a.last().unwrap(), 0.0, "last sample must be settled (flash done decaying)");
     }
 
@@ -1141,6 +1730,120 @@ mod tests {
         ] {
             assert!(a.abs_diff(b) <= 2, "channel drift {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn rain_is_near_vertical_cool_grey_blue_and_scales_with_intensity() {
+        let mild = weather(|w| {
+            w.code = 61;
+            w.precip = 0.3;
+            w.cloud = 90.0;
+            w.wind = 12.0;
+            w.wind_dir = Some(270.0);
+        });
+        let moderate = weather(|w| {
+            w.code = 63;
+            w.precip = 1.0;
+            w.cloud = 95.0;
+            w.wind = 18.0;
+            w.wind_dir = Some(270.0);
+        });
+        let gale = weather(|w| {
+            w.code = 95;
+            w.precip = 3.0;
+            w.cloud = 100.0;
+            w.wind = 55.0;
+            w.gust = 95.0;
+            w.wind_dir = Some(270.0);
+        });
+        let mut fx_light = Fx::new(7, 640, 360);
+        let mut fx_mod = Fx::new(7, 640, 360);
+        let mut fx_gale = Fx::new(7, 640, 360);
+        for _ in 0..90 {
+            fx_light.update(1.0 / 30.0, &mild);
+            fx_mod.update(1.0 / 30.0, &moderate);
+            fx_gale.update(1.0 / 30.0, &gale);
+        }
+        assert!(fx_light.drops_n < fx_mod.drops_n && fx_mod.drops_n < fx_gale.drops_n);
+
+        // Slant stays near-vertical in mild/moderate rain and capped in gales.
+        let sample_drop = &fx_light.drops[0];
+        assert!(fx_light.streak(sample_drop).0.abs() < 0.08);
+        assert!(fx_mod.streak(sample_drop).0.abs() < 0.12);
+        assert!(fx_gale.streak(sample_drop).0.abs() <= 0.22);
+        assert!(fx_gale.streak(sample_drop).1 >= fx_light.streak(sample_drop).1);
+
+        // Rain colour is cool grey-blue (never pure white) and follows sky brightness.
+        fx_mod.set_light(1.0);
+        let day_c = fx_mod.rain_colour();
+        fx_mod.set_light(0.0);
+        let night_c = fx_mod.rain_colour();
+        assert!(palette::b(day_c) > palette::r(day_c));
+        assert!(palette::b(night_c) > palette::r(night_c));
+        assert!(palette::r(day_c) < 230 && palette::g(day_c) < 235 && palette::b(day_c) < 245);
+        assert!(palette::luma(night_c) < palette::luma(day_c));
+    }
+
+    #[test]
+    fn surfaces_route_ripples_to_water_and_suppress_wall_splashes() {
+        let (w, h) = (320usize, 200usize);
+        let cw = w / 4;
+        let ch = h / 4;
+        // Top half wall (SURF_WALL), bottom half water (SURF_WATER).
+        let mut cells = vec![SURF_WALL; cw * ch];
+        for cy in (ch / 2)..ch {
+            for cx in 0..cw {
+                cells[cy * cw + cx] = SURF_WATER;
+            }
+        }
+        let mut fx = Fx::new(13, w, h);
+        fx.set_surfaces(Some((cells, cw, ch)));
+        fx.set_ground(Some(vec![20; w]));
+        fx.set_lamps(&[(160, 80)]);
+        fx.set_light(0.0);
+
+        let rain = weather(|x| {
+            x.code = 63;
+            x.precip = 1.2;
+            x.cloud = 95.0;
+            x.wind = 15.0;
+        });
+        for _ in 0..120 {
+            fx.update(1.0 / 30.0, &rain);
+        }
+        // Water receives ripples; wall-only + water scene has no ground splashes.
+        assert!(fx.ripples.iter().any(|r| r.t > 0.0 && !r.puddle));
+        assert!(fx.splashes.iter().all(|s| s.t <= 0.0));
+
+        // Verify overlay_rects_fine covers every painted pixel with ripples & lamps active.
+        let mut fb = Framebuffer::new(w, h);
+        fb.fill_rect(0, 0, w as i32, h as i32, rgb(20, 28, 40));
+        let before = fb.px().to_vec();
+        fx.draw_overlay(&mut fb, 0, 0);
+        let mut rects = Vec::new();
+        fx.overlay_rects_fine(&mut rects, 32);
+        for y in 0..h {
+            for x in 0..w {
+                if fb.px()[y * w + x] != before[y * w + x] {
+                    assert!(
+                        rects.iter().any(|r| (x as i32) >= r.x0 && (x as i32) < r.x1 && (y as i32) >= r.y0 && (y as i32) < r.y1),
+                        "pixel ({x},{y}) painted outside overlay_rects_fine"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn night_rain_catches_lamp_light() {
+        let mut fx = Fx::new(19, 320, 200);
+        fx.set_light(0.0);
+        let dark = fx.rain_colour();
+        fx.set_lamps(&[(160, 80)]);
+        assert!(fx.lamp_at(160, 100) > 128);
+        assert_eq!(fx.lamp_at(20, 100), 0);
+        let lit = palette::blend(dark, LAMP_WARM, 0.78);
+        assert!(palette::r(lit) > palette::r(dark) + 30);
     }
 
     /// Cost measurement (planner relaxed the original < 1 ms bound on
@@ -1215,10 +1918,14 @@ mod flash_envelope {
         for _ in 0..60 {
             fx.update(1.0 / 30.0, &w);
         }
-        fx.trigger_lightning();
-        fx.update(0.045, &w);
+        // B153a round 2: the bolt is the bright kind (a sheet stays dim on
+        // purpose so it lights the clouds, not the scene); force one.
+        fx.trigger_lightning_kind(1);
+        // B207: a ground flash is a 5 ms spike per return stroke; catch the
+        // first one at its peak.
+        fx.update(0.005, &w);
         let a = fx.flash_alpha();
-        assert!(a > 0.2, "flash should be near peak 45 ms after trigger: {a}");
+        assert!(a > 0.2, "flash should be at a return stroke's peak: {a}");
 
         let mut fb = Framebuffer::new(960, 540);
         fb.fill_rect(0, 0, 960, 540, rgb(74, 146, 104));
@@ -1235,13 +1942,7 @@ mod flash_envelope {
     /// monotonically decaying afterwards, always in [0, peak].
     #[test]
     fn envelope_shape() {
-        let mut f = Flash {
-            t: 0.0,
-            peak: 0.5,
-            dur: 0.6,
-            next_in: 0.0,
-            live: false,
-        };
+        let mut f = Flash { peak: 0.5, dur: 0.6, ..Flash::default() };
         f.begin(0.5, 0.6);
         assert_eq!(f.alpha(), 0.0, "alpha at t=0");
         let mut prev: f32 = 0.0;
@@ -1261,6 +1962,90 @@ mod flash_envelope {
         assert!(peaked > 0.45, "attack should reach ~full peak: {peaked}");
         assert!(decaying, "decay must be monotonic after the attack");
         assert!(f.t > 0.04 && f.alpha() < 0.2, "should be decaying by 400 ms");
+    }
+
+    fn storm(code: u16) -> world::Weather {
+        let mut w = world::Weather::default();
+        w.code = code;
+        w.precip = 2.0;
+        w.cloud = 100.0;
+        w
+    }
+
+    /// B207 (NSSL): an ordinary storm flashes 1-10 times a minute; a busier
+    /// hail cell more often than a plain thunderstorm.
+    #[test]
+    fn flash_rate_is_in_the_nssl_range() {
+        let rate = |code: u16| {
+            let w = storm(code);
+            let mut fx = Fx::new(7, 320, 180);
+            let (mut n, mut was) = (0, false);
+            let minutes = 20.0;
+            for _ in 0..(minutes * 60.0 * 20.0) as usize {
+                fx.update(0.05, &w);
+                if fx.flash.live && !was {
+                    n += 1;
+                }
+                was = fx.flash.live;
+            }
+            n as f32 / minutes
+        };
+        let (r95, r99) = (rate(95), rate(99));
+        assert!((1.0..=10.0).contains(&r95), "code 95: {r95}/min");
+        assert!((1.0..=10.0).contains(&r99), "code 99: {r99}/min");
+        assert!(r99 > r95, "a hail cell flashes more: {r99} vs {r95}");
+    }
+
+    /// B207 (NSSL): a ground flash is 3-4 return strokes 40-60 ms apart and
+    /// lasts 0.2-0.5 s; every flash of any kind lasts 0.2-0.5 s.
+    #[test]
+    fn ground_flashes_have_three_or_four_return_strokes() {
+        for seed in 0..40u64 {
+            let mut fx = Fx::new(seed, 320, 180);
+            fx.trigger_lightning_kind(1);
+            let (p, dur) = fx.strike_pulses();
+            assert!((3..=4).contains(&p.len()), "seed {seed}: {} strokes", p.len());
+            for w in p.windows(2) {
+                let gap = w[1] - w[0];
+                assert!((0.040..=0.060).contains(&gap), "seed {seed}: gap {gap}");
+            }
+            assert!((0.2..=0.5).contains(&dur), "seed {seed}: {dur} s");
+            for k in [0u8, 2] {
+                fx.trigger_lightning_kind(k);
+                let (_, d) = fx.strike_pulses();
+                assert!((0.2..=0.5).contains(&d), "kind {k}: {d} s");
+            }
+        }
+    }
+
+    /// B207 (NSSL): about a quarter of flashes reach the ground.
+    #[test]
+    fn about_a_quarter_of_flashes_reach_the_ground() {
+        let mut fx = Fx::new(11, 320, 180);
+        let (mut cg, n) = (0, 2000);
+        for _ in 0..n {
+            fx.begin_strike();
+            cg += (fx.strike_kind() == 1) as usize;
+        }
+        let share = cg as f32 / n as f32;
+        assert!((0.20..=0.30).contains(&share), "ground share {share}");
+    }
+
+    /// B207: now and then a ground stroke goes to the tallest structure, and
+    /// then it ends on its column.
+    #[test]
+    fn some_ground_strokes_find_the_tallest_structure() {
+        let mut fx = Fx::new(3, 1000, 400);
+        fx.set_tall_target(Some((0.7, 120)));
+        let mut tall = 0;
+        for _ in 0..300 {
+            fx.trigger_lightning_kind(1);
+            if fx.struck_tall() {
+                tall += 1;
+                assert!((fx.strike_x_frac() - 0.7).abs() < 0.01, "a tall strike lands on the tower: {}", fx.strike_x_frac());
+            }
+        }
+        assert!((60..=140).contains(&tall), "{tall} of 300 went to the tower");
     }
 }
 

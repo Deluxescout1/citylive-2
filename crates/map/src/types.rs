@@ -414,6 +414,31 @@ pub enum Prop {
     Log(u8),
     /// A scatter of small stones.
     Stone(u8),
+    /// B251/D207: a young tree a few metres tall, the stage between the
+    /// brambles and a wood (rewilding, a seed blown from a forest edge, the
+    /// regrowth in a gap).
+    Sapling {
+        species: TreeSpecies,
+        variant: u8,
+    },
+    /// B251: a dead tree still standing (a snag): grey trunk, broken top,
+    /// bare limbs. It falls to a [`Prop::Log`] in time.
+    Snag {
+        species: TreeSpecies,
+        variant: u8,
+    },
+    /// B251: a heap of broken masonry where a building stood. Bits 0-1 pick
+    /// the heap, bits 2-3 how far the weeds have grown over it (0 = fresh).
+    Rubble(u8),
+    /// B251: the overgrowth on land left alone: a mass of weeds, brambles
+    /// and young shrubs over most of the tile. Bits 0-1 the variant, bits 2-3
+    /// how far it has got (0 weeds and fireweed .. 3 a thicket).
+    Scrub(u8),
+    /// B251 stage 3: ground a wildfire has burned: black ash and charred
+    /// stalks over most of the tile. Bits 0-1 the variant, bits 2-3 the stage
+    /// (0 fresh ash still smoking, 1 black with charred stubs, 2 the first green
+    /// shoots through the black).
+    Burnt(u8),
 }
 
 impl Prop {
@@ -812,15 +837,9 @@ pub fn park_kind_for(w: i32, h: i32, hash: f32) -> ParkKind {
 /// water). Only the pond park gets one, and only with room for it; every other
 /// kind is dry ground.
 pub fn park_pond(w: i32, h: i32, kind: ParkKind) -> Option<(f32, f32, f32)> {
-    if kind != ParkKind::Pond {
-        return None;
-    }
-    let (wf, hf) = (w as f32, h as f32);
-    if wf.min(hf) < 5.5 {
-        return None;
-    }
-    let r = (wf.min(hf) * 0.28).clamp(0.7, 2.0);
-    Some((wf * 0.5, hf * 0.5, r))
+    // B252 stage B: the layout's pond (a pocket park's is the old centred one;
+    // a neighbourhood or central park's sits inside its loop walk).
+    crate::parks::layout_pond(w, h, kind)
 }
 
 /// B64: any open water a park paints that is not a water tile: the pond of the
@@ -834,12 +853,10 @@ pub fn park_water(w: i32, h: i32, civic: bool, kind: ParkKind) -> Option<(f32, f
         let r = (wf.min(hf) * 0.18).clamp(0.5, 1.2) + 0.10;
         return Some((wf * 0.5, hf * 0.5, r));
     }
-    match kind {
-        ParkKind::Pond => park_pond(w, h, kind),
-        // The lawn square's drinking fountain is a small basin in the middle.
-        ParkKind::Lawn => Some((wf * 0.5, hf * 0.5, 0.35)),
-        _ => None,
-    }
+    let _ = (wf, hf);
+    // B252 stage B: one body of water per park, from the shared layout: the
+    // pond, or the lawn square's drinking fountain.
+    crate::parks::layout_pond(w, h, kind).or_else(|| crate::parks::layout_fountain(w, h, kind))
 }
 
 /// Is the tile-space point in a park's water (pond or fountain basin), with a

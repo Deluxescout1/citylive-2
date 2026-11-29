@@ -1,0 +1,80 @@
+# Maintainer: Deluxescout1 <Deluxescout1@users.noreply.github.com>
+# Source-based AUR PKGBUILD (not published; kept alongside the prebuilt PKGBUILD).
+pkgname=citylive-2
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Living isometric pixel-art city as a desktop wallpaper"
+arch=('x86_64')
+url="https://github.com/Deluxescout1/citylive-2"
+license=('MIT')
+depends=('glibc' 'libxkbcommon-x11')
+makedepends=('cargo' 'rust')
+optdepends=(
+    'qt6-base: build/run KDE Plasma wallpaper module'
+    'qt6-declarative: build/run KDE Plasma wallpaper module'
+    'cmake: build KDE Plasma wallpaper module'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Deluxescout1/citylive-2/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    export CARGO_TARGET_DIR="${srcdir}/target"
+    cargo build --release --locked -p wallpaper -p settings -p present_x11 -p present_gnome
+}
+
+package() {
+    cd "${srcdir}/${pkgver}" 2>/dev/null || cd "${srcdir}/${pkgname}-${pkgver}"
+    local td="${srcdir}/target/release"
+
+    install -d "$pkgdir/usr/lib/citylive-2/bin" "$pkgdir/usr/bin" \
+        "$pkgdir/usr/share/citylive-2/plasma/frames" "$pkgdir/usr/share/applications" \
+        "$pkgdir/usr/lib/systemd/user" "$pkgdir/usr/share/gnome-shell/extensions"
+
+    for b in citylive-iso citylive-iso-settings citylive-iso-x11 citylive-iso-gnome; do
+        install -m 755 "$td/$b" "$pkgdir/usr/lib/citylive-2/bin/$b"
+    done
+    install -m 755 packaging/linux/citylive-2-session "$pkgdir/usr/lib/citylive-2/bin/citylive-2-session"
+
+    ln -s ../lib/citylive-2/bin/citylive-iso "$pkgdir/usr/bin/citylive-2"
+    ln -s ../lib/citylive-2/bin/citylive-iso-settings "$pkgdir/usr/bin/citylive-2-settings"
+
+    cp plasma/frames/CMakeLists.txt plasma/frames/cityframe.cpp plasma/frames/cityframe.h \
+        plasma/frames/build-install.sh plasma/frames/README.md \
+        "$pkgdir/usr/share/citylive-2/plasma/frames/"
+    mkdir -p "$pkgdir/usr/share/citylive-2/gnome-extension"
+    cp -R gnome-extension/citylive-iso@citylive.org "$pkgdir/usr/share/citylive-2/gnome-extension/"
+    cp -R gnome-extension/citylive-iso@citylive.org \
+        "$pkgdir/usr/share/gnome-shell/extensions/citylive-iso@citylive.org"
+
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    cat > "$pkgdir/usr/share/applications/citylive-2-settings.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Citylive 2 Settings
+Comment=Settings for the Citylive 2 live wallpaper
+Exec=/usr/lib/citylive-2/bin/citylive-iso-settings
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Settings;DesktopSettings;
+EOF
+
+    cat > "$pkgdir/usr/lib/systemd/user/citylive-2.service" <<'EOF'
+[Unit]
+Description=Citylive 2 live wallpaper
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/citylive-2/bin/citylive-2-session
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryHigh=1G
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+}

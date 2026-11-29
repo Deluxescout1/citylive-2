@@ -12,7 +12,7 @@
 //!   place, the nearer one (by footprint) must be the one painted last. The
 //!   scene reports the order it really paints in (`Scene::paint_rank`).
 
-use render::iso::HEIGHT_UNIT;
+use render::iso::height_unit;
 use render::palette::TRANSPARENT;
 use render::scene::KitSprite;
 use render::{CityObj, ObjKind, Scene};
@@ -97,7 +97,7 @@ pub fn audit(scene: &Scene, label: &str) -> Report {
         if flat(o.kind) {
             continue;
         }
-        let base = o.level as i32 * HEIGHT_UNIT;
+        let base = o.level as i32 * height_unit();
         let (px, py) = cam.project(o.x as f32, o.y as f32, base);
         let (sx, sy) = (px as i32, py as i32);
         let k = (o.kit != 0).then(|| kit.get(o.kit as usize - 1)).flatten();
@@ -353,7 +353,7 @@ pub fn audit(scene: &Scene, label: &str) -> Report {
         }
         let pl = [p.x, p.y, p.x + p.w, p.y + p.h];
         let c = |x: i32, y: i32| {
-            let (a, b) = cam.project(x as f32, y as f32, p.level as i32 * HEIGHT_UNIT);
+            let (a, b) = cam.project(x as f32, y as f32, p.level as i32 * height_unit());
             (a as i32, b as i32)
         };
         let (top, right, bottom, left) = (c(pl[0], pl[1]), c(pl[2], pl[1]), c(pl[2], pl[3]), c(pl[0], pl[3]));

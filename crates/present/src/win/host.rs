@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -642,6 +642,27 @@ impl Host {
             self.last_tip = now;
             self.update_tip(state);
         }
+        // B239: what's new after an update, and update notices: a balloon.
+        if self.tray_added {
+            if let Some((title, body)) = update::notify::take_balloon() {
+                self.balloon(&title, &body);
+            }
+        }
+    }
+
+    /// B239: a tray balloon (a toast on Windows 10/11).
+    fn balloon(&mut self, title: &str, body: &str) {
+        let mut nid = tray_data(self.helper, "CityLive");
+        nid.uFlags |= NIF_INFO;
+        for (i, c) in title.encode_utf16().take(63).enumerate() {
+            nid.szInfoTitle[i] = c;
+        }
+        for (i, c) in body.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = c;
+        }
+        nid.dwInfoFlags = NIIF_INFO;
+        // SAFETY: `nid` is fully initialised.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     pub fn shutdown(&mut self, state_heads: &mut Vec<Head>) {

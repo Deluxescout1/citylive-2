@@ -11,6 +11,9 @@
 /// Frontage one bay takes, in tiles: a tile is about twelve metres, a bay about
 /// four, so three cars to the tile's edge.
 pub const BAY_PITCH: f32 = 1.0 / 3.0;
+/// B268 (H258 05): rooftop decks space bays wider (`0.51` tile -> `~18.8 px` on
+/// a 4-tile deck) so vehicle-scaled sprites parked side by side do not overlap.
+pub const DECK_BAY_PITCH: f32 = 0.51;
 /// How deep a bay is: a car is 0.39 of a tile long.
 pub const BAY_DEPTH: f32 = 0.45;
 /// Height of one deck of the multi-storey car park, in screen pixels.
@@ -313,15 +316,31 @@ impl Frame {
 /// Rows of a nose-in car park: `(d, nose)` for each bank, cars pointing at the
 /// aisle they back out of.
 pub fn bank_rows(dl: f32) -> Vec<(f32, Nose)> {
+    bank_rows_for(Shape::Park, dl)
+}
+
+/// Depth centres `(d, nose)` for `shape`. Multi-storey decks (`Shape::Deck`)
+/// space back-to-back rows slightly wider so tall sprites on the roof deck
+/// do not overlap their neighbours across the middle spine.
+pub fn bank_rows_for(shape: Shape, dl: f32) -> Vec<(f32, Nose)> {
     let c = dl * 0.5;
     if dl >= 3.1 {
-        // Edge bank, aisle, a back-to-back double bank, aisle, edge bank.
-        vec![
-            (c - 1.275, Nose::In),
-            (c - 0.225, Nose::Out),
-            (c + 0.225, Nose::In),
-            (c + 1.275, Nose::Out),
-        ]
+        if shape == Shape::Deck {
+            vec![
+                (c - 1.45, Nose::In),
+                (c - 0.34, Nose::Out),
+                (c + 0.34, Nose::In),
+                (c + 1.45, Nose::Out),
+            ]
+        } else {
+            // Edge bank, aisle, a back-to-back double bank, aisle, edge bank.
+            vec![
+                (c - 1.275, Nose::In),
+                (c - 0.225, Nose::Out),
+                (c + 0.225, Nose::In),
+                (c + 1.275, Nose::Out),
+            ]
+        }
     } else if dl >= 1.6 {
         let aisle = (dl - 0.9 - 0.3).clamp(0.6, 0.75);
         let o = aisle * 0.5 + BAY_DEPTH * 0.5;
@@ -350,7 +369,7 @@ pub fn building(shape: Shape, al: f32, dl: f32) -> Option<Rect> {
 pub fn building_for(shape: Shape, al: f32, dl: f32, far: bool) -> Option<Rect> {
     Some(match shape {
         Shape::Park => return None,
-        Shape::Deck => Rect::new(0.15, 1.0, dl - 1.05, dl - 0.15),
+        Shape::Deck => Rect::new(0.15, 0.85, dl - 1.05, dl - 0.15),
         Shape::Gas => Rect::new(0.75, al - 0.75, dl - 0.95, dl - 0.25),
         Shape::Charge => Rect::new(al - 1.05, al - 0.3, dl - 0.65, dl - 0.2),
         Shape::Drive => Rect::new(0.8, al - 0.8, 0.95, dl - 0.55),
@@ -443,10 +462,13 @@ pub fn bays_for(shape: Shape, al: f32, dl: f32, far: bool) -> Vec<LBay> {
         Shape::Park | Shape::Deck => {
             let core = building(Shape::Deck, al, dl).filter(|_| shape == Shape::Deck);
             let levels = if shape == Shape::Deck { DECKS } else { 1 };
+            let pitch = if shape == Shape::Deck { DECK_BAY_PITCH } else { BAY_PITCH };
+            let margin = if shape == Shape::Deck { 0.16 } else { 0.2 };
+            let tol = if shape == Shape::Deck { 0.08 } else { 0.25 };
             for level in 0..levels {
-                for (d, nose) in bank_rows(dl) {
-                    for t in along_bank(al, 0.2, BAY_PITCH) {
-                        if core.is_some_and(|c| c.hits(t, d, 0.25)) {
+                for (d, nose) in bank_rows_for(shape, dl) {
+                    for t in along_bank(al, margin, pitch) {
+                        if core.is_some_and(|c| c.hits(t, d, tol)) {
                             continue;
                         }
                         out.push(LBay { t, d, nose, level });
@@ -491,8 +513,18 @@ pub fn bays_for(shape: Shape, al: f32, dl: f32, far: bool) -> Vec<LBay> {
             // so the queue stands in front of its mouth, nose toward it.
             let b = building(Shape::Wash, al, dl).unwrap();
             let dc = (b.d0 + b.d1) * 0.5;
-            out.push(LBay { t: (b.t1 + 0.36).min(al - 0.25), d: dc, nose: Nose::Back, level: 0 });
-            out.push(LBay { t: (b.t1 + 0.76).min(al - 0.14), d: dc, nose: Nose::Back, level: 0 });
+            let first = (b.t1 + 0.36).min(al - 0.25);
+            out.push(LBay { t: first, d: dc, nose: Nose::Back, level: 0 });
+            // B247: the one waiting stands a car's length behind, and only
+            // where the plot has room for it. It was 0.4 behind and clamped
+            // to the plot's end: on a wash whose street runs along its short
+            // side its body lay half inside the car in the tunnel's mouth and
+            // over the edge of the plot (b154-check, desert-rush: an SUV
+            // drawn over the car wash).
+            let second = first + QUEUE_STEP;
+            if second <= al - 0.3 {
+                out.push(LBay { t: second, d: dc, nose: Nose::Back, level: 0 });
+            }
         }
         Shape::Dealer => {
             let b = building(Shape::Dealer, al, dl).unwrap();

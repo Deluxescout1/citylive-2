@@ -10,7 +10,7 @@
 
 use crate::city::{CityObj, ObjKind};
 use crate::framebuffer::Framebuffer;
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::palette::{self, Color};
 use crate::terrain::SeasonLook;
 
@@ -107,7 +107,7 @@ fn holiday_lights(fb: &mut Framebuffer, cam: &Camera, o: &CityObj, hol: &crate::
         return;
     }
     // The eave of the street face.
-    let base = o.level as i32 * HEIGHT_UNIT;
+    let base = o.level as i32 * height_unit();
     let (x0, y0, x1, y1) = footprint(o);
     let (ex0, ey0, ex1, ey1) = (x0 - 0.04, y0 - 0.04, x1 + 0.04, y1 + 0.04);
     let z = o.wall_height();
@@ -171,7 +171,7 @@ fn holiday_lights(fb: &mut Framebuffer, cam: &Camera, o: &CityObj, hol: &crate::
 
 /// A row of flower boxes on the windowsills of a dwelling in spring (B76).
 fn window_boxes(fb: &mut Framebuffer, cam: &Camera, o: &CityObj, season: &SeasonLook) {
-    let base = o.level as i32 * HEIGHT_UNIT;
+    let base = o.level as i32 * height_unit();
     let (x0, y0, x1, y1) = footprint(o);
     let h = o.wall_height().min(26);
     // Two sills up the street face, three boxes across it.
@@ -216,7 +216,7 @@ fn cafe(fb: &mut Framebuffer, cam: &Camera, o: &CityObj, hour: f32) {
     if !(8.0..21.0).contains(&hour) {
         return;
     }
-    let base = o.level as i32 * HEIGHT_UNIT;
+    let base = o.level as i32 * height_unit();
     let (x0, y0, x1, y1) = footprint(o);
     // The pavement in front of the door.
     let (fx, fy) = match o.front % 4 {

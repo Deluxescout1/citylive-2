@@ -7,7 +7,22 @@ pub const TW: i32 = 64;
 pub const HW: i32 = 32;
 pub const HH: i32 = 16;
 
+/// Half the tile's width in pixels at the scale in force (D108: 64 at Real).
+#[inline]
+pub fn hw() -> f32 {
+    HW as f32 * render::worldscale::tile_k()
+}
+
+/// Half the tile's height in pixels at the scale in force.
+#[inline]
+pub fn hh() -> f32 {
+    HH as f32 * render::worldscale::tile_k()
+}
+
 thread_local! {
+    /// B109: the height stretch hand-made art is drawn with at the real scale
+    /// (see [`zscaled`]); `1.0` outside it.
+    static ZS: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     /// B100: the plan scale a building is being fitted to its lot with: about
     /// `(cx, cy)`, every tile-space `(x, y)` is pulled towards the centre by
     /// `k` (heights are untouched). `1.0` outside a fit.
@@ -23,14 +38,28 @@ pub fn with_fit<R>(cx: f32, cy: f32, k: f32, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// B109: draw hand-made art with every height (`z`, in pixels) stretched by
+/// `k`, depth plane included. Plan coordinates, face painters and window sizes
+/// are untouched, so this is for the tall simple shapes (a lighthouse, a crane,
+/// a stadium's rim) where height is the whole point. Walls get taller, not
+/// stretched: the face painters run over more rows.
+pub fn zscaled(sprite: &mut Sprite, k: f32, f: impl FnOnce(&mut Sprite)) {
+    let old = ZS.with(|c| c.replace(k));
+    let old_s = std::mem::replace(&mut sprite.zs, k);
+    f(sprite);
+    sprite.zs = old_s;
+    ZS.with(|c| c.set(old));
+}
+
 /// Project 3D tile-space coordinates (x, y in tiles, z in pixels) to 2D screen space.
 #[inline]
 pub fn project(x: f32, y: f32, z: f32, ox: f32, oy: f32) -> (f32, f32) {
+    let z = z * ZS.with(|c| c.get());
     let (cx, cy, k) = FIT.with(|c| c.get());
     let (x, y) = if k == 1.0 { (x, y) } else { (cx + (x - cx) * k, cy + (y - cy) * k) };
     (
-        ox + (x - y) * (HW as f32),
-        oy + (x + y) * (HH as f32) - z,
+        ox + (x - y) * hw(),
+        oy + (x + y) * hh() - z,
     )
 }
 
@@ -38,8 +67,8 @@ pub fn project(x: f32, y: f32, z: f32, ox: f32, oy: f32) -> (f32, f32) {
 #[inline]
 pub fn project_i(x: i32, y: i32, z: i32, ox: i32, oy: i32) -> (i32, i32) {
     (
-        ox + (x - y) * HW,
-        oy + (x + y) * HH - z,
+        ox + (x - y) * hw() as i32,
+        oy + (x + y) * hh() as i32 - z,
     )
 }
 
@@ -109,17 +138,21 @@ impl Quad {
         if rows <= 0 {
             return;
         }
+        let zs = sprite.zs;
         for v in 0..rows {
             let (lx, ly) = self.pt(0.0, v as f32, rows as f32);
             let (rx, ry) = self.pt(1.0, v as f32, rows as f32);
             let dist = (rx - lx).hypot(ry - ly);
             let steps = ((dist * 2.0).ceil() as i32).max(1);
+            // B109: under a height stretch the shader still thinks in the old
+            // rows (a band of windows, a depth from the wall's own z).
+            let vv = if zs == 1.0 { v } else { (v as f32 / zs) as i32 };
 
             for i in 0..=steps {
                 let u = i as f32 / steps as f32;
                 let x = (lx + (rx - lx) * u).round() as i32;
                 let y = (ly + (ry - ly) * u).round() as i32;
-                if let Some((color, depth)) = tex(i, v, x, y) {
+                if let Some((color, depth)) = tex(i, vv, x, y) {
                     if color != 0 {
                         sprite.set_pixel(x, y, color, depth);
                     }

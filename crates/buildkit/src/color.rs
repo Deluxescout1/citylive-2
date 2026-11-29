@@ -175,11 +175,14 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 pub fn surf(c: Color, light: &Light, side_shading: f32) -> Color {
     let base = shade(c, side_shading);
     let night = light.night.clamp(0.0, 1.0);
-    let night_blue = rgb(0x18, 0x22, 0x3e);
+    // B298: a look picks the night sky's colour on the walls and how much.
+    let look = render::look::params();
+    let [sr, sg, sb] = look.night_sky;
+    let night_blue = rgb(sr, sg, sb);
     // Day: the material under this hour's light. Night: the material under the
     // blue night sky (the frame's light pass then dims the whole layer).
     let cooled = if night > 0.0 {
-        mix(base, night_blue, 0.36 * night)
+        mix(base, night_blue, look.night_cool * night)
     } else {
         base
     };
@@ -196,6 +199,50 @@ pub fn surf(c: Color, light: &Light, side_shading: f32) -> Color {
         r = (r * (1.0 + 0.22 * k)).min(255.0);
         g = (g * (1.0 + 0.02 * k)).min(255.0);
         b = (b * (1.0 - 0.20 * k)).min(255.0);
+    }
+    // B104: the low sun lands on *one* wall. Which one is the caller's `sun_side`
+    // (the band is south-facing: the sun sets on the right, rises on the left),
+    // and `FACE_L`/`FACE_R` are the two visible walls of this camera. The wall
+    // that faces the sun goes gold-orange; the other one keeps only the sky and
+    // goes cool blue — the "warm west wall, cold east wall" of D96. Sprite sets
+    // are baked per light, so this costs nothing a frame.
+    let warm = (light.sun_warm.clamp(0.0, 1.0) * look.sun_warm).min(1.6);
+    if warm > 0.01 && side_shading < 1.04 {
+        let left = side_shading > 0.89; // FACE_L 1.00 vs FACE_R 0.78
+        // B205: `sun_side` 0 = the real sun lights neither visible wall (it is
+        // behind the buildings' far faces): both keep only the cool sky.
+        let faces_sun = light.sun_side != 0.0 && (light.sun_side < 0.0) == left;
+        let k = if faces_sun { warm } else { -0.75 * warm };
+        if k > 0.0 {
+            r = (r * (1.0 + 0.20 * k) + 26.0 * k).min(255.0);
+            g = (g * (1.0 + 0.04 * k) + 8.0 * k).min(255.0);
+            b = (b * (1.0 - 0.22 * k)).min(255.0);
+        } else {
+            // The shaded side is not black: it is lit by the blue sky over it.
+            let k = -k;
+            r = (r * (1.0 - 0.10 * k)).min(255.0);
+            g = (g * (1.0 - 0.02 * k) + 6.0 * k).min(255.0);
+            b = (b * (1.0 + 0.14 * k) + 14.0 * k).min(255.0);
+        }
+    }
+    // B298: a look's night keeps every building's shape: the roofs catch the
+    // sky's rim, the face towards the viewer's left the sky and moon, the other
+    // the street lights' warm spill from below. Today's adds nothing.
+    if night > 0.0 && !look.is_today() {
+        let add = if side_shading > 1.04 {
+            look.rim_roof
+        } else if side_shading > 0.89 {
+            look.rim_face
+        } else if look.spill_fade[1] > 0.0 {
+            // B298 r2: the spill fades with height, so it is laid per pixel
+            // after the sprite is drawn (`lib::street_spill`), not here.
+            [0.0; 3]
+        } else {
+            look.spill_face
+        };
+        r = (r + add[0] * night).min(255.0);
+        g = (g + add[1] * night).min(255.0);
+        b = (b + add[2] * night).min(255.0);
     }
     palette::with_alpha(
         rgb(r as u8, g as u8, b as u8),
@@ -246,4 +293,54 @@ pub fn weather(c: Color, x: i32, y: i32, age: f32) -> Color {
     let jitter = (hash01(x / 2, y / 2) - 0.5) * 0.06 * age_factor;
     factor += jitter;
     shade(c, factor.clamp(0.70, 1.15))
+}
+
+/// B165: the colour of one lit window at night, from the pane's own hash: a
+/// small family of believable lights (tungsten amber, warm white, a dim orange
+/// lamp, and now and then a cool TV or panel), each at its own level. Same
+/// family as the renderer's `windows::lit_tone`, so baked and switched panes
+/// match. `night` (0..1) dims the lights a little while the sky is still bright.
+pub fn win_glow(hash: u32, night: f32) -> Color {
+    let h = hash.wrapping_mul(0x9E37_79B1) ^ (hash >> 11);
+    let r = ((h >> 4) & 0xFF) as f32 / 255.0;
+    let base = if r < 0.30 {
+        rgb(0xF0, 0xAA, 0x55)
+    } else if r < 0.62 {
+        rgb(0xF6, 0xC8, 0x77)
+    } else if r < 0.78 {
+        rgb(0xEE, 0xCF, 0x92)
+    } else if r < 0.97 {
+        rgb(0xD4, 0x88, 0x42)
+    } else {
+        rgb(0x86, 0xAE, 0xDA)
+    };
+    let level = 0.52 + 0.30 * ((h >> 12) & 0xFF) as f32 / 255.0;
+    let k = level * (0.80 + 0.20 * night.clamp(0.0, 1.0));
+    shade(base, k)
+}
+
+/// `win_glow` at full night, tagged emissive (alpha 0xFE) so the night's
+/// ambient multiply leaves it alone.
+pub fn emissive_glow(hash: u32) -> Color {
+    render::palette::with_alpha(win_glow(hash, 1.0), 0xFE)
+}
+
+/// B165 r2: is the window in column `cx` of floor `fy` lit in a baked night
+/// sprite? Offices and towers are mostly dark after the day shift: a few whole
+/// floors carry most of the light (a cleaner's round, a late team), a few
+/// strays elsewhere. `face` keeps the two walls of one tower different. The
+/// share comes out near 20 %, never a facade of light.
+pub fn pane_lit(seed: u64, cx: i32, fy: i32, face: u32) -> bool {
+    let floor = hash_seed(seed ^ 0xF100_0001, (fy as u32).wrapping_mul(31).wrapping_add(face));
+    let cell = hash_seed(seed ^ 0xCE11_0002, (cx as u32).wrapping_mul(131).wrapping_add((fy as u32).wrapping_mul(977)).wrapping_add(face));
+    if floor % 100 < 24 {
+        cell % 100 < 76
+    } else {
+        cell % 100 < 4
+    }
+}
+
+/// The glow of the lit window at `(cx, fy)`: its own tone, flat across the pane.
+pub fn pane_glow(seed: u64, cx: i32, fy: i32) -> Color {
+    emissive_glow(hash_seed(seed ^ 0x77, (cx as u32).wrapping_mul(7).wrapping_add((fy as u32).wrapping_mul(37))))
 }

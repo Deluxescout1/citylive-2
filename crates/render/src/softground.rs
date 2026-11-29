@@ -19,7 +19,9 @@
 use map::{Kind, MAX_LEVEL, Tile, TileMap};
 
 /// The most a corner may move from its integer level, in pixels (half a level).
-const MAX_PX: f32 = 6.0;
+fn max_px() -> f32 {
+    6.0 * map::iso_consts::tile_k() as f32
+}
 /// Relaxation sweeps: how far a plate edge spreads (about this many tiles).
 const SWEEPS: usize = 12;
 /// How much steeper the shading sees the slopes than the geometry is.
@@ -101,7 +103,7 @@ pub fn compute(map: &mut TileMap, occupied: &dyn Fn(i32, i32) -> bool) -> Vec<(i
     // Relax the free vertices toward the mean of their four neighbours.
     let mut s = base.clone();
     let mut next = base.clone();
-    let lim = MAX_PX / crate::iso::HEIGHT_UNIT as f32;
+    let lim = max_px() / crate::iso::height_unit() as f32;
     for _ in 0..SWEEPS {
         for vy in 1..vh - 1 {
             for vx in 1..vw - 1 {
@@ -130,18 +132,24 @@ pub fn compute(map: &mut TileMap, occupied: &dyn Fn(i32, i32) -> bool) -> Vec<(i
                 if pinned[v] {
                     continue;
                 }
-                let px = ((s[v] - base[v]) * crate::iso::HEIGHT_UNIT as f32).round();
-                dz[k][i] = px.clamp(-MAX_PX, MAX_PX) as i8;
+                let px = ((s[v] - base[v]) * crate::iso::height_unit() as f32).round();
+                dz[k][i] = px.clamp(-max_px(), max_px()) as i8;
             }
         }
     }
 
+    // B180: light is also given to open ground that is only pinned (under a lot or
+    // in its ring): it keeps its integer heights (`dz` stays 0) but is shaded by the
+    // same slope light as the smooth hill around it, not by the per-triangle path
+    // (which has no relief gain and no height tint and reads paler in snow).
+    let lit_ok: Vec<bool> = (0..n).map(|k| elig[k] || (eligible(&map.tiles[k]) && occupied((k as i32) % w, (k as i32) / w))).collect();
+
     // Face light of every eligible tile from its smoothed corners.
     let l = crate::terrain::light_vector();
-    let unit = crate::iso::HEIGHT_UNIT as f32;
+    let unit = crate::iso::height_unit() as f32;
     let mut face = vec![f32::NAN; n];
     for k in 0..n {
-        if !elig[k] {
+        if !lit_ok[k] {
             continue;
         }
         let t = &map.tiles[k];
@@ -172,7 +180,7 @@ pub fn compute(map: &mut TileMap, occupied: &dyn Fn(i32, i32) -> bool) -> Vec<(i
     for y in 0..h {
         for x in 0..w {
             let k = (y * w + x) as usize;
-            if !elig[k] {
+            if !lit_ok[k] {
                 continue;
             }
             for i in 0..4 {

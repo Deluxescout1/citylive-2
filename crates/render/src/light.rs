@@ -24,17 +24,34 @@
 use crate::framebuffer::Framebuffer;
 use crate::iso::Camera;
 use crate::palette::{self, Color, TRANSPARENT};
-use map::iso_consts::TILE_W;
+use map::iso_consts::tile_w;
 
 /// 256-entry lookup table per channel, so tinting a frame is three table reads
 /// per pixel instead of a float multiply.
 pub type Lut = [[u8; 256]; 3];
 
 pub fn lut(tint: [f32; 3]) -> Box<Lut> {
+    lut_with(tint, crate::look::params())
+}
+
+/// [`lut`] under a given look (B298): today's is the plain multiply; a look
+/// folds its grade for this tint into the same table, so it costs nothing a frame.
+pub fn lut_with(tint: [f32; 3], look: &crate::look::Params) -> Box<Lut> {
     let mut l = Box::new([[0u8; 256]; 3]);
+    if look.is_today() {
+        for c in 0..3 {
+            for v in 0..256 {
+                let out = v as f32 * tint[c];
+                l[c][v] = out.clamp(0.0, 255.0) as u8;
+            }
+        }
+        return l;
+    }
+    let g = look.grade_for(tint);
     for c in 0..3 {
         for v in 0..256 {
-            let out = v as f32 * tint[c];
+            let x = (v as f32 * tint[c] / 255.0).clamp(0.0, 1.0);
+            let out = if v == 0 { 0.0 } else { g.apply(c, x) * 255.0 };
             l[c][v] = out.clamp(0.0, 255.0) as u8;
         }
     }
@@ -234,9 +251,39 @@ impl LightState {
             return None;
         }
         let alt = c.alt.max(1.0).to_radians();
-        let len_tiles = height_px / (alt.tan() * TILE_W as f32);
+        let len_tiles = height_px / (alt.tan() * tile_w() as f32);
         Some((-c.toward.0 * len_tiles, -c.toward.1 * len_tiles))
     }
+}
+
+/// B205: Fresnel reflectance by Schlick's approximation (Schlick 1994):
+/// `R(θ) = R0 + (1 − R0)(1 − cos θ)^5`, `R0 = ((n − 1)/(n + 1))²` for light
+/// arriving from air. Water (n ≈ 1.33) gives ~2 % at normal incidence, glass
+/// (n ≈ 1.5) ~4 %, and both go to 100 % at grazing incidence.
+pub fn schlick(cos_incidence: f32, n: f32) -> f32 {
+    let r0 = ((n - 1.0) / (n + 1.0)).powi(2);
+    let c = cos_incidence.clamp(0.0, 1.0);
+    r0 + (1.0 - r0) * (1.0 - c).powi(5)
+}
+
+/// Refractive indices for [`schlick`].
+pub const N_WATER: f32 = 1.33;
+pub const N_GLASS: f32 = 1.5;
+
+/// B205: the iso camera's elevation above the horizon (2:1 dimetric: atan ½ =
+/// 26.57°). Every surface in the frame is seen from this angle, so a flat
+/// water surface is seen at 63.4° incidence: Schlick gives ~7 % sky reflection.
+pub const CAMERA_ELEVATION_DEG: f32 = 26.565;
+
+/// B205: the width of the sun's (or moon's) glitter path on water for a wind
+/// speed, relative to a 5 m/s (18 km/h) breeze. Cox & Munk (1954): the mean
+/// square wave slope is σ² = 0.003 + 5.12·10⁻³·U (U in m/s, clean sea), and the
+/// glitter's angular width goes as σ, so a calm sea gives a narrow, sharp path
+/// (~0.33×) and a gale a broad scatter (~1.7× at 15 m/s).
+pub fn glitter_width(wind_kmh: f32) -> f32 {
+    let u = (wind_kmh.max(0.0) / 3.6).min(25.0);
+    let sigma = |u: f32| (0.003 + 5.12e-3 * u).sqrt();
+    sigma(u) / sigma(5.0)
 }
 
 /// The active shadow-casting body.
@@ -340,7 +387,7 @@ impl LightState {
             return None;
         }
         let alt = c.alt.max(2.0).to_radians();
-        let per_px = -1.0 / (alt.tan() * TILE_W as f32);
+        let per_px = -1.0 / (alt.tan() * tile_w() as f32);
         Some(ActorShadow {
             dx: c.toward.0 * per_px,
             dy: c.toward.1 * per_px,
@@ -402,7 +449,7 @@ pub(crate) fn row_run(
     cx0: i32,
     cx1: i32,
 ) -> Option<(i32, i32)> {
-    use map::iso_consts::HALF_W;
+    use map::iso_consts::half_w;
     let s = v - x - y;
     let k = ox + oy;
     let (mut t0, mut t1) = (0.0f32, 1.0f32);
@@ -438,8 +485,8 @@ pub(crate) fn row_run(
     // u = X - Y = 2r + (x - y - s); pixel centre px + 0.5 sits at u * HALF_W + cam_ox.
     let base = x - y - s;
     let e = 1e-3;
-    let a = (((2.0 * lo + base) * HALF_W as f32 + cam_ox - 0.5) - e).ceil() as i32;
-    let b = (((2.0 * hi + base) * HALF_W as f32 + cam_ox - 0.5) + e).floor() as i32 + 1;
+    let a = (((2.0 * lo + base) * half_w() as f32 + cam_ox - 0.5) - e).ceil() as i32;
+    let b = (((2.0 * hi + base) * half_w() as f32 + cam_ox - 0.5) + e).floor() as i32 + 1;
     let (a, b) = (a.max(cx0), b.min(cx1));
     (a < b).then_some((a, b))
 }
@@ -462,11 +509,11 @@ pub fn draw_actor_shadow_in(
     s: &ActorShadow,
     test_depth: bool,
 ) -> crate::Rect {
-    use map::iso_consts::{HALF_H, HALF_W};
+    use map::iso_consts::{half_h, half_w};
     let (ox, oy) = (s.dx * height_px, s.dy * height_px);
     // At least a pixel wide, or a person is a dotted line.
-    let hw = hw.max(0.5 / TILE_W as f32 * 1.2);
-    let hh = hh.max(0.5 / TILE_W as f32 * 1.2);
+    let hw = hw.max(0.5 / tile_w() as f32 * 1.2);
+    let hh = hh.max(0.5 / tile_w() as f32 * 1.2);
     // Screen bounds of the swept footprint (its eight corners).
     let mut bounds = crate::Rect::EMPTY;
     let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -489,13 +536,19 @@ pub fn draw_actor_shadow_in(
         let mut hit = sc.borrow_mut();
         hit.clear();
         for py in clip.y0..clip.y1 {
-            let v = (py as f32 + 0.5 - cam.oy as f32 + z as f32) / HALF_H as f32;
+            let v = (py as f32 + 0.5 - cam.oy as f32 + z as f32) / half_h() as f32;
             // B101: the swept footprint is a convex hexagon on the ground, so a
             // pixel row (a diagonal line on the ground) crosses it in one run;
             // find the run instead of testing every pixel of the box.
             let Some((px0, px1)) = row_run(x, y, v, ox, oy, hw, hh, cam.ox as f32, clip.x0, clip.x1) else {
                 continue;
             };
+            // B182: the ground under this row is on diagonal `v`; a tile item
+            // (a tree's canopy, a prop) standing on a nearer diagonal than that
+            // is in front of the ground the shadow falls on, so it is not
+            // shaded (two diagonals of slack for slopes). A long train cast
+            // car-shaped dark blobs on the forest in front of the line.
+            let ground_key = (v.floor().max(0.0) as u16).saturating_mul(2) + 1;
             for px in px0..px1 {
                 let i = py as usize * fb.w + px as usize;
                 if test_depth && !depth.is_empty() {
@@ -504,6 +557,9 @@ pub fn draw_actor_shadow_in(
                     // i.e. an even key on a nearer diagonal.
                     let d = depth[i];
                     if d != 0 && d & 1 == 0 && d > key {
+                        continue;
+                    }
+                    if d & 1 == 1 && d > ground_key + 4 && d > key + 4 {
                         continue;
                     }
                 }
@@ -518,7 +574,7 @@ pub fn draw_actor_shadow_in(
         ];
         for &i in hit.iter() {
             let i = i as usize;
-            let c = fb.px()[i];
+            let c = fb.at(i);
             if c == TRANSPARENT {
                 continue;
             }
@@ -533,7 +589,7 @@ pub fn draw_actor_shadow_in(
                 ),
                 palette::alpha(c),
             );
-            fb.px_mut()[i] = n;
+            fb.set_at(i, n);
         }
     });
     bounds
@@ -541,13 +597,39 @@ pub fn draw_actor_shadow_in(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn schlick_matches_the_textbook_values() {
+        assert!((schlick(1.0, N_WATER) - 0.020).abs() < 0.001);
+        assert!((schlick(1.0, N_GLASS) - 0.040).abs() < 0.001);
+        assert!(schlick(0.0, N_WATER) > 0.999);
+        // The iso camera sees water at 63.4° incidence: ~7 %.
+        let c = (90.0f32 - CAMERA_ELEVATION_DEG).to_radians().cos();
+        let r = schlick(c, N_WATER);
+        assert!((0.06..0.08).contains(&r), "{r}");
+    }
+
+    #[test]
+    fn glitter_widens_with_the_wind() {
+        assert!((glitter_width(18.0) - 1.0).abs() < 1e-3);
+        assert!(glitter_width(0.0) < 0.4, "calm water: a sharp path");
+        assert!(glitter_width(54.0) > 1.6, "a gale: broad scattered glints");
+        let mut prev = 0.0;
+        // Increasing up to the 25 m/s (90 km/h) clamp.
+        for k in 0..90 {
+            let w = glitter_width(k as f32);
+            assert!(w > prev);
+            prev = w;
+        }
+    }
+
     use super::*;
 
     /// B101: the per-row run finds the same pixels as testing every pixel of the
     /// box with the swept-footprint inequalities (the way it used to be done).
     #[test]
     fn the_row_run_matches_the_per_pixel_test() {
-        use map::iso_consts::{HALF_H, HALF_W};
+        use map::iso_consts::{half_h, half_w};
         let mut seed = 0x1234_5678u32;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -571,13 +653,13 @@ mod tests {
                 }
             };
             // The screen box of the footprint.
-            let (px_lo, px_hi) = (((x - y) * HALF_W as f32 + cam_ox) as i32 - 120, ((x - y) * HALF_W as f32 + cam_ox) as i32 + 120);
-            let cy = ((x + y) * HALF_H as f32 + cam_oy - z as f32) as i32;
+            let (px_lo, px_hi) = (((x - y) * half_w() as f32 + cam_ox) as i32 - 120, ((x - y) * half_w() as f32 + cam_ox) as i32 + 120);
+            let cy = ((x + y) * half_h() as f32 + cam_oy - z as f32) as i32;
             for py in (cy - 80)..(cy + 80) {
-                let v = (py as f32 + 0.5 - cam_oy + z as f32) / HALF_H as f32;
+                let v = (py as f32 + 0.5 - cam_oy + z as f32) / half_h() as f32;
                 let run = row_run(x, y, v, ox, oy, hw, hh, cam_ox, px_lo, px_hi);
                 for px in px_lo..px_hi {
-                    let u = (px as f32 + 0.5 - cam_ox) / HALF_W as f32;
+                    let u = (px as f32 + 0.5 - cam_ox) / half_w() as f32;
                     let (tx, ty) = ((u + v) * 0.5 - x, (v - u) * 0.5 - y);
                     let (a0, a1) = span(tx, ox, hw);
                     let (b0, b1) = span(ty, oy, hh);
@@ -626,7 +708,7 @@ mod tests {
         let mut l = LightState::default();
         l.dir_strength = 1.0;
         l.sun = Orb::new(45.0, 180.0);
-        let (dx, dy) = l.ground_offset(TILE_W as f32).unwrap();
+        let (dx, dy) = l.ground_offset(tile_w() as f32).unwrap();
         // A body one tile tall at 45° casts one tile of shadow, away from south
         // (down-screen), i.e. north = (+1, +1)/√2.
         assert!((dx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "dx {dx}");
@@ -635,20 +717,20 @@ mod tests {
         // Low sun: much longer; high sun: much shorter.
         let mut low = l;
         low.sun = Orb::new(10.0, 180.0);
-        let (lx, ly) = low.ground_offset(TILE_W as f32).unwrap();
+        let (lx, ly) = low.ground_offset(tile_w() as f32).unwrap();
         let len_low = (lx * lx + ly * ly).sqrt();
         let len_45 = (dx * dx + dy * dy).sqrt();
         assert!(len_low > 5.0 * len_45, "10° shadow {len_low} vs 45° {len_45}");
         let mut high = l;
         high.sun = Orb::new(80.0, 180.0);
-        let (hx, hy) = high.ground_offset(TILE_W as f32).unwrap();
+        let (hx, hy) = high.ground_offset(tile_w() as f32).unwrap();
         assert!((hx * hx + hy * hy).sqrt() < 0.3 * len_45);
 
         // Morning: the sun is in the east (screen left), so the shadow goes
         // right (screen +u).
         let mut morning = l;
         morning.sun = Orb::new(30.0, 90.0);
-        let (mx, my) = morning.ground_offset(TILE_W as f32).unwrap();
+        let (mx, my) = morning.ground_offset(tile_w() as f32).unwrap();
         assert!(mx - my > 0.0, "morning shadow must point screen-right");
     }
 

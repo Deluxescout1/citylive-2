@@ -1,6 +1,6 @@
 //! The end of the world, and the next one (B50, D65, D66, D75).
 //!
-//! Every world has a length (about a month of sim time, randomised +-30 %,
+//! Every world has a length (about a week of real time, randomised +-30 %,
 //! fixed by the seed) and an [`Ending`] picked at founding. Near the end the
 //! world goes through four phases, then a morph, then it is replaced:
 //!
@@ -66,10 +66,18 @@ pub enum Ending {
     Smog,
     /// The rare gentle one: a long golden sunset and a new dawn.
     Sunset,
+    /// B246 (D201): a bomb over the city. A white flash, a mushroom cloud, a
+    /// shockwave that flattens the town by distance, then ash. Cinematic, never
+    /// graphic: nobody is drawn hurt (they left, or they are simply gone).
+    Nuke,
 }
 
+/// A real-time gap this long is a suspend, not a slow frame (B106 item 3).
+pub const RESUME_GAP_SECS: f64 = 120.0;
+
 impl Ending {
-    pub const ALL: [Ending; 12] = [
+    /// Appended in id order: a save stores the id, so a new kind goes last.
+    pub const ALL: [Ending; 13] = [
         Ending::Meteor,
         Ending::Volcano,
         Ending::Flood,
@@ -82,6 +90,7 @@ impl Ending {
         Ending::Decline,
         Ending::Smog,
         Ending::Sunset,
+        Ending::Nuke,
     ];
 
     pub fn id(self) -> u8 {
@@ -106,6 +115,7 @@ impl Ending {
             Ending::Decline => "decline",
             Ending::Smog => "smog",
             Ending::Sunset => "sunset",
+            Ending::Nuke => "nuke",
         }
     }
 
@@ -124,6 +134,7 @@ impl Ending {
             "decline" | "ruin" | "ruins" | "overgrown" => Ending::Decline,
             "smog" | "pollution" => Ending::Smog,
             "sunset" | "fade" | "dawn" => Ending::Sunset,
+            "nuke" | "nuclear" | "bomb" | "atomic" => Ending::Nuke,
             _ => return None,
         })
     }
@@ -144,6 +155,9 @@ impl Ending {
             Ending::Decline => (36.0 * H, 1.5 * H, 12.0 * H, 4.0 * H),
             Ending::Smog => (48.0 * H, 1.0 * H, 10.0 * H, 4.0 * H),
             Ending::Sunset => (12.0 * H, 1.0 * H, 3.0 * H, 4.0 * H),
+            // B246: the last day and a half is the warning; the event itself is
+            // six real minutes (flash, cloud, shockwave), the ash lasts hours.
+            Ending::Nuke => (40.0 * H, 0.1 * H, 9.0 * H, 4.0 * H),
         };
         Timing { warn: w, spec: s, after: a, morph: m }
     }
@@ -156,7 +170,7 @@ impl Ending {
     pub fn pick(seed: u64, map: &TileMap) -> Ending {
         let high = map.count_at_least(6) > (map.w * map.h) as usize / 40;
         let coast = map.ocean.is_some();
-        let mut weights = [0f32; 12];
+        let mut weights = [0f32; 13];
         for (i, k) in Self::ALL.iter().enumerate() {
             weights[i] = match k {
                 Ending::Meteor => 1.0,
@@ -191,6 +205,8 @@ impl Ending {
                 Ending::Decline => 1.0,
                 Ending::Smog => 0.7,
                 Ending::Sunset => 0.35,
+                // B246 (D201): the same odds as the common endings.
+                Ending::Nuke => 1.0,
             };
         }
         let total: f32 = weights.iter().sum();
@@ -279,16 +295,25 @@ pub const R_GONE: u8 = 9;
 pub const R_MACHINE_DARK: u8 = 10;
 /// Intact but every light is out.
 pub const R_DARK: u8 = 11;
+/// B246: the blast blew every window in; the frame stands, scorched.
+/// (12..17 are the civic states, B52.)
+pub const R_BLAST_GLASS: u8 = 18;
+/// B246: closer in: the walls stripped off the frame, the roof torn.
+pub const R_BLAST_STRIP: u8 = 19;
 
 // ---------------------------------------------------------------------------
 // The state
 // ---------------------------------------------------------------------------
 
-/// Everything the ending remembers. Saved (v12) except the caches.
+/// Everything the ending remembers. Saved (v12, with `real_secs` in v23) except the caches.
 pub struct State {
     pub kind: Ending,
-    /// The world's length in sim days: the spectacle starts here.
+    /// The world's length in real days since founding: the spectacle starts here.
     pub world_days: f64,
+    /// Real elapsed seconds since this world was founded (saved v23, independent of pace).
+    pub real_secs: f64,
+    /// Transient: loaded from a pre-v23 save that was already past its new end.
+    pub(crate) migrated_past_due: bool,
     pub next_seed: u64,
     pub next_biome: Biome,
     /// The place the ending is about (impact, vent, middle of town...), chosen
@@ -302,6 +327,8 @@ pub struct State {
     /// How far each land edit has got (an index into its ordered tile list).
     pub cur: [u32; 4],
     pub rebirth_taken: bool,
+    /// Whether this world's pre-ending state has been archived (B200).
+    pub archived: bool,
     /// The last line of the chronicle (B51).
     pub final_line: String,
     /// Props the ending put on tiles (trees, vines, the next land's plants):
@@ -312,11 +339,23 @@ pub struct State {
     pub(crate) lists: [Option<Vec<(i32, i32, f32)>>; 4],
     pub(crate) next_map: Option<Box<TileMap>>,
     pub(crate) ruin: Vec<u8>,
+    /// The same codes keyed by the lot's own place (a lot has no id, but no two
+    /// stand on one corner): the list order is another system's business
+    /// (B106 item 4).
+    pub(crate) ruin_by_lot: std::collections::HashMap<(i32, i32), u8>,
     pub(crate) ruin_epoch: u64,
+    /// How far each burning lot has burnt, 0 first flames .. 1 burnt out (B161).
+    /// Which lots a strike sets alight, and in what order (0 first .. 1 last): a
+    /// handful near the impact, not a quarter (B161 round 2).
+    pub(crate) fire_rank: std::collections::HashMap<(i32, i32), f32>,
+    pub(crate) burn_by_lot: std::collections::HashMap<(i32, i32), f32>,
     pub(crate) ruin_time: f64,
     pub(crate) lots_n: usize,
     pub(crate) overlay_epoch: u64,
     pub(crate) lookup: Option<std::collections::HashMap<(i32, i32), f32>>,
+    /// Loaded in the morph or after: the land edits before it are all done
+    /// (not saved: it follows from the clock).
+    pub(crate) edits_done: bool,
     pub(crate) pending_flips: Vec<(i32, i32)>,
     pub(crate) pending_classes: Vec<(i32, i32, u8)>,
     pub(crate) neighbour_told: bool,
@@ -335,6 +374,8 @@ impl State {
         State {
             kind,
             world_days,
+            real_secs: 0.0,
+            migrated_past_due: false,
             next_seed,
             next_biome,
             site: (0.0, 0.0),
@@ -343,15 +384,20 @@ impl State {
             told: 0,
             cur: [0; 4],
             rebirth_taken: false,
+            archived: false,
             final_line: String::new(),
             props: BTreeMap::new(),
             lists: [None, None, None, None],
             next_map: None,
             ruin: Vec::new(),
+            ruin_by_lot: std::collections::HashMap::new(),
             ruin_epoch: 0,
+            fire_rank: std::collections::HashMap::new(),
+            burn_by_lot: std::collections::HashMap::new(),
             ruin_time: -1.0,
             lots_n: 0,
             overlay_epoch: 0,
+            edits_done: false,
             lookup: None,
             pending_flips: Vec::new(),
             pending_classes: Vec::new(),
@@ -359,16 +405,21 @@ impl State {
         }
     }
 
+    /// The unstretched planned real lifespan (spectacle start, in real days) for `seed`:
+    /// about a week (7 days +-30 %, D178), leaving room for aftermath and morph inside 4.9..=9.1.
+    pub fn plan_real_days(seed: u64) -> f64 {
+        let mut r = Rng64::new(seed ^ 0x57A7_E000_0000_0002);
+        6.6 * (0.75 + 0.5 * r.f01() as f64)
+    }
+
     /// The plan a fresh world gets at founding (inside this crate's own tests
     /// the length is stretched a thousandfold; the ending's tests set it): a deterministic function of
-    /// the seed and the land.
+    /// the seed and the land (about a week of real time, 7 days +-30 %, D178).
     pub fn plan(seed: u64, map: &TileMap) -> State {
         let kind = Ending::pick(seed, map);
-        let mut r = Rng64::new(seed ^ 0x57A7_E000_0000_0002);
-        // About a month, +-30 %.
-        let world_days = 30.0 * (0.7 + 0.6 * r.f01() as f64);
-        // The older tests run cities for sixty days to look at their growth:
-        // inside this crate's tests the world is long unless a test asks.
+        let world_days = Self::plan_real_days(seed);
+        // The older tests run cities for thirty+ days via `advance` to look at their
+        // growth: inside this crate's tests the world is long unless a test asks.
         #[cfg(test)]
         let world_days = world_days * 1000.0;
         let next_seed = Rng64::new(seed ^ 0x6E65_7874_0000_0003).u64() | 1;
@@ -516,9 +567,9 @@ impl Sim {
         }
     }
 
-    /// The phase now.
+    /// The phase now (measured on real elapsed seconds since founding).
     pub fn ending_phase(&self) -> (Phase, f32) {
-        self.locate(self.time)
+        self.locate(self.ending.real_secs)
     }
 
     /// Has the ending's aftermath finished? (B65)
@@ -547,40 +598,61 @@ impl Sim {
         }
     }
 
-    /// Catch up to `t` after time away (the desktop was off). The warning may
-    /// pass in the dark, but the spectacle and the morph's first hour must
-    /// *play*: the world is held just before the spectacle (and before the
-    /// morph) until it is running live; a world found inside a spectacle or the
-    /// morph's first hour does not move until then.
+    /// Catch up to `t` sim seconds after time away (the desktop was off).
+    /// Catch-up only advances the simulation clock (`sim.time`), never the
+    /// real-time world-life clock (`ending.real_secs`), so offline time or
+    /// fast-forwards never shorten a world's life or skip a spectacle/morph;
+    /// if the world is already inside a live spectacle or morph's first hour,
+    /// `sim.time` waits too until it runs live.
     pub fn catch_up_to(&mut self, t: f64) {
+        if t <= self.time {
+            return;
+        }
         let tm = self.ending.kind.timing();
         let spec0 = self.ending.world_days * 86400.0;
         let morph0 = spec0 + tm.spec + tm.after;
-        let now = self.time;
-        let mut limit = t;
-        if now < spec0 - 30.0 {
-            limit = limit.min(spec0 - 30.0);
-        } else if now < spec0 + tm.spec {
-            limit = now;
-        } else if now < morph0 - 30.0 {
-            limit = limit.min(morph0 - 30.0);
-        } else if now < morph0 + 3600.0 {
-            limit = now;
+        let now_real = self.ending.real_secs;
+        if (now_real >= spec0 && now_real < spec0 + tm.spec)
+            || (now_real >= morph0 && now_real < morph0 + 3600.0)
+        {
+            return;
         }
-        if limit > now {
-            self.run_to(limit);
+        self.run_to(t);
+    }
+
+    /// B106 item 3: advance by real seconds, but treat a gap as time away. A
+    /// suspend/resume (or a stalled session) hands the loop one enormous
+    /// interval; a gap of two minutes or more catches up sim time without
+    /// advancing the real-time ending clock, so the ending never skips behind
+    /// a suspend.
+    pub fn advance_resumed(&mut self, real_seconds: f64) {
+        self.advance_live_resumed(real_seconds, real_seconds);
+    }
+
+    /// Separate raw real elapsed seconds (for `ending.real_secs`) from the
+    /// speed-multiplied `sim_real_seconds` (for `sim.time`).
+    pub fn advance_live_resumed(&mut self, real_seconds: f64, sim_real_seconds: f64) {
+        if real_seconds.is_finite() && real_seconds >= RESUME_GAP_SECS {
+            let sim_secs = if sim_real_seconds.is_finite() && sim_real_seconds > 0.0 {
+                sim_real_seconds * self.pace.scale()
+            } else {
+                0.0
+            };
+            self.catch_up_to(self.time + sim_secs);
+        } else {
+            self.advance_with_real(real_seconds, sim_real_seconds);
         }
     }
 
     /// Have people started to leave (so nobody new moves in)?
     pub fn exodus_begun(&self) -> bool {
-        let (ph, p) = self.locate(self.time);
+        let (ph, p) = self.locate(self.ending.real_secs);
         ph > Phase::Warning || (ph == Phase::Warning && p > 0.3)
     }
 
     /// Has the world's last phase begun (no growth, no new life)?
     pub fn ending_underway(&self) -> bool {
-        self.locate(self.time).0 >= Phase::Spectacle
+        self.locate(self.ending.real_secs).0 >= Phase::Spectacle
     }
 
     /// Put the world at `phase` / `p` of its ending (the spike's
@@ -593,13 +665,14 @@ impl Sim {
         st.kind = kind;
         let tm = kind.timing();
         let p = p.clamp(0.0, 0.9999) as f64;
+        let now = st.real_secs;
         let spec0 = match phase {
-            Phase::Living => self.time + tm.warn + 3600.0,
-            Phase::Warning => self.time + (1.0 - p) * tm.warn,
-            Phase::Spectacle => self.time - p * tm.spec,
-            Phase::Aftermath => self.time - tm.spec - p * tm.after,
-            Phase::Morph => self.time - tm.spec - tm.after - p * tm.morph,
-            Phase::Done => self.time - tm.spec - tm.after - tm.morph - 1.0,
+            Phase::Living => now + tm.warn + 3600.0,
+            Phase::Warning => now + (1.0 - p) * tm.warn,
+            Phase::Spectacle => now - p * tm.spec,
+            Phase::Aftermath => now - tm.spec - p * tm.after,
+            Phase::Morph => now - tm.spec - tm.after - p * tm.morph,
+            Phase::Done => now - tm.spec - tm.after - tm.morph - 1.0,
         };
         st.world_days = spec0 / 86400.0;
         // A new kind needs a fresh site and fresh edits.
@@ -611,7 +684,7 @@ impl Sim {
         st.lists = [None, None, None, None];
         st.ruin_time = -1.0;
         // Replay every phase up to now in order, so the land has its history.
-        let target = self.time;
+        let target = self.ending.real_secs;
         self.ending_catch_up(target);
         // The furniture on ground the water has taken goes with it: a street's
         // painted lines and lamps must not be left floating on the lagoon (a
@@ -634,15 +707,15 @@ impl Sim {
             spec0 + tm.spec + tm.after,
             spec0 + tm.spec + tm.after + tm.morph * 0.5,
         ];
-        let real_time = self.time;
+        let real_time = self.ending.real_secs;
         for m in marks {
             if m < t && m > real_time - 40.0 * 86400.0 {
-                self.time = m + 1.0;
+                self.ending.real_secs = m + 1.0;
                 self.ending.ruin_time = -1.0;
                 self.ending_step();
             }
         }
-        self.time = real_time;
+        self.ending.real_secs = real_time;
         self.ending.ruin_time = -1.0;
         self.ending_step();
     }
@@ -654,14 +727,14 @@ impl Sim {
     /// One planning step of the ending. Cheap when nothing is happening: a
     /// timeline lookup and out.
     pub(crate) fn ending_step(&mut self) {
-        let (phase, p) = self.locate(self.time);
+        let (phase, p) = self.locate(self.ending.real_secs);
         if phase == Phase::Living {
             return;
         }
         if !self.ending.site_set {
             self.choose_site();
         }
-        let u = self.ending_u(self.time);
+        let u = self.ending_u(self.ending.real_secs);
         self.tell_lines(phase, p);
         self.land_edits(phase, p, u);
         if phase >= Phase::Spectacle && phase < Phase::Done {
@@ -844,9 +917,57 @@ impl Sim {
                     }
                     None => self.shore_depth(c),
                 };
+                // B106 item 10 (D104): when the water draws back, only the
+                // lowest hollow of the drowned ground keeps a pond. Found now,
+                // while the ground is still ground: the flood replaces it.
+                if let Some(o) = self.map.ocean.as_ref() {
+                    let dl = (aux[2] + 2.5).clamp(10.0, 70.0);
+                    let mut best: Option<(f32, i32, i32)> = None;
+                    for y in 2..self.map.h - 2 {
+                        for x in 2..self.map.w - 2 {
+                            let sd = self.inland(o, x as f32 + 0.5, y as f32 + 0.5);
+                            if sd < 3.5 || sd > dl * 0.85 {
+                                continue;
+                            }
+                            let t = self.map.at(x, y);
+                            if t.is_water() || t.kind.is_worked() {
+                                continue;
+                            }
+                            let jitter = (((x.wrapping_mul(73856093)) ^ (y.wrapping_mul(19349663))) & 255) as f32 / 255.0;
+                            let score = t.max_level() as f32 + jitter * 0.5;
+                            if best.map(|b| score < b.0).unwrap_or(true) {
+                                best = Some((score, x, y));
+                            }
+                        }
+                    }
+                    if let Some((_, x, y)) = best {
+                        aux[3] = x as f32 + 0.5;
+                        aux[4] = y as f32 + 0.5;
+                        aux[5] = 2.6;
+                    }
+                }
             }
             Ending::Aliens => {
                 aux[2] = 3.0 + (r.f01() * 3.0).floor(); // saucers: 3..5
+            }
+            Ending::Nuke => {
+                // Off-centre over the city (a quarter of its radius out), so the
+                // stages of damage read across the frame rather than as a bullseye.
+                let a = r.f01() * std::f32::consts::TAU;
+                let off = rad * (0.18 + 0.12 * r.f01());
+                site = (clampf(c.0 + a.cos() * off, 3.0, w - 4.0), clampf(c.1 + a.sin() * off, 3.0, h - 4.0));
+                // How far the shockwave runs (tiles): past the edge of town.
+                aux[2] = (rad * 1.7).clamp(14.0, 90.0);
+                // The spectacle's length, so the renderer can count the seconds
+                // since the flash in the aftermath too.
+                aux[7] = kind.timing().spec as f32;
+                // The road out of town, for the warning's traffic and convoy.
+                if let Some((a0, b0)) = self.road_out(c, rad) {
+                    aux[3] = a0.0;
+                    aux[4] = a0.1;
+                    aux[5] = b0.0;
+                    aux[6] = b0.1;
+                }
             }
             _ => {}
         }
@@ -860,6 +981,48 @@ impl Sim {
         self.ending.site = site;
         self.ending.aux = aux;
         self.ending.site_set = true;
+    }
+
+    /// B246: the longest straight run of road that starts near the middle of
+    /// town and leads out of it, as `(town end, far end)` tile centres.
+    fn road_out(&self, c: (f32, f32), rad: f32) -> Option<((f32, f32), (f32, f32))> {
+        // Only road the viewer can see: the map runs past the frame's edges.
+        let (vox, voy, vw, vh) = self.viewport;
+        let top = self.horizon_px as f32 + self.back_belt_px as f32 + 40.0;
+        let shown = |x: i32, y: i32| {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let sx = vox as f32 + (fx - fy) * map::iso_consts::half_w() as f32;
+            let sy = voy as f32 + (fx + fy) * map::iso_consts::half_h() as f32 - self.map.at(x, y).max_level() as f32 * 12.0;
+            vw <= 0 || (sx > 120.0 && sx < vw as f32 - 120.0 && sy > top && sy < vh as f32 - 40.0)
+        };
+        let lane = |x: i32, y: i32| self.map.in_bounds(x, y) && self.map.at(x, y).kind.is_lane() && shown(x, y);
+        let mut best: Option<(f32, (i32, i32), (i32, i32))> = None;
+        let r0 = (rad * 0.6).max(4.0) as i32;
+        let (cx, cy) = (c.0 as i32, c.1 as i32);
+        for y in (cy - r0)..=(cy + r0) {
+            for x in (cx - r0)..=(cx + r0) {
+                if !lane(x, y) {
+                    continue;
+                }
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    // Only runs that start here (the tile behind is not lane).
+                    if lane(x - dx, y - dy) && dist((x as f32, y as f32), c) > 2.0 {
+                        continue;
+                    }
+                    let mut n = 0;
+                    while lane(x + dx * (n + 1), y + dy * (n + 1)) && n < 200 {
+                        n += 1;
+                    }
+                    let end = (x + dx * n, y + dy * n);
+                    let away = dist((end.0 as f32, end.1 as f32), c) - dist((x as f32, y as f32), c);
+                    let score = n as f32 + away * 0.5;
+                    if n >= 8 && away > 4.0 && best.map(|b| score > b.0).unwrap_or(true) {
+                        best = Some((score, (x, y), end));
+                    }
+                }
+            }
+        }
+        best.map(|(_, a, b)| ((a.0 as f32 + 0.5, a.1 as f32 + 0.5), (b.0 as f32 + 0.5, b.1 as f32 + 0.5)))
     }
 
     /// For the flood: how far inland the water has to come to reach `c`.
@@ -923,9 +1086,10 @@ fn lines_for(kind: Ending) -> &'static [(Phase, f32, &'static str)] {
             (Warning, 0.85, "a long low roar from the sea; the bells ring for the high ground"),
             (Spectacle, 0.0, "a wall of water is coming in from the sea"),
             (Spectacle, 0.5, "the wave is through the streets; the lower town is under water"),
-            (Aftermath, 0.1, "the water has not gone back: a new lagoon lies where the town was"),
-            (Aftermath, 0.8, "boats from the hills come for the last of the stranded"),
-            (Morph, 0.1, "reeds and salt grass push up along the new shore"),
+            (Aftermath, 0.1, "the water stands over the lower town, grey and still"),
+            (Aftermath, 0.3, "the sea is drawing back, and it leaves mud, puddles and a line of wreckage"),
+            (Aftermath, 0.8, "boats from the hills come for the last of the stranded; only the deepest hollow keeps its pond"),
+            (Morph, 0.1, "the mud is drying and reeds and salt grass push up along the shore"),
         ],
         Ending::Kaiju => &[
             (Warning, 0.1, "something very large has been seen on the far hills"),
@@ -1020,6 +1184,22 @@ fn lines_for(kind: Ending) -> &'static [(Phase, f32, &'static str)] {
             (Aftermath, 0.9, "the last of the townsfolk walk toward the new morning"),
             (Morph, 0.1, "the old streets are turning to meadow"),
         ],
+        // B246 (D201): fictional and generic; no countries, leaders or flags.
+        Ending::Nuke => &[
+            (Warning, 0.05, "the evening news speaks of rising tension far away; people turn the volume up"),
+            (Warning, 0.25, "at noon the civil-defence sirens are tested; everyone stops in the street to listen"),
+            (Warning, 0.45, "yellow shelter signs have gone up on the school and the station"),
+            (Warning, 0.6, "the roads out of town are busy; the petrol station has a queue round the block"),
+            (Warning, 0.75, "a convoy of army trucks rolls through the high street without stopping"),
+            (Warning, 0.92, "the evening news is only a test card and a hum; the streets are nearly empty"),
+            (Spectacle, 0.0, "a light brighter than the sun, without a sound"),
+            (Spectacle, 0.03, "a cloud is climbing over the town, a stem and a burning cap"),
+            (Spectacle, 0.1, "a wall of wind and dust runs out across the town; roofs and windows go with it"),
+            (Aftermath, 0.05, "ash is falling like grey snow; the fires burn on and nobody comes"),
+            (Aftermath, 0.5, "the sun is a dull red coin behind the smoke; there is no sound at all"),
+            (Aftermath, 0.9, "the wind is turning the ash into drifts along the broken streets"),
+            (Morph, 0.1, "rain has washed the ash into the gutters; the first weeds are green"),
+        ],
     }
 }
 
@@ -1027,7 +1207,7 @@ fn final_line_for(kind: Ending, city: &str) -> String {
     let how = match kind {
         Ending::Meteor => "a rock from the sky, and a lake where the market stood",
         Ending::Volcano => "a mountain that woke, and black fields where the streets ran",
-        Ending::Flood => "the sea, which came in and stayed",
+        Ending::Flood => "the sea, which came in and then went back, and left the land to start again",
         Ending::Kaiju => "a great strider that walked through and never looked down",
         Ending::Aliens => "silent ships, and a town that was lifted away",
         Ending::AiTakeover => "a quiet blue front that changed every street it touched",
@@ -1037,6 +1217,7 @@ fn final_line_for(kind: Ending, city: &str) -> String {
         Ending::Decline => "slow decline, shop by shop, until the vines won",
         Ending::Smog => "its own smoke, which it could no longer breathe",
         Ending::Sunset => "a long golden evening, and no one minded",
+        Ending::Nuke => "one white flash, a tall cloud and a great wind, and then the ash",
     };
     format!("{city} ended with {how}.")
 }
@@ -1060,6 +1241,7 @@ pub fn hint_for(kind: Ending, p: f32) -> Option<&'static str> {
         Ending::Decline => "the shops are closing, one by one",
         Ending::Smog => "the air is thickening",
         Ending::Sunset => "the evening is very long and gold",
+        Ending::Nuke => "the news is full of tension and sirens",
     })
 }
 
@@ -1089,7 +1271,7 @@ impl Sim {
 
     /// The tray's one-line hint during the warning (B50 item 4).
     pub fn ending_hint(&self) -> Option<String> {
-        let (ph, p) = self.locate(self.time);
+        let (ph, p) = self.locate(self.ending.real_secs);
         if ph == Phase::Warning {
             hint_for(self.ending.kind, p).map(|s| s.to_string())
         } else {
@@ -1097,9 +1279,86 @@ impl Sim {
         }
     }
 
-    /// The world's age in days and its planned length (for the tray).
+    /// The world's age in real days and its planned length (for the tray).
     pub fn world_age(&self) -> (f64, f64) {
-        (self.time / 86400.0, self.ending.world_days)
+        (self.ending.real_secs / 86400.0, self.ending.world_days)
+    }
+
+    /// Real days remaining until the ending starts (for the founding log line).
+    pub fn real_days_left(&self) -> f64 {
+        (self.ending.world_days - self.ending.real_secs / 86400.0).max(0.0)
+    }
+
+    /// Real seconds remaining until the ending's warning phase begins (B200).
+    pub fn secs_until_ending(&self) -> f64 {
+        let warn0 = self.ending.world_days * 86400.0 - self.ending.kind.timing().warn;
+        (warn0 - self.ending.real_secs).max(0.0)
+    }
+
+    /// Use the unstretched real ~7-day lifespan (for tests inside `sim` that
+    /// exercise real world lifetimes rather than `State::plan`'s 1000x guard).
+    pub fn use_real_lifespan(&mut self) {
+        self.ending.world_days = State::plan_real_days(self.seed);
+    }
+
+    /// Whether this save was migrated from a pre-v23 file whose new end was already due.
+    pub fn migrated_past_due(&self) -> bool {
+        self.ending.migrated_past_due
+    }
+
+    /// Ensure at least `min_days` of real life remain from the current `real_secs`.
+    pub fn push_ending_at_least_days(&mut self, min_days: f64) {
+        let age_days = self.ending.real_secs / 86400.0;
+        let warn_days = self.ending.kind.timing().warn / 86400.0;
+        let min_spec = age_days + warn_days + min_days;
+        if self.ending.world_days < min_spec {
+            self.ending.world_days = min_spec;
+            self.ending.site_set = false;
+            self.ending.told = 0;
+            self.ending.cur = [0; 4];
+            self.ending.rebirth_taken = false;
+            self.ending.archived = false;
+            self.ending.final_line.clear();
+        }
+    }
+
+    /// Replace a saved [`Ending::Flood`] plan when the map has no sea, using
+    /// the founding odds so no world gets a flood that does nothing.
+    pub(crate) fn replace_unfloodable_plan(&mut self) {
+        if self.ending.kind == Ending::Flood
+            && self.map.ocean.is_none()
+            && !self.ending.site_set
+            && self.ending.cur == [0; 4]
+            && self.ending.told == 0
+            && !self.ending.rebirth_taken
+            && self.ending.final_line.is_empty()
+        {
+            self.ending.kind = Ending::pick(self.seed, &self.map);
+        }
+    }
+
+    /// Migrate a pre-v23 save to the real-time ending clock while keeping its founding moment.
+    pub(crate) fn migrate_old_ending(&mut self, version: u32) {
+        let scale = self.pace.scale().max(1.0);
+        self.ending.real_secs = (self.time / scale).max(0.0);
+        let age_days = self.ending.real_secs / 86400.0;
+        let tm = self.ending.kind.timing();
+        let warn_days = tm.warn / 86400.0;
+        if version >= 12 && self.ending.world_days <= 100.0 {
+            self.ending.world_days = State::plan_real_days(self.seed);
+        }
+        // A world already past (or already inside warning/ending for) its end gets
+        // pushed to at least 7 days after load, rather than ending on startup.
+        let already_ending = self.ending.rebirth_taken
+            || self.ending.site_set
+            || !self.ending.final_line.is_empty()
+            || self.ending.cur != [0; 4];
+        if self.ending.world_days <= 100.0
+            && (age_days >= self.ending.world_days - warn_days || already_ending)
+        {
+            self.ending.migrated_past_due = true;
+            self.push_ending_at_least_days(7.0);
+        }
     }
 
     /// The final line for the chronicle once the world has ended (B51).
@@ -1113,7 +1372,7 @@ impl Sim {
 
     /// The next world, once this one is over. Returns it exactly once.
     pub fn rebirth(&mut self) -> Option<Rebirth> {
-        let (ph, _) = self.locate(self.time);
+        let (ph, _) = self.locate(self.ending.real_secs);
         if ph != Phase::Done || self.ending.rebirth_taken {
             return None;
         }
@@ -1131,7 +1390,7 @@ impl Sim {
 
     /// What the renderer draws, or `None` while the world is simply living.
     pub fn ending_view(&self) -> Option<View> {
-        let t = self.smooth_time();
+        let t = self.smooth_ending_time();
         let (ph, p) = self.locate(t);
         if ph == Phase::Living || !self.ending.site_set {
             return None;
@@ -1204,8 +1463,32 @@ impl Sim {
         self.ending.ruin_epoch
     }
 
+    /// How far lot `i`'s fire has got: `None` when it is not burning, else 0
+    /// (the first flames) to 1 (burnt out, still smoking). The roof falls in
+    /// at [`crate::ending_fx::FIRE_COLLAPSE`].
+    pub fn burn_of(&self, i: usize) -> Option<f32> {
+        let l = self.lots.get(i)?;
+        self.ending.burn_by_lot.get(&(l.x, l.y)).copied()
+    }
+
+    /// B246: once the nuke has gone off, where it was and how far its wrecks
+    /// reach (tiles): the parked cars inside are drawn as wrecks instead.
+    pub fn nuke_wreck_reach(&self) -> Option<((f32, f32), f32)> {
+        if self.ending.kind != Ending::Nuke || !self.ending.site_set {
+            return None;
+        }
+        let (ph, _) = self.locate(self.ending.real_secs);
+        if ph < Phase::Spectacle || ph >= Phase::Done {
+            return None;
+        }
+        Some((self.ending.site, (self.ending.aux[1].max(6.0) * 1.2).min(self.ending.aux[2].max(10.0))))
+    }
+
     /// The ruin code of lot `i` (0 = intact).
     pub fn ruin_of(&self, i: usize) -> u8 {
-        self.ending.ruin.get(i).copied().unwrap_or(0)
+        match self.lots.get(i) {
+            Some(l) => self.ending.ruin_by_lot.get(&(l.x, l.y)).copied().unwrap_or(0),
+            None => 0,
+        }
     }
 }

@@ -66,12 +66,16 @@ fn fake_sprite(lw: i32, lh: i32, height: i32, rgb: u32) -> KitSprite {
         h,
         ox,
         oy,
-        px: std::sync::Arc::new(px),
+        px: std::sync::Arc::new(render::scene::KitPixels::from_colors(&px)),
         top: height as u16,
         foot: [0.0, 0.0, lw as f32, lh as f32],
         roof: None,
+        deck: None,
+        lights: Vec::new(),
         panes: Vec::new(),
         surf: Vec::new(),
+        fences: Vec::new(),
+        face_top: [0, 0],
     }
 }
 
@@ -91,6 +95,8 @@ fn lot(x: i32, y: i32, w: i32, h: i32, kind: ObjKind, kit: u16) -> CityObj {
         t: 0.0,
         kit,
         wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 
@@ -204,4 +210,113 @@ fn a_flat_park_does_not_cover_a_building_in_front_of_it() {
     }
     assert!(seen > 1000, "the tower is on screen ({seen} px)");
     assert_eq!(wrong, 0, "{wrong} of {seen} tower pixels were painted over by the park");
+}
+
+/// B136b (the older B110 bug): a park one level above the ground round it used
+/// to read as a lawn slab whose edge cut across the street. Its near edges now
+/// carry a retaining face of stone, so the lawn ends on a wall.
+#[test]
+fn a_raised_park_stands_on_a_stone_face() {
+    // The same park on the flat (no face) and raised one level (a face).
+    let build = |raised: bool| -> (Scene, (i32, i32)) {
+        let vp = world_for_viewport(W as i32, (H as f32 * (1.0 - SKY)) as i32);
+        let mut map = generate(5, vp.w, vp.h);
+        for y in 0..map.h {
+            for x in 0..map.w {
+                map.set(x, y, map::Tile::flat(0));
+            }
+        }
+        let mut cam = render::iso::Camera::for_viewport(&vp);
+        cam.oy += (H as f32 * SKY) as i32;
+        let u = (W as f32 * 0.5 - cam.ox as f32) / map::iso_consts::half_w() as f32;
+        let v = (H as f32 * 0.55 - cam.oy as f32) / map::iso_consts::half_h() as f32;
+        let (cx, cy) = (((u + v) * 0.5) as i32 - 2, ((v - u) * 0.5) as i32 - 2);
+        if raised {
+            for y in cy..cy + 4 {
+                for x in cx..cx + 4 {
+                    map.set(x, y, map::Tile::flat(1));
+                }
+            }
+        }
+        let cfg = SceneConfig { width: W, height: H, seed: 5, mode: SceneMode::Sim, cars: 0, peds: 0, buildings: 0, rain: false };
+        let mut s = Scene::from_map_with_sky(map, cfg, SKY);
+        s.set_light([1.0, 1.0, 1.0], 0.0);
+        s.set_sky(Framebuffer::new(W, s.sky_height()));
+        let mut park = lot(cx, cy, 4, 4, ObjKind::Park, 0);
+        park.level = if raised { 1 } else { 0 };
+        s.set_city_with_sprites(Vec::new(), vec![park]);
+        (s, (cx, cy))
+    };
+    let (flat, _) = build(false);
+    let (raised, (cx, cy)) = build(true);
+    let cam = raised.camera();
+    // The pad's front corner, and the band under it: 12 px of face.
+    let p = cam.project(
+        (cx + 4) as f32,
+        (cy + 4) as f32,
+        1 * render::iso::height_unit(),
+    );
+    let (px, py) = (p.0 as i32, p.1 as i32);
+    let px_of = |s: &Scene, x: i32, y: i32| s.static_layer().px()[y as usize * s.static_layer().w + x as usize];
+    let mut stone = 0;
+    for yy in py + 1..py + 11 {
+        for xx in px - 16..px + 16 {
+            let c = px_of(&raised, xx, yy);
+            let f = px_of(&flat, xx, yy);
+            if c == f {
+                continue;
+            }
+            let (r, g, b) = (render::palette::r(c) as i32, render::palette::g(c) as i32, render::palette::b(c) as i32);
+            // Coursed stone: grey (r and g close), not the lawn's green.
+            if (r - g).abs() < 30 && g - b < 46 && g > 40 {
+                stone += 1;
+            }
+        }
+    }
+    // Every pixel of the face that the flat park does not paint.
+    let mut diff = 0;
+    let (mut sr, mut sg, mut sb) = (0i64, 0i64, 0i64);
+    for yy in py + 1..py + 11 {
+        for xx in px - 16..px + 16 {
+            let c = px_of(&raised, xx, yy);
+            if c != px_of(&flat, xx, yy) {
+                diff += 1;
+                sr += render::palette::r(c) as i64;
+                sg += render::palette::g(c) as i64;
+                sb += render::palette::b(c) as i64;
+            }
+        }
+    }
+    assert!(diff > 60, "the raised park's edge draws a face ({diff} px)");
+    // The face is the land's stone, not the mown lawn: the lawn is green-led,
+    // the wall is not.
+    let (r, g, _b) = (sr / diff, sg / diff, sb / diff);
+    assert!(r > g, "the face is stone, not lawn (r {r} g {g})");
+}
+
+/// B136b (the other half of the B110 bug): `city_slices` divides the screen into
+/// half-tile bands — `half_w()`, 64 px on the zoom tile, not the 32 px of the old
+/// scale, which left the real-scale plots painted in alternate bands.
+#[test]
+fn slices_step_a_half_tile_on_the_screen() {
+    let s = scene(5);
+    let (cx, cy) = centred_tile(&s);
+    let mut o = lot(cx - 2, cy - 2, 6, 6, ObjKind::House, 1);
+    o.stage = render::city::Stage::Finished;
+    let cam = s.camera();
+    let sl = render::scene::city_slices(&cam, &o, 0);
+    let hw = map::iso_consts::half_w();
+    assert_eq!(hw, 32, "the product view's tile is 64 px wide");
+    let inner: Vec<_> = sl.iter().filter(|q| !q.ext && q.x0 != i32::MIN && q.x1 != i32::MAX).collect();
+    assert!(inner.len() >= 4, "a 6x6 lot is painted in bands ({})", inner.len());
+    for q in &inner {
+        // Adjacent bands with the same diagonal merge, so a band is one or more
+        // half tiles wide — never the 32 px of the old scale.
+        assert_eq!((q.x1 - q.x0) % hw, 0, "bands are whole half tiles ({} px)", q.x1 - q.x0);
+        assert!(q.x1 - q.x0 >= hw);
+    }
+    // Continuous: one band ends where the next starts.
+    for w in inner.windows(2) {
+        assert_eq!(w[0].x1, w[1].x0, "the bands tile the lot with no gap or overlap");
+    }
 }

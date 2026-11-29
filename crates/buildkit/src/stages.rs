@@ -90,7 +90,8 @@ fn draw_excavation(w: f32, d: f32, light: &Light, sprite: &mut Sprite, ox: f32, 
     geom::draw_line(sprite, p0_x.round() as i32, p0_y.round() as i32, p1_x.round() as i32, p1_y.round() as i32, yellow_c, 8);
     geom::draw_line(sprite, p1_x.round() as i32, p1_y.round() as i32, p2_x.round() as i32, p2_y.round() as i32, yellow_c, 8);
 
-    // Perimeter orange safety fence
+    // Perimeter orange safety fence (B136b: and a shadow caster for the bake).
+    sprite.fences.push(render::scene::FenceRun { x0: 0.0, y0: d, x1: w, y1: d, h: 7.0, solid: 0.5 });
     for i in 0..6 {
         let px = i as f32 * w / 5.0;
         let (p0_x, p0_y) = project(px, d, 1.0, ox, oy);

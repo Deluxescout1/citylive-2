@@ -1,6 +1,6 @@
 [package]
 name = "present_x11"
-description = "CityLive Iso X11 desktop presentation backend"
+description = "CityLive Iso X11 desktop presentation backend (a thin reader of the main pipeline, B245)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,12 +11,11 @@ name = "citylive-iso-x11"
 path = "src/main.rs"
 
 [dependencies]
-endfx = { path = "../endfx" }
-buildkit = { path = "../buildkit" }
+# B245: the frames, the heads file and the child pipeline. The pipeline itself
+# (sim, render, weather, updates) runs in the `citylive-iso` child.
+present = { path = "../present" }
 render = { path = "../render" }
-map = { path = "../map" }
-sim = { path = "../sim" }
-x11rb = { version = "0.13.2", default-features = false, features = ["allow-unsafe-code", "randr", "shm", "shape", "xfixes"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "shm", "shape", "xfixes", "composite", "damage"] }
 libc = "0.2"
 log = "0.4"
 bytemuck = "1.25"

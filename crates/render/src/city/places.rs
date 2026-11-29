@@ -104,6 +104,14 @@ fn glyph(c: char) -> [&'static str; 5] {
         'F' => ["###", "#..", "##.", "#..", "#.."],
         'U' => ["#.#", "#.#", "#.#", "#.#", "###"],
         'B' => ["##.", "#.#", "##.", "#.#", "##."],
+        'D' => ["##.", "#.#", "#.#", "#.#", "##."],
+        'G' => ["###", "#..", "#.#", "#.#", "###"],
+        'I' => [".#.", ".#.", ".#.", ".#.", ".#."],
+        'R' => ["##.", "#.#", "##.", "#.#", "#.#"],
+        '.' => ["...", "...", "...", "...", ".#."],
+        '$' => [".#.", "###", ".#.", "###", ".#."],
+        '\u{a3}' => ["##.", "#..", "##.", "#..", "###"],
+        '\u{20ac}' => [".##", "#..", "###", "#..", "###"],
         _ => ["...", "...", "...", "...", "..."],
     }
 }
@@ -136,6 +144,8 @@ struct Cx<'a, P: Fn(f32, f32, i32) -> Pt> {
     dl: f32,
     glow: f32,
     hour: f32,
+    snow: f32,
+    season: &'a crate::terrain::SeasonLook,
     built: bool,
     look: &'static crate::biome::Ground,
 }
@@ -203,6 +213,8 @@ pub fn draw<P: Fn(f32, f32, i32) -> Pt>(
     p: &P,
     glow: f32,
     hour: f32,
+    snow: f32,
+    season: &crate::terrain::SeasonLook,
     look: &'static crate::biome::Ground,
 ) {
     let Some(shape) = shape_of(o.kind) else {
@@ -219,6 +231,8 @@ pub fn draw<P: Fn(f32, f32, i32) -> Pt>(
         dl,
         glow,
         hour,
+        snow,
+        season,
         built: o.stage == Stage::Finished,
         look,
     };
@@ -367,7 +381,7 @@ impl<'a, P: Fn(f32, f32, i32) -> Pt> Cx<'a, P> {
     fn tree(&mut self, t: f32, d: f32, v: u8) {
         let (x, y) = self.w(t, d);
         self.key_at_point(x, y);
-        self.o.park_tree_big(self.fb, self.p, x, y, v, self.look);
+        self.o.park_tree_big(self.fb, self.p, x, y, v, self.season, self.snow, self.look);
     }
 
     fn key_at_point(&mut self, x: f32, y: f32) {
@@ -518,9 +532,12 @@ impl<'a, P: Fn(f32, f32, i32) -> Pt> Cx<'a, P> {
     /// arrows in the aisles. `lift` is the deck height they are painted at.
     fn park_lines(&mut self, lift: f32, level: u8, arrows: bool) {
         let (al, dl) = (self.al, self.dl);
-        let rows = cp::bank_rows(dl);
-        let ts = bay_ts(al, 0.2, cp::BAY_PITCH);
-        let step = cp::BAY_PITCH;
+        let is_deck = self.o.kind == ObjKind::CarParkDeck;
+        let pitch = if is_deck { cp::DECK_BAY_PITCH } else { cp::BAY_PITCH };
+        let margin = if is_deck { 0.16 } else { 0.2 };
+        let rows = cp::bank_rows_for(if is_deck { Shape::Deck } else { Shape::Park }, dl);
+        let ts = bay_ts(al, margin, pitch);
+        let step = pitch;
         let (tl, tr) = (0.2f32, al - 0.2);
         let _ = (tl, tr, step);
         let core = if self.o.kind == ObjKind::CarParkDeck { cp::building(Shape::Deck, al, dl) } else { None };
@@ -533,8 +550,8 @@ impl<'a, P: Fn(f32, f32, i32) -> Pt> Cx<'a, P> {
                 }
             }
         }
-        let first = ts.first().copied().unwrap_or(0.4) - cp::BAY_PITCH * 0.5;
-        let last = ts.last().copied().unwrap_or(al - 0.4) + cp::BAY_PITCH * 0.5;
+        let first = ts.first().copied().unwrap_or(0.4) - pitch * 0.5;
+        let last = ts.last().copied().unwrap_or(al - 0.4) + pitch * 0.5;
         for &e in &edges {
             // A bank's long line, broken where the stair core stands.
             let mut t = first;
@@ -548,13 +565,13 @@ impl<'a, P: Fn(f32, f32, i32) -> Pt> Cx<'a, P> {
         }
         for &(d, _) in &rows {
             for (i, &t) in ts.iter().enumerate() {
-                let tt = t - cp::BAY_PITCH * 0.5;
+                let tt = t - pitch * 0.5;
                 if cut(tt, d) {
                     continue;
                 }
                 self.line((tt, d - 0.225), (tt, d + 0.225), lift, LINE);
                 if i == ts.len() - 1 {
-                    self.line((tt + cp::BAY_PITCH, d - 0.225), (tt + cp::BAY_PITCH, d + 0.225), lift, LINE);
+                    self.line((tt + pitch, d - 0.225), (tt + pitch, d + 0.225), lift, LINE);
                 }
             }
         }
@@ -905,24 +922,52 @@ impl<'a, P: Fn(f32, f32, i32) -> Pt> Cx<'a, P> {
         }
     }
 
-    /// The price pylon: a pole and a board of lit prices.
+    /// The price pylon: a pole and a board showing what fuel costs here (B242).
+    /// The numbers are [`fuelprice::current()`] — the real figure for the
+    /// user's own place, shared with the scene, so the board changes when the
+    /// weekly cache does. The grade names and the format (US `3.19` + a raised
+    /// tenth, litres at three decimals) are the country's own; the panel is
+    /// built so the widest of them still fits inside its frame.
     fn price_pylon(&mut self, t: f32, d: f32) {
+        /// The board including its dark frame: 34 px wide, 31 tall.
+        const W: i32 = 34;
+        const H: i32 = 31;
         let (x, y) = self.w(t, d);
         self.key_at_point(x, y);
         let base = self.pt(t, d, 0.0);
-        let top = self.pt(t, d, 20.0);
+        // A real station pylon stands well over the canopy: 30 px of pole, and
+        // the board hangs off its top.
+        let top = self.pt(t, d, 30.0);
         self.fb.line(base, top, STEEL);
         self.fb.line((base.0 + 1.0, base.1), (top.0 + 1.0, top.1), palette::shade(STEEL, 0.7));
-        let (bx, by) = (top.0 as i32 - 7, top.1 as i32 - 18);
-        self.fb.fill_rect(bx - 1, by - 1, 15, 20, rgb(0x2c, 0x30, 0x3a));
-        self.fb.fill_rect(bx, by, 13, 4, FUEL_FASCIA);
-        self.fb.fill_rect(bx, by + 4, 13, 14, BOARD);
-        let ink1 = if self.night() { em(GREEN_LED) } else { rgb(0x58, 0xb4, 0x70) };
-        let ink2 = if self.night() { em(AMBER_LED) } else { rgb(0xc8, 0x98, 0x38) };
-        text(self.fb, bx + 1, by + 5, "189", ink1);
-        text(self.fb, bx + 1, by + 12, "205", ink2);
-        self.fb.put(bx + 4, by + 10, ink1);
-        self.fb.put(bx + 4, by + 17, ink2);
+        let sign = fuelprice::current();
+        let lines = sign.lines();
+        let (bx, by) = (top.0 as i32 - W / 2, top.1 as i32 - H);
+        self.fb.fill_rect(bx - 1, by - 1, W + 2, H + 2, rgb(0x2c, 0x30, 0x3a));
+        self.fb.fill_rect(bx, by, W, 4, FUEL_FASCIA);
+        self.fb.fill_rect(bx, by + 4, W, H - 4, BOARD);
+        // Green for the cheaper grade, amber for the dearer one: the two-colour
+        // board a real sign uses, emissive at night and painted in the day.
+        let price1 = if self.night() { em(GREEN_LED) } else { rgb(0x58, 0xb4, 0x70) };
+        let price2 = if self.night() { em(AMBER_LED) } else { rgb(0xc8, 0x98, 0x38) };
+        let label = if self.night() {
+            em(rgb(0x86, 0x92, 0x9e))
+        } else {
+            rgb(0x9a, 0xa4, 0xb0)
+        };
+        for (i, line) in lines.iter().enumerate() {
+            // One grade per row: its name, then the price two pixels below,
+            // with the tenth digit raised two pixels above the price's own
+            // baseline and a pixel clear of the name — the raised `9` a US
+            // board prints, never another digit of the price.
+            let y0 = by + 6 + i as i32 * 12;
+            let ink = if i == 0 { price1 } else { price2 };
+            text(self.fb, bx + 3, y0, &line.grade, label);
+            let w = text(self.fb, bx + 3, y0 + 7, &line.body, ink);
+            if let Some(sup) = line.sup {
+                text(self.fb, bx + 3 + w - 1, y0 + 5, &sup.to_string(), ink);
+            }
+        }
     }
 
     // --------------------------------------------------------------- charging
@@ -1390,4 +1435,34 @@ fn bay_ts(len: f32, margin: f32, pitch: f32) -> Vec<f32> {
     let n = ((len - 2.0 * margin) / pitch).floor().max(1.0) as i32;
     let step = (len - 2.0 * margin) / n as f32;
     (0..n).map(|i| margin + (i as f32 + 0.5) * step).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every country's board letters, digits and symbol have a face here: a
+    /// glyph without one would paint a blank on the price board, and the sign
+    /// is drawn once per station per static rebuild.
+    #[test]
+    fn every_country_board_is_paintable() {
+        for c in fuelprice::ALL_COUNTRIES {
+            let sign = fuelprice::bundled_sign(c.iso2);
+            assert_eq!(sign.country, c.iso2, "{} has no bundled figure", c.name);
+            for line in sign.lines() {
+                for ch in line.grade.chars().chain(line.body.chars()) {
+                    assert!(
+                        glyph(ch).iter().any(|r| r.contains('#')),
+                        "{}: '{ch}' in '{}' has no face",
+                        c.name,
+                        line.body
+                    );
+                }
+                if let Some(sup) = line.sup {
+                    let d = char::from(b'0' + sup.min(9));
+                    assert!(glyph(d).iter().any(|r| r.contains('#')), "tenth digit {d}");
+                }
+            }
+        }
+    }
 }

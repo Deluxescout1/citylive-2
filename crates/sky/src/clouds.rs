@@ -23,6 +23,12 @@ pub fn tint_with_sun(pal: &Palette, sun_fraction: f32) -> SkyTint {
         glow: pal.window_glow,
         star_alpha: pal.star_alpha,
         sun_x: (sun_fraction * 2.0 - 1.0).clamp(-1.0, 1.0),
+        // B104: the twilight's own light on the clouds: lit from below, gold at
+        // the edges, dark on top.
+        underlit: pal.underlit,
+        under_base: pal.cloud_under,
+        under_edge: pal.cloud_edge,
+        under_top: pal.cloud_top,
     }
 }
 

@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# B211: the IANA tz database, bundled (public domain), for DST and local civil time
+# anywhere on Earth without trusting the host OS zone.
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # Pure-Rust TLS for the `net` feature (B27 item 1): rustls with the RustCrypto
 # provider and a bundled root store, so a static musl build needs **no C
 # compiler** (ureq+ring did: `x86_64-linux-musl-gcc: No such file or directory`).

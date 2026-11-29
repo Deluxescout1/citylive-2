@@ -40,7 +40,7 @@ Options:
   --layer <LAYER>    bottom     = below normal windows, over desktop wallpaper (default)
                      background = on background layer behind desktop wallpaper
   --seed <N>         world and scene seed (default: a fresh random one per world)
-  --ending <KIND>    (developer) stage a world ending: meteor | volcano | flood | kaiju | aliens | ai | redgiant | iceage | moon | decline | smog | sunset
+  --ending <KIND>    (developer) stage a world ending: meteor | volcano | flood | kaiju | aliens | ai | redgiant | iceage | moon | decline | smog | sunset | nuke
   --ending-at <PHASE[:P]> where in it: warning | spectacle | aftermath | morph
   --endings on|off   (developer) off = this world never reaches its ending
                      (a bench fixture: a day-60 city on one land)
@@ -78,6 +78,10 @@ Options:
                      frame per output in D (default
                      $XDG_RUNTIME_DIR/citylive-iso/shm) for the native
                      org.citylive.frames QML item. Wins over --export-frames.
+  --headless FILE    B245: no compositor connection; render the monitors named
+                     in FILE (one `name x y w h scale` per line) into the
+                     --export-shm frames only. The GNOME and X11 presenters
+                     start the wallpaper this way and show those frames
   --export-strips on|off
                      export only the 128-row strips a change touches on top of
                      a full base frame (default on; off = one full frame per
@@ -159,6 +163,11 @@ fn apply_settings(cfg: &mut WallpaperConfig) {
     );
     cfg.lat = place.lat;
     cfg.lon = place.lon;
+    // B197: no cache and no detection yet: the Greenwich fallback keeps UTC's
+    // clock, so a PC in another zone saw night in its afternoon. Use the zone's.
+    if c.location.auto {
+        cfg.lon = present::place_lon(&place);
+    }
     cfg.weather = c.weather_arg();
     cfg.fps = c.fps;
     cfg.layer = match c.layer {
@@ -206,7 +215,7 @@ fn parse_args() -> Result<(WallpaperConfig, PlasmaAction), String> {
                 process::exit(0);
             }
             "-V" | "--version" => {
-                println!("Citylive 2 {}", env!("CARGO_PKG_VERSION"));
+                println!("Citylive 2 {}", update::VERSION);
                 process::exit(0);
             }
             "--scene" => {
@@ -246,7 +255,7 @@ fn parse_args() -> Result<(WallpaperConfig, PlasmaAction), String> {
             "--ending" => {
                 let val = args.next().ok_or("missing value for --ending")?;
                 let kind = sim::ending::Ending::from_name(&val).ok_or_else(|| {
-                    format!("invalid --ending '{val}' (meteor | volcano | flood | kaiju | aliens | ai | redgiant | iceage | moon | decline | smog | sunset)")
+                    format!("invalid --ending '{val}' (meteor | volcano | flood | kaiju | aliens | ai | redgiant | iceage | moon | decline | smog | sunset | nuke)")
                 })?;
                 let at = cfg.ending_test.map(|e| (e.1, e.2)).unwrap_or((sim::ending::Phase::Spectacle, 0.5));
                 cfg.ending_test = Some((kind, at.0, at.1));
@@ -369,7 +378,7 @@ fn parse_args() -> Result<(WallpaperConfig, PlasmaAction), String> {
                 cfg.weather = Some(v);
             }
             #[cfg(windows)]
-            "--export-frames" | "--export-shm" | "--export-strips" | "--force" | "--install-plasma"
+            "--export-frames" | "--export-shm" | "--export-strips" | "--headless" | "--force" | "--install-plasma"
             | "--uninstall-plasma" => {
                 return Err(format!("{arg} is a Linux (KDE Plasma) option and does nothing on Windows"));
             }
@@ -404,6 +413,12 @@ fn parse_args() -> Result<(WallpaperConfig, PlasmaAction), String> {
                     None => plasma::shm_dir(),
                 };
                 cfg.export_shm = Some(dir);
+            }
+            #[cfg(target_os = "linux")]
+            "--headless" => {
+                // B245: the GNOME/X11 readers start the pipeline this way.
+                let v = args.next().ok_or("missing value for --headless (the heads file)")?;
+                cfg.headless_heads = Some(PathBuf::from(v));
             }
             #[cfg(target_os = "linux")]
             "--export-strips" => {
@@ -579,14 +594,44 @@ fn find_world_save(base: &std::path::Path) -> Option<PathBuf> {
     .or_else(|| newest(&dir.join("worlds"), &|f: &str| f.ends_with(".sav")))
 }
 
+/// B239: act on what the updater decided (start the new or old version in
+/// this process's place, or leave to the Windows installer).
+fn act_on_update(a: update::apply::Applied) {
+    match a {
+        update::apply::Applied::Nothing => {}
+        update::apply::Applied::Exit => {
+            println!("update: the installer has taken over; exiting");
+            quit(0);
+        }
+        #[cfg(unix)]
+        update::apply::Applied::Relaunch(exe) => {
+            let e = update::apply::relaunch(&exe);
+            eprintln!("update: could not start {} ({e}); continuing with this one", exe.display());
+        }
+        #[cfg(not(unix))]
+        update::apply::Applied::Relaunch(_) => {}
+    }
+}
+
 fn main() {
+    // B239: `--update-watch <dir>`: the update watchdog, run from the backup of
+    // the previous version while a new one is on trial.
+    {
+        let a: Vec<String> = env::args().skip(1).take(2).collect();
+        if a.first().map(String::as_str) == Some("--update-watch") {
+            let dir = a.get(1).map(PathBuf::from).unwrap_or_else(update::state::default_dir);
+            std::process::exit(update::trial::watch(&dir));
+        }
+    }
+    render::worldscale::init_product();
+    render::boats::warm();
     // B61f: keep the big buffers honest. A shadow bake's 9.7 MB plane is freed
     // when the bake is adopted; left to itself glibc raises its mmap threshold
     // after the first few 10 MB frees and that page range stays in the heap for
     // the life of the process, so RSS keeps every big buffer the wallpaper ever
     // held. Fixed at the default, a freed plane goes back to the kernel and the
     // reading is the footprint, not the high-water mark of the allocator.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
@@ -708,27 +753,15 @@ fn main() {
         }
     }
 
-    // B97: a downloaded update installs here, before anything starts. Only an
-    // installed copy does this (never a build in a source tree), and only while
-    // "check for updates automatically" is on.
+    // B97/B239: before anything starts: a trial in progress (roll back if this
+    // new version is being restarted after a crash), the post-update setup, and
+    // a downloaded update left from before. Only an installed copy updates
+    // itself, and only while "check for updates automatically" is on.
     {
         let (c, _) = present::config::Config::load_or_create(&present::config::config_path());
-        match update::apply::apply_at_start(c.auto_update) {
-            update::apply::Applied::Nothing => {}
-            update::apply::Applied::Exit => {
-                println!("update: the installer has taken over; exiting");
-                quit(0);
-            }
-            #[cfg(unix)]
-            update::apply::Applied::Relaunch(exe) => {
-                let e = update::apply::relaunch(&exe);
-                eprintln!("update: could not start the new version ({e}); continuing with this one");
-            }
-            #[cfg(not(unix))]
-            update::apply::Applied::Relaunch(_) => {}
-        }
+        act_on_update(update::startup(c.auto_update));
     }
-    println!("Citylive 2 {}", env!("CARGO_PKG_VERSION"));
+    println!("Citylive 2 {}", update::VERSION);
 
     if cfg.export_frames.is_some() || cfg.export_shm.is_some() {
         // The plugin draws the pixels inside the containment; a surface on the
@@ -769,11 +802,17 @@ fn main() {
     #[cfg(windows)]
     let result = win::run(cfg);
     #[cfg(target_os = "linux")]
-    let result = run(cfg);
+    let result = match cfg.headless_heads.clone() {
+        Some(heads) => present::headless::run_headless(cfg, &heads),
+        None => run(cfg),
+    };
     if let Err(err) = result {
         eprintln!("Error running citylive-iso wallpaper: {err}");
         process::exit(1);
     }
+    // B239: the loop stopped for an update (the world is saved): install it and
+    // start the new version.
+    act_on_update(update::after_run());
     #[cfg(windows)]
     {
         println!("CityLive stopped normally");

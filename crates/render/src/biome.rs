@@ -936,7 +936,7 @@ impl Pair {
         match self.near {
             None => host,
             Some(n) => {
-                let w = map.blend_at(x, y);
+                let w = self.ground_weight(map, x, y, n);
                 if w <= 0.0 {
                     host
                 } else {
@@ -944,6 +944,23 @@ impl Pair {
                 }
             }
         }
+    }
+
+    /// B138d: how far a *ground* colour is the neighbour's. The raw blend weight
+    /// is a smooth field over a wide band, so half-way into a tundra tongue the
+    /// grass was half green, half snow-blue: a pale mint that reads as
+    /// translucent ground. The weight is steepened around the tongue's own
+    /// threshold, so the ground is the host's or the neighbour's outright and
+    /// only a thin seam between them is a mix (the contour of the field, not a
+    /// tile diamond).
+    #[inline]
+    fn ground_weight(&self, map: &TileMap, x: i32, y: i32, _n: &Ground) -> f32 {
+        let w = map.blend_at(x, y);
+        if w <= 0.0 {
+            return 0.0;
+        }
+        let t = ((w - 0.26) / 0.34).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     /// The look that owns a tile: the neighbour where its tongue of land is
@@ -1034,6 +1051,11 @@ pub fn season_for(b: Biome, s: crate::terrain::SeasonLook) -> crate::terrain::Se
             out.bareness = 0.0;
             out.litter = 0.0;
             out.blossom *= 0.35;
+            out.blossom_early *= 0.35;
+            out.blossom_late *= 0.35;
+            out.petals *= 0.35;
+            out.autumn_late = 0.0;
+            out.bareness_late = 0.0;
             out.grass_dry = (0.55 + 0.45 * s.grass_dry).clamp(0.0, 1.0);
             out.turn = [
                 [0xa8, 0x8a, 0x4a],
@@ -1048,6 +1070,10 @@ pub fn season_for(b: Biome, s: crate::terrain::SeasonLook) -> crate::terrain::Se
             out.bareness = (s.bareness * 1.25).min(1.0);
             out.grass_dry = s.grass_dry * 0.5;
             out.blossom *= 0.5;
+            out.blossom_early *= 0.5;
+            out.blossom_late *= 0.5;
+            out.autumn_late = (s.autumn_late * 1.15).min(1.0);
+            out.bareness_late = (s.bareness_late * 1.25).min(1.0);
             out.litter *= 0.6;
             out.turn = [
                 [0xb8, 0x9a, 0x52],
@@ -1061,6 +1087,10 @@ pub fn season_for(b: Biome, s: crate::terrain::SeasonLook) -> crate::terrain::Se
             out.autumn = 0.0;
             out.bareness = 0.0;
             out.blossom = (s.blossom * 0.8 + s.grass_dry * 0.25).min(1.0);
+            out.blossom_early = out.blossom;
+            out.blossom_late = out.blossom;
+            out.autumn_late = 0.0;
+            out.bareness_late = 0.0;
             out.litter = s.litter * 0.5;
             out.grass_dry = s.grass_dry * 0.25;
             out.turn = [
@@ -1159,7 +1189,7 @@ mod tests {
             for y in 0..map.h {
                 for x in 0..map.w {
                     let w = map.blend_at(x, y);
-                    if w > 0.2 && w < 0.8 {
+                    if w > 0.45 && w < 0.8 {
                         blended += 1;
                         let c = pair.ground(&map, x, y, Kind::Sand, 3);
                         assert_ne!(c, DESERT.sand[3]);
@@ -1168,6 +1198,36 @@ mod tests {
             }
             assert!(blended > 20, "no blended tiles ({blended})");
         }
+    }
+
+    /// B138d: half-way into a neighbour's tongue the ground was the average of
+    /// the two lands (a pale mint for grass against snow). Now it is one land or
+    /// the other, with only a narrow seam between them.
+    #[test]
+    fn ground_is_one_land_or_the_other_not_the_average() {
+        let map = generate_with(11, 120, 120, Some(Biome::Temperate)).expect("120x120 world");
+        let Some(n) = map.neighbour else { return };
+        let pair = Pair::of(&map);
+        let (mut band, mut mid) = (0, 0);
+        for y in 0..map.h {
+            for x in 0..map.w {
+                let w = map.blend_at(x, y);
+                if w <= 0.0 {
+                    continue;
+                }
+                band += 1;
+                let g = pair.ground(&map, x, y, Kind::Grass, 3);
+                let (h, nb) = (look(map.biome).grass[3], look(n).grass[3]);
+                if g != h && g != nb {
+                    mid += 1;
+                }
+            }
+        }
+        assert!(band > 100, "no blend band ({band})");
+        assert!(
+            (mid as f32) < 0.45 * band as f32,
+            "{mid} of {band} blended tiles are a mix of both lands"
+        );
     }
 
     #[test]

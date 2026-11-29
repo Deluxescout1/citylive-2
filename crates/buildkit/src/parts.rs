@@ -184,6 +184,22 @@ pub fn paint_glass_curtain(
     );
 }
 
+/// B240 r2: which office a curtain-wall cell belongs to. An office floor is let
+/// in modules of two to four bays, and a module's lights come on together, so a
+/// lit tower shows bands of light on its floors rather than single tall cells
+/// (or, by chance, a bay lit top to bottom). The runs start at a different bay
+/// on every floor, so the offices of one floor do not line up with the next.
+/// At the old scale every cell stays its own pane.
+pub fn office_of(cell: i32, floor_row: i32, seed: u64) -> i32 {
+    if !render::worldscale::is_real() {
+        return cell;
+    }
+    let h = color::hash_seed(seed ^ 0x0FF1_CE00, floor_row.max(0) as u32);
+    let run = 2 + (h % 3) as i32;
+    let off = ((h >> 8) % run as u32) as i32;
+    (cell + off).div_euclid(run)
+}
+
 /// As [`paint_glass_curtain`], in a design's own glass: `glass` is the pane's
 /// day colour and `glass_hi` the reflective band that catches the sky (B73b's
 /// generator tints the curtain wall per material: blue, green, bronze, grey).
@@ -209,7 +225,18 @@ pub fn paint_glass_curtain_tinted(
     // go out one by one instead of all at dusk.
     let mut panes: Vec<(i32, i32, Vec<(i16, i16)>)> = Vec::new();
     q.paint(sprite, &mut |u, v, x, y| {
-        let is_floor_spandrel = (v % floor_h) < 2; // horizontal floor divider
+        // Horizontal floor divider. B240 r2: at the real scale it is the
+        // spandrel panel a real curtain wall has over each slab (about a third
+        // of the storey), so a lit office is a band of glass on its own floor
+        // and two lit floors one above the other never merge into a slab.
+        // (Only for a real storey: the hand-made catalogue walls pass 7-9 row
+        // floors, where the old 2-row divider stays.)
+        let spandrel_h = if render::worldscale::is_real() && floor_h >= 15 {
+            floor_h * 3 / 10
+        } else {
+            render::worldscale::pick(2, 5).min(floor_h / 3)
+        };
+        let is_floor_spandrel = (v % floor_h) < spandrel_h;
         let is_mullion = (u % bay_w) == 0; // vertical mullion
         let rows = q.rows().max(1);
         let depth = (q.z_top as f32 + (q.z_base as f32 - q.z_top as f32) * (v as f32 / rows as f32)) as u16;
@@ -218,7 +245,11 @@ pub fn paint_glass_curtain_tinted(
             // The frame is metal all evening: it never becomes a lit window.
             let dim = 1.0 - 0.35 * night;
             let mullion_c = if is_floor_spandrel {
-                pal::METAL_STEEL_DARK
+                // B240 r2: the real-scale spandrel is a band of opaque tinted
+                // glass by day (the wall still reads as one sheet of glass) and
+                // the dark slab edge after dusk.
+                let band = if spandrel_h > 5 { color::shade(glass, 0.62) } else { pal::METAL_STEEL_DARK };
+                color::mix(band, pal::METAL_STEEL_DARK, (night * 1.4).clamp(0.0, 1.0))
             } else {
                 color::shade(pal::METAL_STEEL_DARK, 1.15)
             };
@@ -232,8 +263,8 @@ pub fn paint_glass_curtain_tinted(
         let is_pane_reveal = (u % bay_w == 1) || (v % floor_h == 2);
         let _ = is_pane_reveal;
 
-        let pane_x = u / bay_w;
         let pane_y = v / floor_h;
+        let pane_x = office_of(u / bay_w, pane_y, seed);
         // Remember the pane's glass pixels (the light is switched on later).
         match panes.iter_mut().find(|p| p.0 == pane_x && p.1 == pane_y) {
             Some(p) => p.2.push((x as i16, y as i16)),
@@ -253,18 +284,35 @@ pub fn paint_glass_curtain_tinted(
         // A dusk sky reflects warm and dark rather than blue and bright.
         let dusk_c = color::mix(glass_c, rgb(0xc8, 0x92, 0x76), 0.45);
         let glass_c = color::mix(glass_c, dusk_c, (night * 1.6).clamp(0.0, 1.0));
-        let glass_c = color::mix(glass_c, color::WIN_OFF_NIGHT, (night * night * 0.55).clamp(0.0, 1.0));
+        let glass_c = color::mix(glass_c, color::WIN_OFF_NIGHT, (night * night * 0.9).clamp(0.0, 1.0));
         let reveal_factor = if is_pane_reveal { 0.78 } else { 1.0 };
         let grad = vert_grad * bot_ao * reveal_factor;
-        Some((color::surf(color::shade(glass_c, grad), light, side_shading), depth))
+        let out = color::surf(color::shade(glass_c, grad), light, side_shading);
+        // B205: sunset flare — this face mirrors the low sun into the camera.
+        // The upper floors catch it first (the street canyon shades the low
+        // ones), the cloud bands carry a hotter streak, and it is a light, not
+        // a material: added over the lit glass.
+        let flare = light.flare.clamp(0.0, 1.0);
+        let left = side_shading > 0.89;
+        if flare > 0.0 && light.flare_side != 0.0 && (light.flare_side < 0.0) == left {
+            let up = (1.15 - 0.85 * v_rel).clamp(0.25, 1.0);
+            let streak = if cloud_band { 1.0 } else { 0.72 };
+            let a = (flare * up * streak * 0.85).min(0.92);
+            let hot = color::mix(rgb(0xff, 0xb8, 0x5a), rgb(0xff, 0xf2, 0xc8), up * streak - 0.3);
+            return Some((color::mix(out, hot, a), depth));
+        }
+        Some((out, depth))
     });
-    // One switchable pane per glass cell of the curtain wall.
+    // One switchable pane per office: at the old scale a glass cell, at the real
+    // scale a run of 2-4 cells on one floor (see `office_of`).
+    let floors = (q.rows().max(1) / floor_h.max(1)).max(1);
     for (px, py, px_list) in panes {
         let hash = color::hash_seed(seed, (px * 79 + py * 113) as u32);
-        sprite.win.push(crate::types::WinPane {
-            px: px_list,
-            warm: (hash % 3) != 0,
-        });
+        // B240: pane rows count down from the top; the renderer's light slots
+        // count storeys up from the street.
+        let from_bottom = (floors - 1 - py).clamp(0, floors - 1);
+        sprite.pane_floor = (from_bottom.min(254) as u8, floors.min(254) as u8);
+        sprite.push_pane(px_list, (hash % 3) != 0, true);
     }
 }
 
@@ -449,7 +497,7 @@ pub fn draw_window(
         });
     }
     if !pane_px.is_empty() {
-        sprite.win.push(crate::types::WinPane { px: pane_px, warm });
+        sprite.push_pane(pane_px, warm, false);
     }
 
     // Projecting stone sill with highlight and drop shadow
@@ -523,6 +571,23 @@ pub fn draw_storefront(
     });
 }
 
+/// B103/D97: an entrance has to fit a person. A grown-up is 18 px tall, so a
+/// door is at least this many pixels high (with a hand's room over a hat) and
+/// wide enough for a person with arms, wherever the style asked for less.
+pub const DOOR_MIN_H: i32 = 21;
+pub const DOOR_MIN_W: i32 = 9;
+
+/// Grow a door to fit a person, keeping its bottom edge and its centre line.
+/// `vpx` is the door's top in the wall quad's own rows (the bottom is `vpx +
+/// h`), so growing it moves the top up, never below the sill, and never closer
+/// than two rows to the top of the wall.
+pub fn fit_door(upx: i32, vpx: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let bottom = vpx + h;
+    let nh = DOOR_MIN_H.min(bottom - 2).max(h);
+    let nw = w.max(DOOR_MIN_W);
+    (upx - (nw - w) / 2, bottom - nh, nw, nh)
+}
+
 /// Entrance door (wood paneled or commercial glass).
 pub fn draw_door(
     q: &Quad,
@@ -536,6 +601,7 @@ pub fn draw_door(
     frame_c: Color,
     base_z: i32,
 ) {
+    let (upx, vpx, w, h) = fit_door(upx, vpx, w, h);
     let rows = q.rows() as f32;
     let dq = q.sub_px(upx, vpx, upx + w, vpx + h, rows);
     let surf_frame = color::surf(frame_c, light, 1.0);
@@ -582,7 +648,7 @@ pub fn roof_gable(
     let my = (y0 + y1) / 2.0;
     sprite.roof = Some(render::scene::RoofInfo { x0, y0, x1, y1, eave: z_base as f32, ridge: (z_base + rise) as f32, form: 1 });
     // B76 r3: the slopes hold snow by their own pitch, the ridge keeps its line.
-    let st = render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * 32.0);
+    let st = render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * crate::geom::hw());
     sprite.on_surface(st);
     // Left roof slope (faces front-left, catches sun)
     let slope_l = [
@@ -633,7 +699,7 @@ pub fn roof_hip_tile(
     sprite.roof = Some(render::scene::RoofInfo { x0, y0, x1, y1, eave: z_base as f32, ridge: (z_base + rise) as f32, form: 2 });
     let dx = (x1 - x0) * 0.25;
     let _dy = (y1 - y0) * 0.25;
-    let st = render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * 32.0);
+    let st = render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * crate::geom::hw());
     sprite.on_surface(st);
 
     // Ridge endpoints
@@ -690,7 +756,7 @@ pub fn roof_mansard(
     let z_deck = z_base + mansard_h;
     sprite.roof = Some(render::scene::RoofInfo { x0, y0, x1, y1, eave: z_base as f32, ridge: z_deck as f32, form: 3 });
     // A mansard's lower faces are steep: they keep only a thin, broken load.
-    sprite.on_surface(if mansard_h * 2 > (x1 - x0).max(y1 - y0) as i32 * 32 / 2 {
+    sprite.on_surface(if mansard_h * 2 > (x1 - x0).max(y1 - y0) as i32 * crate::geom::hw() as i32 / 2 {
         render::snow::SLOPE_STEEP
     } else {
         render::snow::SLOPE_MEDIUM
@@ -741,24 +807,33 @@ pub fn roof_mansard(
     geom::draw_line(sprite, d0.0.round() as i32, d0.1.round() as i32 - 1, d1.0.round() as i32, d1.1.round() as i32 - 1, crest_c, z_deck as u16);
     sprite.on_surface(render::snow::NONE);
 
-    // Stone dormer window with pediment set into the right mansard slope
+    // Flush Mansard dormer set inside the right mansard slope with roof-matched cap.
     let dormer_y = (y0 + y1) / 2.0;
+    let dz0 = z_base + 2;
+    let dz1 = (z_base + mansard_h - 3).max(dz0 + 4);
+    let dx0 = x1 - 0.17;
+    let dx1 = x1 - 0.01;
+    let cheek = color::mix(slate_color, pal::STONE_LIMESTONE, 0.34);
     sprite.on_surface(render::snow::NONE);
-    let (dw_lf, dw_rf) = box_faces(x1 - 0.20, dormer_y - 0.15, x1 + 0.05, dormer_y + 0.15, z_base + 3, z_base + mansard_h - 2, ox, oy);
-    dw_lf.fill(sprite, color::surf(pal::STONE_LIMESTONE, light, FACE_L));
-    dw_rf.fill(sprite, color::surf(pal::STONE_LIMESTONE, light, FACE_R));
+    let (dw_lf, dw_rf) = box_faces(dx0, dormer_y - 0.11, dx1, dormer_y + 0.11, dz0, dz1, ox, oy);
+    dw_lf.fill(sprite, color::surf(cheek, light, FACE_L));
+    dw_rf.fill(sprite, color::surf(color::shade(cheek, 0.85), light, FACE_R));
     let wo = WinOpts {
-        w: 5,
-        h: 7,
-        frame: pal::TRIM_WHITE,
+        w: 4,
+        h: 5,
+        frame: pal::TRIM_CREAM,
         sill: true,
-        lintel: true,
+        lintel: false,
         shutters: false,
         shutter_c: pal::SHUTTER_BLACK,
-        seed: 42,
+        seed: (x0.to_bits() as u64) ^ (y1.to_bits() as u64) ^ 42,
         lit_p: 0.70,
     };
-    draw_window(&dw_rf, sprite, light, 2, 2, wo, z_base + mansard_h - 2);
+    draw_window(&dw_rf, sprite, light, 1, 1, wo, dz1);
+    let dw_top = box_top(dx0 - 0.01, dormer_y - 0.12, dx1 + 0.01, dormer_y + 0.12, dz1, ox, oy);
+    sprite.on_surface(render::snow::SLOPE_MEDIUM);
+    dw_top.fill(sprite, color::surf(color::shade(slate_color, 0.90), light, FACE_TOP));
+    sprite.on_surface(render::snow::NONE);
 }
 
 /// Draw a triangular gable end wall with sealed seam to avoid rasterizer subpixel gaps.
@@ -1018,7 +1093,145 @@ pub fn elevator_penthouse(
     sprite.on_surface(render::snow::NONE);
 }
 
-/// Seed-driven varied rooftop elements: HVAC chillers, wooden water tank, rooftop garden, solar panels, or elevator penthouse.
+/// Seed-driven varied rooftop elements, keeping every item cleanly inside `(0..w, 0..d)` and `<= max_h`.
+pub fn draw_seed_rooftop_elements_capped(
+    sprite: &mut Sprite,
+    light: &Light,
+    w: f32,
+    d: f32,
+    z_top: i32,
+    max_h: i32,
+    seed: u64,
+    ox: f32,
+    oy: f32,
+) {
+    let cap = max_h.max(2);
+    let pick = (seed % 7) as u32;
+    let shift = ((seed >> 4) % 3) as f32 * 0.04;
+    let inset_w = (w * 0.24).max(0.18).min(w * 0.34);
+    let inset_d = (d * 0.24).max(0.18).min(d * 0.34);
+    match pick {
+        0 => {
+            // Staggered rooftop chillers / equipment penthouses scaled to roof footprint
+            let h = cap.min(7);
+            elevator_penthouse(sprite, light, w * (0.22 + shift), d * 0.26, inset_w, inset_d, z_top, h, ox, oy);
+            elevator_penthouse(sprite, light, w * (0.52 - shift), d * 0.48, inset_w * 0.85, inset_d * 0.85, z_top, (h - 1).max(2), ox, oy);
+        }
+        1 => {
+            // Timber/painted water tank on 4 steel legs (never floating)
+            let (cx, cy) = (w * (0.34 + shift), d * 0.32);
+            let tw = (w * 0.26).min(0.32);
+            let td = (d * 0.26).min(0.32);
+            let leg_h = (cap / 3).clamp(1, 3);
+            let tank_h = (cap - leg_h).max(2);
+            let leg_c = color::surf(pal::METAL_STEEL_DARK, light, FACE_L);
+            for &(lx, ly) in &[(cx, cy), (cx + tw, cy), (cx, cy + td), (cx + tw, cy + td)] {
+                let (ax, ay) = project(lx, ly, z_top as f32, ox, oy);
+                let (bx, by) = project(lx, ly, (z_top + leg_h) as f32, ox, oy);
+                geom::draw_line(sprite, ax.round() as i32, ay.round() as i32, bx.round() as i32, by.round() as i32, leg_c, (z_top + leg_h) as u16);
+            }
+            sprite.on_surface(render::snow::EQUIP_SIDE);
+            let (w_lf, w_rf) = box_faces(cx, cy, cx + tw, cy + td, z_top + leg_h, z_top + leg_h + tank_h, ox, oy);
+            w_lf.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_L));
+            w_rf.fill(sprite, color::surf(color::shade(pal::ROOF_CEDAR_SHAKE, 0.82), light, FACE_R));
+            let w_top = box_top(cx, cy, cx + tw, cy + td, z_top + leg_h + tank_h, ox, oy);
+            sprite.on_surface(render::snow::EQUIP_TOP);
+            w_top.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_TOP));
+        }
+        2 => {
+            // Framed rooftop planter deck
+            let h = cap.min(3);
+            sprite.on_surface(render::snow::EQUIP_SIDE);
+            let (p_lf, p_rf) = box_faces(w * 0.22, d * 0.24, w * 0.76, d * 0.74, z_top, z_top + h, ox, oy);
+            p_lf.fill(sprite, color::surf(pal::BRICK_BUFF, light, FACE_L));
+            p_rf.fill(sprite, color::surf(color::shade(pal::BRICK_BUFF, 0.85), light, FACE_R));
+            let deck = box_top(w * 0.22, d * 0.24, w * 0.76, d * 0.74, z_top + h, ox, oy);
+            sprite.on_surface(render::snow::FLAT);
+            deck.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_TOP));
+            let bed = box_top(w * 0.30, d * 0.32, w * 0.56, d * 0.64, z_top + h + 1, ox, oy);
+            sprite.on_surface(render::snow::FOLIAGE);
+            bed.fill(sprite, color::surf(pal::FOLIAGE_GREEN, light, FACE_TOP));
+        }
+        3 => {
+            // Asymmetric rooftop solar array (varied cluster layout and PV tone by seed,
+            // never an identical twin-panel pair).
+            let h = cap.min(3);
+            let pv_tones = [
+                rgb(0x22, 0x3c, 0x6e),
+                rgb(0x1e, 0x26, 0x38),
+                rgb(0x28, 0x38, 0x56),
+                rgb(0x1c, 0x42, 0x46),
+                rgb(0x20, 0x32, 0x5e),
+            ];
+            let pv_c = pv_tones[((seed >> 6) as usize) % pv_tones.len()];
+            let layout = (seed >> 3) % 4;
+            let cols = 3;
+            let rows = 2;
+            let cell_w = w * 0.16;
+            let cell_d = d * 0.20;
+            let ox0 = w * (0.20 + shift * 0.6);
+            let oy0 = d * (0.22 + shift * 0.6);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let draw = match layout {
+                        0 => r == 0 || c >= 1,                 // L-cluster
+                        1 => (r + c) % 2 == 0,                 // diagonal stagger
+                        2 => r == 0 || c == 0,                 // reverse L
+                        _ => !(r == 1 && c == 1),              // horseshoe cluster
+                    };
+                    if !draw {
+                        continue;
+                    }
+                    let fx0 = ox0 + c as f32 * (cell_w * 1.12);
+                    let fy0 = oy0 + r as f32 * (cell_d * 1.12);
+                    let fx1 = (fx0 + cell_w).min(w * 0.80);
+                    let fy1 = (fy0 + cell_d).min(d * 0.76);
+                    if fx1 - fx0 < 0.07 || fy1 - fy0 < 0.07 {
+                        continue;
+                    }
+                    sprite.on_surface(render::snow::EQUIP_SIDE);
+                    let (s_lf, s_rf) = box_faces(fx0, fy0, fx1, fy1, z_top, z_top + h, ox, oy);
+                    s_lf.fill(sprite, color::surf(rgb(0x28, 0x36, 0x48), light, FACE_L));
+                    s_rf.fill(sprite, color::surf(rgb(0x28, 0x36, 0x48), light, FACE_R));
+                    let s_top = box_top(fx0, fy0, fx1, fy1, z_top + h, ox, oy);
+                    sprite.on_surface(render::snow::SLOPE_STEEP);
+                    s_top.fill(sprite, color::surf(pv_c, light, FACE_TOP));
+                }
+            }
+        }
+        4 => {
+            // Glazed roof monitor skylight (warm at night)
+            let h = cap.min(5);
+            let (sx0, sy0, sx1, sy1) = (w * 0.28, d * 0.32, w * 0.70, d * 0.58);
+            sprite.on_surface(render::snow::EQUIP_SIDE);
+            let (slf, srf) = box_faces(sx0, sy0, sx1, sy1, z_top, z_top + h, ox, oy);
+            slf.fill(sprite, color::surf(pal::METAL_STEEL_DARK, light, FACE_L));
+            srf.fill(sprite, color::surf(pal::METAL_STEEL_DARK, light, FACE_R));
+            let s_top = box_top(sx0, sy0, sx1, sy1, z_top + h, ox, oy);
+            let glass = if light.is_night { emissive(color::WIN_WARM) } else { color::surf(pal::GLASS_BLUE_SKY, light, FACE_TOP) };
+            sprite.on_surface(render::snow::SLOPE_STEEP);
+            s_top.fill(sprite, glass);
+        }
+        5 => {
+            // Compact louvered chiller + stair bulkhead
+            let h1 = cap.min(6);
+            let h2 = cap.min(5);
+            elevator_penthouse(sprite, light, w * (0.26 + shift), d * 0.32, inset_w, inset_d, z_top, h1, ox, oy);
+            elevator_penthouse(sprite, light, w * 0.56, d * 0.30, inset_w * 0.75, inset_d * 0.75, z_top, h2, ox, oy);
+        }
+        _ => {
+            // Stair bulkhead + communications mast
+            let h = cap.min(7);
+            let mh = cap.max(3);
+            elevator_penthouse(sprite, light, w * (0.24 + shift), d * 0.34, inset_w * 1.1, inset_d, z_top, h, ox, oy);
+            sprite.on_surface(render::snow::NONE);
+            spire_needle(sprite, light, w * 0.68, d * 0.45, z_top, mh, ox, oy);
+        }
+    }
+    sprite.on_surface(render::snow::NONE);
+}
+
+/// Seed-driven varied rooftop elements for fixed catalogue buildings.
 pub fn draw_seed_rooftop_elements(
     sprite: &mut Sprite,
     light: &Light,
@@ -1029,54 +1242,7 @@ pub fn draw_seed_rooftop_elements(
     ox: f32,
     oy: f32,
 ) {
-    let pick = (seed % 5) as u32;
-    match pick {
-        0 => {
-            // Rooftop HVAC units
-            rooftop_hvac(sprite, light, w * 0.25, d * 0.30, z_top, ox, oy);
-            rooftop_hvac(sprite, light, w * 0.65, d * 0.30, z_top, ox, oy);
-        }
-        1 => {
-            // Wooden water tank on timber/steel trestle
-            let (cx, cy) = (w * 0.45, d * 0.35);
-            sprite.on_surface(render::snow::EQUIP_SIDE);
-            let (w_lf, w_rf) = box_faces(cx, cy, cx + 0.38, cy + 0.38, z_top + 4, z_top + 16, ox, oy);
-            w_lf.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_L));
-            w_rf.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_R));
-            let w_top = box_top(cx, cy, cx + 0.38, cy + 0.38, z_top + 16, ox, oy);
-            sprite.on_surface(render::snow::EQUIP_TOP);
-            w_top.fill(sprite, color::surf(pal::ROOF_CEDAR_SHAKE, light, FACE_TOP));
-        }
-        2 => {
-            // Landscaped rooftop garden with planter
-            sprite.on_surface(render::snow::EQUIP_SIDE);
-            let (p_lf, p_rf) = box_faces(w * 0.2, d * 0.2, w * 0.8, d * 0.8, z_top, z_top + 3, ox, oy);
-            p_lf.fill(sprite, color::surf(pal::CONCRETE_GREY, light, FACE_L));
-            p_rf.fill(sprite, color::surf(pal::CONCRETE_GREY, light, FACE_R));
-            let p_top = box_top(w * 0.2, d * 0.2, w * 0.8, d * 0.8, z_top + 3, ox, oy);
-            sprite.on_surface(render::snow::FOLIAGE);
-            p_top.fill(sprite, color::surf(pal::FOLIAGE_GREEN, light, FACE_TOP));
-        }
-        3 => {
-            // Solar photovoltaic panel array
-            sprite.on_surface(render::snow::EQUIP_SIDE);
-            let (s_lf, s_rf) = box_faces(w * 0.2, d * 0.2, w * 0.8, d * 0.7, z_top + 1, z_top + 5, ox, oy);
-            s_lf.fill(sprite, color::surf(rgb(0x18, 0x2e, 0x58), light, FACE_L));
-            s_rf.fill(sprite, color::surf(rgb(0x18, 0x2e, 0x58), light, FACE_R));
-            let s_top = box_top(w * 0.2, d * 0.2, w * 0.8, d * 0.7, z_top + 5, ox, oy);
-            // B76 r3: solar panels are dark and steep — they clear themselves, so
-            // they keep a dusting rather than a slab.
-            sprite.on_surface(render::snow::SLOPE_STEEP);
-            s_top.fill(sprite, color::surf(rgb(0x28, 0x48, 0x88), light, FACE_TOP));
-        }
-        _ => {
-            // Elevator penthouse + satellite antenna
-            elevator_penthouse(sprite, light, w * 0.25, d * 0.35, 0.45, 0.40, z_top, 8, ox, oy);
-            sprite.on_surface(render::snow::NONE);
-            spire_needle(sprite, light, w * 0.75, d * 0.45, z_top, 12, ox, oy);
-        }
-    }
-    sprite.on_surface(render::snow::NONE);
+    draw_seed_rooftop_elements_capped(sprite, light, w, d, z_top, 16, seed, ox, oy);
 }
 
 /// Spire needle mast with aircraft warning beacon.
@@ -1256,6 +1422,7 @@ pub fn draw_arch_door(
     frame_c: Color,
     base_z: i32,
 ) {
+    let (upx, vpx, w, h) = fit_door(upx, vpx, w, h);
     let rows = q.rows() as f32;
     let dq = q.sub_px(upx, vpx, upx + w, vpx + h, rows);
     let frame = color::surf(frame_c, light, 1.0);
@@ -1356,7 +1523,7 @@ pub fn roof_thatch(
     let (a, b, c, d) = (x0 - e, y0 - e, x1 + e, y1 + e);
     let apex = project(mx, my, (z + rise) as f32, ox, oy);
     let p = |x: f32, y: f32| project(x, y, z as f32, ox, oy);
-    sprite.on_surface(render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * 32.0));
+    sprite.on_surface(render::snow::slope_tag(rise as f32, 0.5 * (x1 - x0).min(y1 - y0).max(0.2) * crate::geom::hw()));
     let slopes = [
         ([p(a, b), p(c, b), apex], 1.06),
         ([p(c, b), p(c, d), apex], 0.82),
@@ -1555,6 +1722,8 @@ mod tests {
 
     fn tower() -> BuildingSpec {
         BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: Some(BuildingType::TowerGlassCurtainWall),
             function: BuildingFunction::Tower,
             landmark_kind: None,
@@ -1567,6 +1736,8 @@ mod tests {
             seed: 0x51ee_7,
             variant: 0,
             biome: BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         }
     }
 

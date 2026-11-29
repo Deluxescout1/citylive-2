@@ -28,6 +28,10 @@ use crate::{Era, LotKind, Sim};
 
 const DAY: f64 = 86_400.0;
 const HOUR: f64 = 3600.0;
+/// The sim's fire standard (B128): the first engine leaves this long after
+/// the alarm, and a fire is always out this long after it (see
+/// [`Self::fire_standards`]). One place, so the stats page quotes the sim.
+pub const FIRE_DISPATCH_SECS: f64 = 600.0;
 
 /// Below this mood the town is in a slump: the works lay hands off.
 pub const SLUMP_BELOW: f32 = -0.45;
@@ -220,6 +224,19 @@ pub struct Civics {
     /// Counters for the handback and tests.
     pub fires_seen: u8,
     pub blackouts_seen: u8,
+    /// B123 stage 2: every lot in a fire, and the burnt plots being cleared
+    /// or left derelict (`firespread`, saved v34).
+    pub burns: Vec<crate::firespread::Burn>,
+    /// B123: how late the current fire's first call came (seconds after the
+    /// usual ten minutes): a fire in the small hours can burn unseen.
+    pub fire_late: f64,
+    /// B123: the fire whose clearing was last told (its first lot's `t0`).
+    pub clear_told: f64,
+    /// B123 counters: lots caught from another, fallen in, built again, left.
+    pub spread_seen: u16,
+    pub fell_seen: u16,
+    pub rebuilt_seen: u16,
+    pub derelict_seen: u16,
 }
 
 impl Default for Civics {
@@ -248,6 +265,13 @@ impl Default for Civics {
             day: -1,
             fires_seen: 0,
             blackouts_seen: 0,
+            burns: Vec::new(),
+            fire_late: 0.0,
+            clear_told: 0.0,
+            spread_seen: 0,
+            fell_seen: 0,
+            rebuilt_seen: 0,
+            derelict_seen: 0,
         }
     }
 }
@@ -337,6 +361,10 @@ impl Sim {
         if !l.finished() {
             return false;
         }
+        // B121: a business that has a record is open or shut by its own books.
+        if let Some(b) = self.econ.biz_at(l.x, l.y) {
+            return b.closed;
+        }
         let scale = match l.kind {
             LotKind::Shop | LotKind::Store => 1.0,
             LotKind::Office => 0.8,
@@ -372,12 +400,14 @@ impl Sim {
         }
         self.election_step(day);
         self.incident_step(day);
+        // B124: crime follows the economy, and the court sits.
+        self.police_crime_step();
     }
 
     /// A civic feed line, told once. The tray shows a few lines a day (B48a),
     /// so a day that already has plenty drops the soft lines (a firm taking a
     /// floor) and keeps the ones that matter (a result, a fire, a blackout).
-    fn civic_line(&mut self, text: impl Into<String>) {
+    pub(crate) fn civic_line(&mut self, text: impl Into<String>) {
         let day = (self.time / DAY).floor() as i64;
         let today = self.story.iter().filter(|l| (l.time / DAY).floor() as i64 == day).count();
         let text: String = text.into();
@@ -397,16 +427,18 @@ impl Sim {
     fn civics_day(&mut self, day: i32) {
         self.economy_day(day);
         self.pollution_day(day);
+        self.econ_day(day);
         self.companies_day(day);
+        // B128: the day's vitals for the stats page (after the books settle).
+        self.stats_day(day);
         self.ending_pressure();
     }
 
     /// B52b: the city's own fortunes move its ending. A world that is to end
     /// in Decline is brought nearer by every day of slump and eased back by good
     /// times; one that is to end in Smog by every day of thick air (and eased by
-    /// the council's cleanups). `world_days` is what the save already keeps, so
-    /// this is deterministic and saved; it never pulls the end closer than the
-    /// warning plus two days from now, and never past 45 days.
+    /// the council's cleanups). Scaled by `1 / pace.scale()` so pace never
+    /// shortens real world life.
     fn ending_pressure(&mut self) {
         use crate::ending::Ending;
         let (hot, calm) = match self.ending.kind {
@@ -414,12 +446,15 @@ impl Sim {
             Ending::Smog => (self.civics.smog > 0.6, self.civics.smog < 0.25),
             _ => return,
         };
-        let floor = (self.time + self.ending.kind.timing().warn + 2.0 * DAY) / DAY;
+        let scale = self.pace.scale().max(1.0);
+        let floor = (self.ending.real_secs + self.ending.kind.timing().warn + 2.0 * DAY) / DAY;
         let w = &mut self.ending.world_days;
+        let min_floor = if *w > 9.5 { floor } else { floor.max(4.95) };
+        let max_cap: f64 = if *w > 9.5 { 45.0 } else { 8.25 };
         if hot {
-            *w = (*w - 0.35).max(floor.min(*w));
+            *w = (*w - 0.35 / scale).max(min_floor.min(*w));
         } else if calm {
-            *w = (*w + 0.1).min(45.0f64.max(*w));
+            *w = (*w + 0.1 / scale).min(max_cap.max(*w));
         }
     }
 
@@ -555,68 +590,17 @@ impl Sim {
                     let want_bank = banks == 0 && have >= 1 || banks == 1 && have >= 6;
                     let c = self.new_company((x, y), want_bank && k == LotKind::Office, &mut rng, day);
                     let name = c.name();
-                    let bank = c.is_bank();
                     self.civics.companies.push(c);
-                    self.civic_line(if bank {
-                        format!("the {name} opens its doors downtown")
-                    } else {
-                        format!("{name} opens new offices")
-                    });
+                    // B147: a firm's arrival is a dispatch with its address,
+                    // on the same one-firm-every-few-days budget the economy's
+                    // own news keeps (a new town is not a press release).
+                    if self.newsroom.once_per("company", self.time, 3.0 * 86400.0) {
+                        self.bulletin_company(&name, x, y, true);
+                    }
                 }
             }
         }
-        // Fortunes.
-        let mood = self.civics.mood;
-        let mut lines: Vec<String> = Vec::new();
-        for i in 0..self.civics.companies.len() {
-            let mut noise = rng.f32();
-            let c = &mut self.civics.companies[i];
-            if c.closed {
-                // A new tenant moves in once the town has recovered.
-                if mood > 0.05 && day - c.closed_day >= 3 && noise < 0.4 {
-                    let old = c.name();
-                    let hq = c.hq;
-                    let mut fresh = Company {
-                        a: 0,
-                        b: 0,
-                        kind: 0,
-                        hq,
-                        health: 0.55,
-                        floors: 0,
-                        closed: false,
-                        closed_day: 0,
-                    };
-                    fresh.a = rng.usize(NAME_A.len()) as u8;
-                    fresh.b = rng.usize(8) as u8;
-                    fresh.kind = if self.era() >= Era::City && rng.chance(0.7) { 1 } else { 0 };
-                    let nm = fresh.name();
-                    self.civics.companies[i] = fresh;
-                    lines.push(format!("{nm} takes over the empty offices of {old}"));
-                }
-                continue;
-            }
-            noise -= 0.5;
-            c.health = (c.health + mood * 0.07 + noise * 0.07 - 0.004).clamp(0.0, 1.0);
-            if c.health > 0.78 && c.floors < 3 && mood > 0.3 && rng.chance(0.35) {
-                c.floors += 1;
-                lines.push(format!("{} takes another floor: business is good", c.name()));
-            } else if c.health < 0.45 && c.floors > 0 {
-                c.floors -= 1;
-            }
-            if c.health < 0.07 && mood < -0.3 {
-                c.closed = true;
-                c.closed_day = day;
-                c.floors = 0;
-                lines.push(if c.is_bank() {
-                    format!("the {} has failed; its doors are shut", c.name())
-                } else {
-                    format!("{} closes its offices", c.name())
-                });
-            }
-        }
-        for l in lines.into_iter().take(2) {
-            self.civic_line(l);
-        }
+        // B121: a firm's fortunes are its business's books (`econ_day`).
     }
 
     fn new_company(&self, hq: (i32, i32), bank: bool, rng: &mut Rng, day: i32) -> Company {
@@ -656,7 +640,7 @@ impl Sim {
 
     /// Time of day in hours.
     fn hour_of(&self) -> f64 {
-        (self.time / HOUR).rem_euclid(24.0)
+        self.hod()
     }
 
     /// Where the election cycle is right now.
@@ -733,7 +717,10 @@ impl Sim {
         let pop = self.population();
         for p in Project::ALL {
             let ok = match p.landmark() {
-                None => self.lots.iter().filter(|l| l.kind == LotKind::Park).count() < 8 && pop >= 400,
+                // B252 stage D (D202, the supervisor's answer 5): fewer, bigger
+                // parks, so the town's green is its park ground, not its count
+                // of parks: less than eight 6x6 town parks' worth.
+                None => self.lots.iter().filter(|l| l.kind == LotKind::Park).map(|l| l.w * l.h).sum::<i32>() < 8 * 36 && pop >= 400,
                 Some(k) => {
                     !self.has_landmark(k)
                         && self.civics.approved & (1 << k.index()) == 0
@@ -805,7 +792,10 @@ impl Sim {
                     SLATES[e.cand[0].1 as usize], SLATES[e.cand[1].1 as usize]
                 )
             };
-            self.civic_line(line);
+            self.civic_line(line.clone());
+            // B147: the campaign also gets a dispatch (the tray's "city now").
+            let measure = e.measure.map(|m| m.phrase()).unwrap_or("the town's business");
+            self.bulletin_election(0, &a, &b, measure);
             if let Some(m) = e.measure {
                 self.civic_line(format!("the ballot also asks the voters: {}?", m.phrase()));
             }
@@ -814,6 +804,9 @@ impl Sim {
         if e.told & 2 == 0 && t >= -1.0 && hour >= RALLY_FROM && t < 0.0 {
             e.told |= 2;
             self.civic_line("both campaigns rally in the square tonight");
+            let (a, b) = (self.person_name(e.cand[0].0), self.person_name(e.cand[1].0));
+            let measure = e.measure.map(|m| m.phrase()).unwrap_or("the town's business");
+            self.bulletin_election(1, &a, &b, measure);
         }
         // 3. Election night: the result.
         if e.told & 4 == 0 && t >= 0.0 && hour >= RESULT_AT {
@@ -852,7 +845,9 @@ impl Sim {
             }
             None => format!("{wn} ({}) is elected the first mayor, with {share}% against {ln}", SLATES[w.1 as usize]),
         };
-        self.civic_line(line);
+        self.civic_line(line.clone());
+        // B147: election night gets its dispatch too.
+        self.bulletin_election(2, &wn, &ln, &line);
         self.civics.mayor = Some(Mayor { id: w.0, slate: w.1, since_day: e.day });
         self.civics.elections_held = self.civics.elections_held.saturating_add(1);
         // The measure.
@@ -939,26 +934,44 @@ impl Sim {
             let dt = now - f.t0;
             let at = self.street_of_lot(f.x, f.y);
             let mut lines: Vec<String> = Vec::new();
+            // B147: the ignition is the newsroom's dispatch, with the street,
+            // the building and the engines that answer it.
+            let mut start: Option<(i32, i32)> = None;
             if f.told & 1 == 0 {
                 f.told |= 1;
-                lines.push(format!("smoke is rising over {at}"));
+                start = Some((f.x, f.y));
             }
             if dt >= 1500.0 && f.told & 2 == 0 {
                 f.told |= 2;
                 lines.push(format!("fire crews fight a blaze on {at}"));
             }
-            if dt >= FIRE_OUT && f.told & 4 == 0 {
+            // B123 stage 2: the fire is out when every lot in it is out or
+            // has fallen in; the repairs follow on the saved buildings.
+            let st = self.fire_incident_stage(&f);
+            let origin_saved = self.burn_at(f.x, f.y).map_or(true, |b| b.saved());
+            if matches!(st, FireStage::Aftermath(_)) && f.told & 4 == 0 {
                 f.told |= 4;
-                lines.push("the fire is out; repair crews move in behind the engines".into());
+                let fell = self.civics.burns.iter().filter(|b| b.t0 >= f.t0 - 1.0 && b.fate == crate::firespread::FATE_FELL).count();
+                lines.push(match (origin_saved, fell) {
+                    (true, 0) => "the fire is out; repair crews move in behind the engines".into(),
+                    (_, 1) => "the fire is out at last; one building is a burnt-out shell".into(),
+                    (_, n) => format!("the fire is out at last; {n} buildings are burnt-out shells"),
+                });
             }
-            if dt >= FIRE_DONE {
+            if matches!(st, FireStage::Aftermath(a) if a >= 1.0) {
                 self.civics.fire = None;
-                lines.push("the fire-damaged building has been repaired".into());
+                self.civics.fire_late = 0.0;
+                if origin_saved {
+                    lines.push("the fire-damaged building has been repaired".into());
+                }
             } else {
                 self.civics.fire = Some(f);
             }
             for l in lines {
                 self.civic_line(l);
+            }
+            if let Some((x, y)) = start {
+                self.bulletin_fire(x, y);
             }
         } else if self.civics.next_fire != 0
             && day >= self.civics.next_fire
@@ -971,20 +984,33 @@ impl Sim {
                 if let Some((x, y)) = self.fire_target(day) {
                     self.civics.fire = Some(Fire { x, y, t0: now, dispatched: false, told: 0 });
                     self.civics.fires_seen = self.civics.fires_seen.saturating_add(1);
+                    // B123 stage 2: a fire in the small hours may smoulder a
+                    // while before anyone sees it and calls.
+                    let h = self.hod();
+                    self.civics.fire_late = if !(5.5..23.0).contains(&h) && hash2(day, 13, self.seed) < 0.35 {
+                        (35.0 + 40.0 * hash2(day, 14, self.seed) as f64) * 60.0
+                    } else {
+                        0.0
+                    };
+                    self.burn_open(x, y, now);
                 }
                 self.civics.next_fire = day + 8 + (hash2(day, 7, self.seed) * 8.0) as i32;
             }
         }
+        // B123 stage 2: spread, collapse, clearing, rebuild.
+        self.fire_spread_step();
         // A blackout.
         if let Some(mut b) = self.civics.blackout {
             let mut lines: Vec<&str> = Vec::new();
+            let mut goes_out: Option<(i32, i32, i32)> = None;
             if b.told & 1 == 0 {
                 b.told |= 1;
                 lines.push("demand is straining the grid: lights flicker across town");
             }
             if now >= b.t0 && b.told & 2 == 0 {
                 b.told |= 2;
-                lines.push("a blackout: a whole district goes dark; repair crews are on their way");
+                // B147: a district going dark is a dispatch of its own.
+                goes_out = Some((b.cx, b.cy, b.r));
             }
             if now >= b.t0 + b.dur {
                 self.civics.blackout = None;
@@ -994,6 +1020,9 @@ impl Sim {
             }
             for l in lines {
                 self.civic_line(l);
+            }
+            if let Some((cx, cy, r)) = goes_out {
+                self.bulletin_blackout(cx, cy, r);
             }
         } else if self.civics.next_blackout != 0
             && day >= self.civics.next_blackout
@@ -1012,12 +1041,23 @@ impl Sim {
                 self.civics.next_blackout = day + 10 + (hash2(day, 8, self.seed) * 8.0) as i32;
             }
         }
+        // B147: the town's softer news, on the town's own calendar and clock.
+        // The market goes up on a Saturday morning; the rail rush is counted
+        // once at the start of a working day.
+        let hour = self.hod();
+        let weekday = self.weekday();
+        if weekday == 6.0 && (8.0..10.0).contains(&hour) && self.newsroom.once_per("market", now, 6.0 * HOUR) {
+            self.bulletin_market();
+        }
+        if weekday >= 1.0 && weekday <= 5.0 && (7.0..9.5).contains(&hour) && self.newsroom.once_per("transit", now, 12.0 * HOUR) {
+            self.bulletin_transit();
+        }
     }
 
     fn street_of_lot(&self, x: i32, y: i32) -> String {
         match self.lots.iter().find(|l| l.x == x && l.y == y) {
             Some(l) => {
-                let w = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed };
+                let w = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: false };
                 crate::life::street_name(&w, people::door_tile(l), l.front)
             }
             None => "the town".into(),
@@ -1087,17 +1127,51 @@ impl Sim {
         best.map(|(_, p)| p)
     }
 
+    /// B123: set the building on lot `(x, y)` alight now, as if the first
+    /// smoke had shown `ago` seconds ago (the shot tools and the tests; the
+    /// town's own fires come from `incident_step`). The engines are sent when
+    /// the clock passes the dispatch time, as for any fire. `false` when there
+    /// is no finished building there or a fire is already burning.
+    pub fn start_fire_at(&mut self, x: i32, y: i32, ago: f64) -> bool {
+        if self.civics.fire.is_some() || !self.lots.iter().any(|l| l.x == x && l.y == y && l.finished()) {
+            return false;
+        }
+        self.civics.fire = Some(Fire { x, y, t0: self.time - ago, dispatched: false, told: 0 });
+        self.civics.fires_seen = self.civics.fires_seen.saturating_add(1);
+        self.civics.fire_late = 0.0;
+        self.burn_open(x, y, self.time - ago);
+        true
+    }
+
+    /// B123 stage 2 (tools, tests): as [`Sim::start_fire_at`], with the first
+    /// call coming `late` seconds after the usual ten minutes (a fire nobody
+    /// saw), or never (`f64::INFINITY`: the block nobody reaches).
+    pub fn start_fire_late(&mut self, x: i32, y: i32, ago: f64, late: f64) -> bool {
+        if !self.start_fire_at(x, y, ago) {
+            return false;
+        }
+        self.civics.fire_late = late;
+        true
+    }
+
     /// Fire engines due to be sent: the traffic step takes this once.
     pub fn take_fire_dispatch(&mut self) -> Option<(i32, i32)> {
         let now = self.time;
         let f = self.civics.fire.as_mut()?;
-        if !f.dispatched && now - f.t0 >= 600.0 {
+        if !f.dispatched && now - f.t0 >= FIRE_DISPATCH_SECS + self.civics.fire_late {
             f.dispatched = true;
             let (x, y) = (f.x, f.y);
             let l = self.lots.iter().find(|l| l.x == x && l.y == y)?;
             return Some(people::door_tile(l));
         }
         None
+    }
+
+    /// B128: the fire service's own standards, straight from the timings the
+    /// incident step keeps (engine at 10 min, out at 3 h): (dispatch minutes,
+    /// containment hours).
+    pub fn fire_standards(&self) -> (u32, u32) {
+        ((FIRE_DISPATCH_SECS / 60.0) as u32, (FIRE_OUT / HOUR) as u32)
     }
 
     // -----------------------------------------------------------------------
@@ -1107,15 +1181,9 @@ impl Sim {
     /// The fire's stage at the current instant.
     pub fn fire_stage(&self) -> Option<(Fire, FireStage)> {
         let f = self.civics.fire?;
-        let dt = self.time - f.t0;
-        let st = if dt < 1500.0 {
-            FireStage::Smoke(dt as f32 / 1500.0)
-        } else if dt < FIRE_OUT {
-            FireStage::Burning(((dt - 1500.0) / (FIRE_OUT - 1500.0)) as f32)
-        } else {
-            FireStage::Aftermath(((dt - FIRE_OUT) / (FIRE_DONE - FIRE_OUT)) as f32)
-        };
-        Some((f, st))
+        // B123 stage 2: the call's clock runs until every lot in the fire is
+        // out or fallen in (three hours when the crews come in time).
+        Some((f, self.fire_incident_stage(&f)))
     }
 
     /// The dark zone right now: `(cx, cy, radius_in_tiles)`, shrinking as the
@@ -1192,6 +1260,10 @@ impl Sim {
                 };
                 if let Some((x, y)) = self.fire_target(d) {
                     self.civics.fire = Some(Fire { x, y, t0: self.time - ago, dispatched: true, told: 7 });
+                    self.burn_open(x, y, self.time - ago);
+                    if let Some(b) = self.civics.burns.first_mut() {
+                        b.water = b.t0 + 1200.0;
+                    }
                 }
             }
             "blackout" => {
@@ -1208,6 +1280,10 @@ impl Sim {
                     c.closed = i % 2 == 0 || n < 3;
                     c.floors = 0;
                 }
+                for (i, b) in self.econ.biz.iter_mut().enumerate() {
+                    b.closed = i % 2 == 0;
+                    b.grown = 0;
+                }
             }
             "boom" => {
                 self.civics.mood = 0.85;
@@ -1215,6 +1291,10 @@ impl Sim {
                 for c in self.civics.companies.iter_mut() {
                     c.closed = false;
                     c.floors = 3;
+                }
+                for b in self.econ.biz.iter_mut() {
+                    b.closed = false;
+                    b.grown = 3;
                 }
             }
             "smog" => {
@@ -1237,14 +1317,21 @@ impl Sim {
         if !l.finished() {
             return 0;
         }
-        if let Some((f, st)) = self.fire_stage() {
-            if (l.x, l.y) == (f.x, f.y) {
-                return match st {
-                    FireStage::Aftermath(_) => CODE_SCORCHED,
-                    FireStage::Burning(u) if u > 0.5 => CODE_SCORCHED,
-                    _ => 0,
-                };
+        if let Some(b) = self.burn_at(l.x, l.y) {
+            // B161: the roof falls in halfway through the blaze and the
+            // charred shell stands while the crews work; the repairs (the
+            // last of the aftermath) leave it scorched but whole. B123 stage
+            // 2: a building that burned down stands as the shell until the
+            // excavator takes it to a heap of rubble.
+            if b.fate == crate::firespread::FATE_FELL {
+                return if self.time >= b.clearing().0 { crate::ending::R_RUBBLE } else { crate::ending::R_FIRE };
             }
+            return match b.stage(self.time) {
+                Some(FireStage::Aftermath(u)) if u >= FIRE_SHELL_END => CODE_SCORCHED,
+                Some(FireStage::Aftermath(_)) => crate::ending::R_FIRE,
+                Some(FireStage::Burning(u)) if u > crate::ending_fx::FIRE_COLLAPSE => crate::ending::R_FIRE,
+                _ => 0,
+            };
         }
         if let Some((cx, cy, r)) = self.blackout_zone() {
             let (mx, my) = (l.x as f32 + l.w as f32 * 0.5 - cx as f32, l.y as f32 + l.h as f32 * 0.5 - cy as f32);
@@ -1253,15 +1340,41 @@ impl Sim {
             }
         }
         if self.lot_vacant(l) {
-            return CODE_VACANT;
+            // B121b: shut a long time, it grows weeds and litter.
+            return self.econ.biz_at(l.x, l.y).map_or(CODE_VACANT, |b| self.econ.look_of(b, false));
         }
-        // Acid rain marks on the old stone when the air is bad.
+        // Acid rain marks on the old stone when the air is bad. (B252 stage D:
+        // stone only. The ferris wheel's white steel and paved deck, the port's
+        // gantries and the signature tower's glass took the soot pass too: at
+        // half brightness with rain streaks the wheel's deck read as a grey roof
+        // slab with nothing under it, and its rim all but vanished.)
         if self.civics.smog > 0.42
             && matches!(l.kind, LotKind::Church | LotKind::Hall | LotKind::Landmark(_))
-            && !matches!(l.kind, LotKind::Landmark(LandmarkKind::Plaza | LandmarkKind::Zoo | LandmarkKind::Castle))
+            && !matches!(
+                l.kind,
+                LotKind::Landmark(
+                    LandmarkKind::Plaza | LandmarkKind::Zoo | LandmarkKind::Castle | LandmarkKind::FerrisWheel | LandmarkKind::Port | LandmarkKind::SignatureTower
+                )
+            )
             && hash2(l.x, l.y, self.seed ^ 0xAC1D) < (self.civics.smog - 0.3) * 1.6
         {
             return 8;
+        }
+        // B121b: what the books show on the front. A reopened business keeps its
+        // fresh sign a few days; a shop doing well has an awning and planters; the
+        // ground-floor shop of a tower or block stands boarded when it fails.
+        if let Some(f) = self.econ.front_at(l.x, l.y) {
+            if f.closed {
+                return CODE_SHUT_FRONT;
+            }
+        }
+        let retail = matches!(l.kind, LotKind::Shop | LotKind::Store);
+        let main = self.econ.biz_at(l.x, l.y).map_or(0, |b| self.econ.look_of(b, retail && self.econ.prosper_at(l.x, l.y) > -0.3));
+        if main != 0 {
+            return main;
+        }
+        if let Some(f) = self.econ.front_at(l.x, l.y) {
+            return self.econ.look_of(f, self.econ.prosper_at(l.x, l.y) > -0.3).min(16);
         }
         0
     }
@@ -1274,11 +1387,15 @@ impl Sim {
         let mut h = (c.vacancy * 24.0) as u64;
         h = h.wrapping_mul(31).wrapping_add((c.smog * 12.0) as u64);
         h = h.wrapping_mul(31).wrapping_add(c.companies.iter().filter(|x| x.closed).count() as u64);
-        if let Some((_, st)) = self.fire_stage() {
-            h = h.wrapping_mul(31).wrapping_add(match st {
-                FireStage::Smoke(_) => 1,
-                FireStage::Burning(u) => 2 + (u > 0.5) as u64,
-                FireStage::Aftermath(_) => 4,
+        h = h.wrapping_mul(31).wrapping_add(self.econ.epoch());
+        // B123: every lot in a fire, by the stage its picture shows.
+        for b in &self.civics.burns {
+            h = h.wrapping_mul(31).wrapping_add((b.x as u64) << 20 ^ b.y as u64);
+            h = h.wrapping_mul(31).wrapping_add(match b.stage(self.time) {
+                Some(FireStage::Smoke(_)) => 1,
+                Some(FireStage::Burning(u)) => 2 + (u > crate::ending_fx::FIRE_COLLAPSE) as u64,
+                Some(FireStage::Aftermath(u)) => 4 + (u >= FIRE_SHELL_END) as u64,
+                None => 6 + b.fate as u64 * 2 + (self.time >= b.clearing().0) as u64,
             });
         }
         if let Some((_, _, r)) = self.blackout_zone() {
@@ -1291,6 +1408,14 @@ impl Sim {
 /// Ruin codes `buildkit::ruin` draws for the civic states.
 pub const CODE_VACANT: u8 = 12;
 pub const CODE_SCORCHED: u8 = 13;
+/// B121b: weeds and litter (shut a long time), a fresh sign (reopened), a shop front
+/// doing well, a ground-floor shop shut.
+pub const CODE_LONG_EMPTY: u8 = 14;
+pub const CODE_REOPENED: u8 = 15;
+pub const CODE_THRIVING: u8 = 16;
+pub const CODE_SHUT_FRONT: u8 = 17;
+/// How far through the aftermath the burnt shell stands before the repairs.
+pub const FIRE_SHELL_END: f32 = 0.6;
 
 /// When the fire is out (seconds after the first smoke) and when the repairs end.
 pub const FIRE_OUT: f64 = 3.0 * HOUR;

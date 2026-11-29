@@ -7,7 +7,7 @@ use super::*;
 /// and balloons tied to the corners. `along_x` says which way the avenue runs.
 /// The riders are people, drawn by the scene over this.
 pub fn float(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u8, along_x: bool) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (hl, hw) = (0.62f32, 0.30f32);
     let r = if along_x { (x - hl, y - hw, x + hl, y + hw) } else { (x - hw, y - hl, x + hw, y + hl) };
     let cloth = [
@@ -26,7 +26,7 @@ pub fn float(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u
     // A fringe of white along the skirt.
     let (fx, fy) = if along_x { (x, y + hw) } else { (x + hw, y) };
     let fp = cam.project(fx, fy, base + 3);
-    for dx in -9..=9 {
+    for dx in -9i32..=9 {
         fb.put(fp.0 as i32 + dx, fp.1 as i32 + (dx.abs() / 4) as i32 - 1, palette::rgb(0xf4, 0xf0, 0xe0));
     }
     // The centrepiece, standing on the deck's middle.

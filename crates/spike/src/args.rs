@@ -36,6 +36,9 @@ pub struct Args {
     pub road_class: bool,
     /// B41b: draw the wildlife layer over the frame.
     pub wildlife: bool,
+    /// B214: where the wildlife lives (lat, lon) for `--wildlife`; the month
+    /// comes from `--date` (default: today).
+    pub place: Option<(f64, f64)>,
     /// Extra multiplier on the pace for the live window.
     pub speed: f64,
     /// Fixed clock for the renderer: "HH:MM" and "YYYY-MM-DD" (D21 override).
@@ -73,6 +76,8 @@ pub struct Args {
     /// B61c: time the cloud drift's swept-strip damage and composite at a few
     /// covers (`--clouds-bench`, covers 30 % and 80 %).
     pub clouds_bench: bool,
+    /// B104e: dusk cost sweep (composite ms and damage per 10 minutes).
+    pub dusk_bench: bool,
     /// B46d: `--landform-sheet DIR` writes the landform sheet (1x and 4x strips).
     pub landform_sheet: Option<String>,
     /// B61b: render one weather kind twice — the old whole-frame overlay draw and
@@ -133,6 +138,7 @@ impl Default for Args {
             districts: None,
             road_class: false,
             wildlife: false,
+            place: None,
             speed: 1.0,
             time: None,
             light: None,
@@ -150,6 +156,7 @@ impl Default for Args {
             walker_loop: None,
             water_bench: false,
             clouds_bench: false,
+            dusk_bench: false,
             landform_sheet: None,
             wx_compare: None,
             path: "frame.png".to_string(),
@@ -207,6 +214,7 @@ citylive-iso-spike - CityLive Iso renderer spike (M2)
   --stage-strip PATH   render one lot at each of the 7 stages side by side
   --road-class         tint the streets by class (B41 overlay)
   --wildlife           draw the wildlife layer (B41b)
+  --place LAT,LON      B214: the wildlife's region (species, season, behaviour)
   --light HH:MM        light only: set the sun without moving the sim clock
   --rain               enable the rain overlay
   --water-anim on|off  animate rivers, lakes and the sea (default on)
@@ -224,7 +232,7 @@ citylive-iso-spike - CityLive Iso renderer spike (M2)
   --seed N             scene seed (default 7)
   --ending KIND        B50: stage the world's ending: meteor | volcano | flood |
                        kaiju | aliens | ai | redgiant | iceage | moon | decline |
-                       smog | sunset (needs --sim)
+                       smog | sunset | nuke (needs --sim)
   --ending-at PHASE[:P] where in it: warning | spectacle | aftermath | morph
                        (P = 0..1 through the phase, default 0.5)
   --ending-loop DIR    write --frames frames of the ending, --ending-step sim
@@ -349,6 +357,14 @@ pub fn parse_from<I: Iterator<Item = String>>(it: I) -> Result<Args, ParseError>
             "--pace" => a.pace = need(&mut it, "--pace")?,
             "--road-class" => a.road_class = true,
             "--wildlife" => a.wildlife = true,
+            "--place" => {
+                let v = need(&mut it, "--place")?;
+                let mut p = v.split(',').map(|x| x.trim().parse::<f64>());
+                match (p.next(), p.next()) {
+                    (Some(Ok(la)), Some(Ok(lo))) => a.place = Some((la, lo)),
+                    _ => return Err(ParseError(format!("--place wants LAT,LON, got {v}"))),
+                }
+            }
             "--districts" => {
                 a.districts = Some(need(&mut it, "--districts")?);
                 mode = Some(Mode::Png);
@@ -366,6 +382,7 @@ pub fn parse_from<I: Iterator<Item = String>>(it: I) -> Result<Args, ParseError>
             }
             "--water-bench" => a.water_bench = true,
             "--clouds-bench" => a.clouds_bench = true,
+            "--dusk-bench" => a.dusk_bench = true,
             "--landform-sheet" => a.landform_sheet = Some(need(&mut it, "--landform-sheet")?),
             "--wx-compare" => {
                 a.wx_compare = Some(need(&mut it, "--wx-compare")?);
@@ -407,6 +424,7 @@ pub fn parse_from<I: Iterator<Item = String>>(it: I) -> Result<Args, ParseError>
         || a.walker_loop.is_some()
         || a.wx_compare.is_some()
         || a.clouds_bench
+        || a.dusk_bench
         || a.landform_sheet.is_some()
         || a.water_bench
         || a.overlap_report)

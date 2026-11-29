@@ -18,7 +18,7 @@ use crate::biome;
 use crate::framebuffer::Sprite;
 use crate::light::Caster;
 use crate::palette::{self, Color, TRANSPARENT};
-use map::iso_consts::{HALF_H, HALF_W};
+use map::iso_consts::{half_h, half_w};
 use map::Biome;
 
 // ---------------------------------------------------------------------------
@@ -394,13 +394,17 @@ impl Style {
                 tree: 1,
                 cap_veg: false,
             },
+            // B162: the temperate stack's walls were the cold blue GRANITE ramp,
+            // whose darkest steps read as a flat navy slab with a tan cap (the
+            // "dark navy cone on a rock plinth"). It takes the land's own warm
+            // cliff rock, like the desert and savanna stacks.
             _ => Style {
-                cliff: GRANITE,
-                rock: GRANITE,
+                cliff: g.cliff_rock,
+                rock: g.cliff_rock,
                 scree: g.scree,
                 top: g.dry_grass,
                 veg: PINE,
-                dark: GRANITE,
+                dark: g.cliff_rock,
                 snow: SNOW,
                 ground: g.grass,
                 leaf: g.leaf,
@@ -588,7 +592,7 @@ struct Veg {
 }
 
 /// One of the land's own trees, for a spot on the landform.
-fn mk_veg(st: &Style, rng: &mut Rng, x: f32, y: f32, big: bool) -> Veg {
+fn mk_veg(st: &Style, rng: &mut Rng, x: f32, y: f32, z: f32, big: bool) -> Veg {
     use map::TreeSpecies as T;
     let r = rng.f();
     let species = match st.tree {
@@ -597,7 +601,7 @@ fn mk_veg(st: &Style, rng: &mut Rng, x: f32, y: f32, big: bool) -> Veg {
         3 => if r < 0.55 { T::Beech } else if r < 0.85 { T::FanPalm } else { T::Flamboyant },
         _ => if r < 0.7 { T::Joshua } else { T::Cactus },
     };
-    Veg { x, y, z: 0.0, species, sz: big as u8, variant: (rng.next() & 0xff) as u8, jitter: rng.f() }
+    Veg { x, y, z, species, sz: big as u8, variant: (rng.next() & 0xff) as u8, jitter: rng.f() }
 }
 
 /// A rock box (a fallen block, a boulder): a lit top and two sides plus the
@@ -758,14 +762,14 @@ fn build_mesa(m: &mut Mesh, veg: &mut Vec<Veg>, rng: &mut Rng, s: &Spec, st: &St
             let a = rng.r(0.0, 6.28);
             let rr = rng.r(0.0, rc * 0.62);
             let (x, y) = polar(rr, a);
-            veg.push(mk_veg(st, rng, x * squash.0, y * squash.1, false));
+            veg.push(mk_veg(st, rng, x * squash.0, y * squash.1, h, false));
         }
     } else if st.tree == 4 {
         for _ in 0..4 {
             let a = rng.r(0.0, 6.28);
             let rr = rng.r(0.0, rc * 0.6);
             let (x, y) = polar(rr, a);
-            veg.push(mk_veg(st, rng, x, y, false));
+            veg.push(mk_veg(st, rng, x, y, h, false));
         }
     }
     // low-slope vegetation at the foot
@@ -784,8 +788,7 @@ fn foot_veg(veg: &mut Vec<Veg>, rng: &mut Rng, s: &Spec, st: &Style, r0: f32, z:
         let a = rng.r(0.0, 6.28);
         let rr = rng.r(r0 * 1.05, s.radius * 0.95);
         let (x, y) = polar(rr, a);
-        let _ = z;
-        veg.push(mk_veg(st, rng, x, y, true));
+        veg.push(mk_veg(st, rng, x, y, z, true));
     }
 }
 
@@ -952,7 +955,7 @@ fn plant_slopes(m: &Mesh, veg: &mut Vec<Veg>, rng: &mut Rng, s: &Spec, st: &Styl
             continue;
         }
         taken.push((x, y));
-        veg.push(mk_veg(st, rng, x, y, zf < tl * 0.45));
+        veg.push(mk_veg(st, rng, x, y, z, zf < tl * 0.45));
     }
 }
 
@@ -1027,7 +1030,7 @@ fn ground_zn(m: &Mesh, x: f32, y: f32) -> Option<(f32, f32)> {
 const K_HORIZ: f32 = 36.0; // px of height that one tile of run is "worth" for normals
 
 fn proj(p: V3) -> (f32, f32) {
-    ((p[0] - p[1]) * HALF_W as f32, (p[0] + p[1]) * HALF_H as f32 - p[2])
+    ((p[0] - p[1]) * half_w() as f32, (p[0] + p[1]) * half_h() as f32 - p[2])
 }
 
 fn normal(t: &Tri) -> V3 {
@@ -1142,6 +1145,9 @@ fn render(m: &Mesh, veg: &[Veg], st: &Style, biome: Biome, sun: &Sun, seed: u64)
             let v = base + b + t.bias as i32;
             // the foot is the ground itself: never lighter than the ground beside it
             let v = if matches!(t.mat, Mat::Ground | Mat::Fringe) { v.clamp(st.fringe - 1, st.fringe) } else { v };
+            // B162: a rock wall turned away from the light is a darker rock, not
+            // the ramp's black end (a whole shaded face read as a navy slab).
+            let v = if matches!(t.mat, Mat::Cliff | Mat::Rock | Mat::Dark) { v.max(2) } else { v };
             v.clamp(0, 6)
         })
         .collect();
@@ -1273,7 +1279,7 @@ fn render(m: &Mesh, veg: &[Veg], st: &Style, biome: Biome, sun: &Sun, seed: u64)
     vs.sort_by(|a, b| (a.x + a.y).partial_cmp(&(b.x + b.y)).unwrap());
     let mut dep: Vec<f32> = buf.iter().map(|c| if c.tri != 0 { c.depth } else { f32::NAN }).collect();
     let look = biome::look(biome);
-    let mut scratch = crate::framebuffer::Framebuffer::new(120, 140);
+    let mut scratch = crate::framebuffer::Framebuffer::new(crate::worldscale::tk(120) as usize, crate::worldscale::tk(140) as usize);
     let mut trees = Vec::new();
     for v in vs {
         stamp_tree(&mut sp, &mut dep, &buf, w, h, ox, oy, v, look, &mut scratch, &mut trees);
@@ -1309,10 +1315,9 @@ fn stamp_tree(
             Some(buf[y as usize * w + x as usize])
         }
     };
-    // Is the ground here our surface (or bare ground beyond the mesh)?
+    // Is the ground here our surface?
     match at(bx, by) {
-        Some(c) if c.tri != 0 && (c.depth - depth).abs() < 1.6 => {}
-        Some(c) if c.tri == 0 && v.z < 1.0 => {}
+        Some(c) if c.tri != 0 && (c.depth - depth).abs() < 2.5 => {}
         _ => return,
     }
     // The engine draws a tree at its ground point on a framebuffer.
@@ -1355,7 +1360,7 @@ fn stamp_tree(
 
 use crate::framebuffer::Rect;
 use crate::iso::Camera;
-use map::iso_consts::HEIGHT_UNIT;
+use map::iso_consts::height_unit;
 use map::TileMap;
 
 /// The biggest foot a sprite carries, in tiles. The generator grows massifs far
@@ -1380,13 +1385,14 @@ pub struct Site {
 
 impl Site {
     pub fn spec(&self) -> Spec {
-        let px = (self.peak * HEIGHT_UNIT as f32 * 1.3).clamp(90.0, 230.0);
+        let k = map::iso_consts::tile_k() as f32;
+        let px = (self.peak * height_unit() as f32 * 1.3).clamp(90.0 * k, 230.0 * k);
         Spec {
             form: self.form,
             biome: self.biome,
             seed: self.seed,
             radius: self.radius,
-            height: px.min(self.radius * match self.form { Form::Mesa => 19.0, Form::Butte => 25.0, _ => 32.0 }),
+            height: px.min(self.radius * k * match self.form { Form::Mesa => 19.0, Form::Butte => 25.0, _ => 32.0 }),
         }
     }
 }
@@ -1413,6 +1419,10 @@ pub struct Landform {
 }
 
 const GRID_N: i32 = 8;
+
+/// B109d: how many rows below the land line a landform's cut summit takes to
+/// dissolve into the ground behind it.
+const BACK_DISSOLVE: i32 = 150;
 
 impl Landform {
     /// B61f: the bytes this landform's sprite and its own planes hold (for the
@@ -1484,19 +1494,26 @@ impl Landform {
 
     /// Paint the pixels that belong to painter diagonal `d` (a landform is drawn
     /// slice by slice, so a building in front of one flank still stands in front).
-    pub fn blit_slice(&self, fb: &mut crate::framebuffer::Framebuffer, cam: &Camera, d: i32) {
+    pub fn blit_slice(&self, fb: &mut crate::framebuffer::Framebuffer, cam: &Camera, d: i32, land_y: i32) {
         let (ox, oy) = self.origin(cam);
         let s = &self.sprite;
         // B69b: the flank's trees that stand on this diagonal go to the sway
         // layer; with no layer they are painted here, as they were in the sprite.
+        // Trees above the land line (land_y) are in the sky: never draw them.
         for (td, t) in &self.trees {
             if *td != d {
                 continue;
             }
             let anchor = (ox + t.bx, oy + t.by);
+            if anchor.1 < land_y - 6 {
+                continue;
+            }
             if !crate::sway::capture_pixels(fb, anchor, &t.px, t.species) {
                 for &(dx, dy, c) in &t.px {
-                    fb.put(anchor.0 + dx as i32, anchor.1 + dy as i32, c);
+                    let py = anchor.1 + dy as i32;
+                    if py >= land_y - 12 {
+                        fb.put(anchor.0 + dx as i32, py, c);
+                    }
                 }
             }
         }
@@ -1510,7 +1527,21 @@ impl Landform {
             for x in r.x0..r.x1 {
                 let i = row + (x - ox) as usize;
                 if self.diag[i] as i32 == d && s.px[i] != TRANSPARENT {
-                    fb.put(x, y, s.px[i]);
+                    let mut c = s.px[i];
+                    // B109d: a landform that stands at the back of the map has
+                    // its summit above the land line, where the sky takes over,
+                    // so what is left is its foot, cut off flat: a dark plate
+                    // floating in the haze. Over the last stretch below the
+                    // line it dissolves into the ground behind it instead.
+                    let below = y - land_y;
+                    if below >= 0 && below < BACK_DISSOLVE && x >= 0 && y >= 0 && (x as usize) < fb.w && (y as usize) < fb.h {
+                        let under = fb.px()[y as usize * fb.w + x as usize];
+                        if under != TRANSPARENT {
+                            let u = 1.0 - below as f32 / BACK_DISSOLVE as f32;
+                            c = crate::palette::mix(c, under, u * u);
+                        }
+                    }
+                    fb.put(x, y, c);
                     let _ = key;
                 }
             }
@@ -1530,7 +1561,7 @@ impl Landform {
 
     /// Screen position the sprite is blitted at.
     pub fn origin(&self, cam: &Camera) -> (i32, i32) {
-        let z = (self.site.base * HEIGHT_UNIT as f32).round() as i32;
+        let z = (self.site.base * height_unit() as f32).round() as i32;
         let (sx, sy) = cam.project(self.site.cx, self.site.cy, z);
         (sx.round() as i32 - self.sprite.ax, sy.round() as i32 - self.sprite.ay)
     }
@@ -1596,6 +1627,23 @@ pub fn flatten(map: &mut TileMap, sites: &[Site], hills: &[(f32, f32, f32)]) {
             v[((y + 1) * vw + x) as usize] = t.corner[3];
         }
     }
+    // B109c: a street keeps the height the sim gave it. The draw map pulls the
+    // ground round a landform down to its foot and blurs unsprited hills; a
+    // lane lowered that way is drawn tens of pixels below where its vehicles,
+    // lamps and people stand (a road climbing through rock was buried and the
+    // cars floated over grass at the 24 px level).
+    let mut keep = vec![false; v.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let k = map.tiles[(y * w + x) as usize].kind;
+            if k.is_lane() || k == map::Kind::Sidewalk {
+                for (dx, dy) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                    keep[((y + dy) * vw + x + dx) as usize] = true;
+                }
+            }
+        }
+    }
+    let orig = v.clone();
     // A massif that got no sprite is smoothed: its corner grid is blurred over its
     // own footprint, so the terrace steps of the tile grid become a slope.
     let mut smooth = v.clone();
@@ -1625,6 +1673,11 @@ pub fn flatten(map: &mut TileMap, sites: &[Site], hills: &[(f32, f32, f32)]) {
             std::mem::swap(&mut v, &mut smooth);
         }
     }
+    for i in 0..v.len() {
+        if keep[i] {
+            v[i] = orig[i];
+        }
+    }
     for s in sites {
         let r = s.radius;
         let reach = (r * 2.4) as i32 + 4;
@@ -1641,7 +1694,7 @@ pub fn flatten(map: &mut TileMap, sites: &[Site], hills: &[(f32, f32, f32)]) {
                     v[i] = s.base.round().clamp(0.0, 255.0) as u8;
                 } else {
                     let cap = s.base + (d - r - 2.0).max(0.0) * 0.3;
-                    if v[i] as f32 > cap {
+                    if !keep[i] && v[i] as f32 > cap {
                         v[i] = cap.round().max(s.base).clamp(0.0, 255.0) as u8;
                     }
                 }

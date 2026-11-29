@@ -18,6 +18,8 @@ fn obj(kind: ObjKind, x: i32, y: i32, w: i32, h: i32) -> CityObj {
         front: 0,
         t: 0.0,
         kit: 0, wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 
@@ -120,6 +122,11 @@ fn the_festival_crowd_builds_peaks_and_thins() {
             sq
         );
     }
+    // B212 (D182): nobody in the audience shares a spot with anyone else.
+    for p in [0.3, 0.5, 0.75] {
+        at(&mut s, p);
+        assert_eq!(s.event_figure_report().2, 0, "festival-goers overlap at {p}");
+    }
 }
 
 #[test]
@@ -181,7 +188,10 @@ fn the_fireworks_damage_only_their_own_box_and_cost_nothing_by_day() {
     let sh = s.spec.anchors.as_ref().unwrap().show.unwrap();
     let b = crate::spectacle::show_bounds(&sh);
     let px: i64 = p.iter().map(|r| r.area()).sum();
-    assert!(px < b.area() / 2, "a frame of the show repaints a fraction of its box: {px} of {} px", b.area());
+    // B212 r2: shells are drawn at their real size now (100-250 m wide), so
+    // the airborne bursts fill more of the box than the old specks did; the
+    // cost is measured at 7040x1440 in the handback. Still well under the box.
+    assert!(px < b.area() * 7 / 10, "a frame of the show repaints a fraction of its box: {px} of {} px", b.area());
     for r in &p {
         assert!(r.x0 >= b.x0 - 460 && r.x1 <= b.x1 + 460 && r.y0 >= b.y0 - 460 && r.y1 <= b.y1 + 460, "{r:?} outside {b:?}");
     }
@@ -257,15 +267,33 @@ fn a_rainbow_paints_only_the_sky_and_fades_with_its_strength() {
 #[test]
 fn a_lightning_strike_draws_a_bolt_for_as_long_as_the_flash_lasts() {
     let mut s = town();
+    // B153a round 2: the cloud-to-ground bolt belongs to the weather overlay,
+    // so the scene keeps no stroke during one.
+    s.spec_flash(0.5, 1, 512);
+    assert!(!s.bolt_showing(), "the overlay draws the bolt, not the scene");
+    s.spec_flash(0.3, 1, 512);
     assert!(!s.bolt_showing());
-    s.spec_flash(0.5);
-    assert!(s.bolt_showing(), "the flash's rising edge strikes");
+    // An in-cloud flicker keeps the scene's own short stroke, at the strike.
+    s.spec_flash(0.0, 0, 512);
+    s.spec_flash(0.4, 2, 512);
+    assert!(s.bolt_showing(), "a flicker lights its cloud from inside");
     let seed = s.spec.bolt.unwrap().0;
-    s.spec_flash(0.3);
+    assert!(
+        (0.49..0.51).contains(&s.spec.bolt.unwrap().2),
+        "the stroke sits at the strike: {}",
+        s.spec.bolt.unwrap().2
+    );
+    s.spec_flash(0.3, 2, 512);
     assert_eq!(s.spec.bolt.unwrap().0, seed, "the same bolt for the whole flash");
-    s.spec_flash(0.0);
+    s.spec_flash(0.0, 0, 512);
     assert!(!s.bolt_showing(), "gone when the flash is");
-    s.spec_flash(0.5);
+    // A sheet draws no stroke at all.
+    s.spec_flash(0.4, 0, 512);
+    assert!(!s.bolt_showing(), "a sheet is a glow, not a stroke");
+    // The next flicker is a different stroke.
+    s.spec_flash(0.4, 2, 512);
+    s.spec_flash(0.0, 0, 512);
+    s.spec_flash(0.5, 2, 512);
     assert_ne!(s.spec.bolt.unwrap().0, seed, "the next strike is a different bolt");
 }
 
@@ -310,4 +338,130 @@ fn the_gameday_lot_is_on_open_ground_beside_the_host() {
     // Tailgaters in jerseys are on it.
     let jerseys = s.spec.extra.iter().filter(|f| f.tone == 12 || f.tone == 13).count();
     assert!(jerseys >= 8, "{jerseys} fans in blue and red");
+}
+
+// ---- B212 stage 2: calendar events ------------------------------------------
+
+fn report_ok(s: &Scene, what: &str) -> usize {
+    let (n, bad, pairs) = s.event_figure_report();
+    assert_eq!(bad, 0, "{what}: {bad} of {n} figures on a building, water or a prop");
+    assert_eq!(pairs, 0, "{what}: {pairs} pairs of figures inside each other");
+    n
+}
+
+/// The town with a straight street past the plaza (the course / the route).
+fn town_with_street() -> Scene {
+    let mut s = town();
+    let (px, py) = (s.city[0].x, s.city[0].y);
+    for i in -14..16 {
+        let (x, y) = (px - 2, py + i);
+        if s.map.in_bounds(x, y) {
+            // A street has no trees on it (the sim clears the corridor).
+            s.map.with_tile_mut(x, y, |t| {
+                t.kind = map::Kind::Paved;
+                t.prop = map::Prop::None;
+            });
+        }
+    }
+    // Nor does the plaza (the sim builds it on cleared ground).
+    for y in py..py + 5 {
+        for x in px..px + 5 {
+            s.map.with_tile_mut(x, y, |t| t.prop = map::Prop::None);
+        }
+    }
+    s.spec_invalidate();
+    s
+}
+
+#[test]
+fn the_marathon_closes_the_course_runs_clean_and_is_swept_up() {
+    let mut s = town_with_street();
+    assert!(s.avenue_len() >= 10);
+    let mut peak_runners = 0usize;
+    let mut saw_crew = false;
+    for k in 0..=42 {
+        let h = k as f32 / 6.0; // every 10 minutes, 07:00-14:00
+        let p = (h / 7.0).min(0.9999);
+        s.set_events(Events { marathon: Some(p), ..Events::default() }, (7.0 + h) * 3600.0);
+        let n = report_ok(&s, &format!("marathon {:.2} h", 7.0 + h));
+        let runners = s.spec.extra.iter().filter(|f| f.pose == crate::people::POSE_RUN).count();
+        peak_runners = peak_runners.max(runners);
+        if h < 0.95 {
+            assert_eq!(runners, 0, "no runners before the 08:00 start");
+        }
+        if h > 5.8 {
+            assert_eq!(runners, 0, "the last runners are in by ~12:40 ({runners} at {:.2})", 7.0 + h);
+        }
+        saw_crew |= s.spec.extra.iter().any(|f| f.tone == 9 && f.pose == POSE_WORK);
+        assert!(!s.event_closure().is_empty(), "the course is closed all slot");
+        let _ = n;
+    }
+    assert!(peak_runners >= 60, "a field of runners: {peak_runners}");
+    assert!(saw_crew, "the clean-up crew lifts the barriers");
+    s.set_events(Events::default(), 14.5 * 3600.0);
+    assert!(s.event_closure().is_empty(), "open again after 14:00");
+    // Runners move smoothly: no runner jumps more than a stride between frames.
+    let at = |s: &mut Scene, t: f32| {
+        s.set_events(Events { marathon: Some((t / 3600.0 - 7.0) / 7.0), ..Events::default() }, t);
+        s.spec.extra.iter().filter(|f| f.pose == crate::people::POSE_RUN).map(|f| (f.x, f.y)).collect::<Vec<_>>()
+    };
+    let a = at(&mut s, 9.5 * 3600.0);
+    let b = at(&mut s, 9.5 * 3600.0 + 1.0 / 30.0);
+    assert_eq!(a.len(), b.len());
+    for (p, q) in a.iter().zip(&b) {
+        let d = ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+        assert!(d < 0.08, "a runner jumped {d} tiles in a frame");
+    }
+}
+
+#[test]
+fn the_countdown_crowd_and_the_christmas_market_stand_clear() {
+    let mut s = town_with_street();
+    s.set_events(Events { countdown: Some(0.9), ..Events::default() }, 23.8 * 3600.0);
+    let n = report_ok(&s, "countdown");
+    assert!(n >= 30, "a crowd for the countdown: {n}");
+    s.set_events(Events { countdown: Some(0.1), ..Events::default() }, 0.05 * 3600.0);
+    assert!(s.spec.extra.iter().any(|f| f.pose == POSE_WAVE), "they cheer at midnight");
+    s.set_events(Events { christmas_market: Some(0.7), ..Events::default() }, 17.5 * 3600.0);
+    let n = report_ok(&s, "christmas market");
+    assert!(n >= 10, "strollers at the market: {n}");
+    assert!(s.spec_dress().xmas && !s.spec_dress().night_market);
+    // A dusk frame with the huts, the tree and the lights paints without trouble.
+    s.glow = 1.0;
+    let mut fb = Framebuffer::new(s.width(), s.height());
+    s.composite(&mut fb);
+}
+
+#[test]
+fn trick_or_treaters_walk_the_pavements_where_halloween_is_the_custom() {
+    let mut s = town_with_street();
+    // A row of houses facing +y beside the plaza.
+    let sq = s.festival_square().unwrap();
+    let (bx, by) = (sq.0 as i32, (sq.1 + sq.3) as i32 + 3);
+    let mut objs = s.city.clone();
+    for y in by..by + 3 {
+        for x in bx - 1..bx + 13 {
+            s.map.with_tile_mut(x, y, |t| t.prop = map::Prop::None);
+        }
+    }
+    for i in 0..6 {
+        let mut o = obj(ObjKind::House, bx + i * 2, by, 1, 1);
+        o.front = 1;
+        o.seed = i as u32;
+        objs.push(o);
+    }
+    s.set_city(objs);
+    let mut kids = 0;
+    for k in 0..40 {
+        let p = k as f32 / 40.0;
+        s.set_events(Events { halloween: Some(p), halloween_scale: 1.0, ..Events::default() }, (17.0 + p * 4.0) * 3600.0);
+        report_ok(&s, "halloween");
+        kids = kids.max(s.spec.extra.iter().filter(|f| f.child).count());
+    }
+    assert!(kids >= 4, "children door to door: {kids}");
+    // Japan: a light custom, nobody door to door.
+    s.set_events(Events { halloween: Some(0.4), halloween_scale: 0.25, ..Events::default() }, 18.6 * 3600.0);
+    report_ok(&s, "halloween light");
+    assert_eq!(s.spec.extra.iter().filter(|f| f.child).count(), 0, "no trick-or-treaters where it is a light custom");
+    assert!(!s.spec_dress().pumpkins);
 }

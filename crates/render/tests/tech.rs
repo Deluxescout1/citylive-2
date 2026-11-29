@@ -79,7 +79,7 @@ fn the_structures_draw() {
     render::tech::draw_crew(&mut fb, &cam, &map, x, y, 4, &[0u16; 640 * 640], 5);
     render::tech::draw_charger(&mut fb, &cam, &map, x, y);
     render::tech::draw_drone(&mut fb, &cam, &map, 16.5, 16.5, 0.0, 1.0);
-    render::tech::draw_wire(&mut fb, &cam, &map, x, y, x + 4, y, 4);
+    render::tech::draw_wire(&mut fb, &cam, &map, x, y, x + 4, y, 4, 0.0);
     let painted = fb.px().iter().filter(|c| **c != 0).count();
     assert!(painted > 40, "the structures drew only {painted} pixels");
 }

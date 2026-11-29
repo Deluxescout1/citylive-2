@@ -27,7 +27,7 @@ pub const fn with_alpha(c: Color, a: u8) -> Color {
     (c & 0x00FF_FFFF) | ((a as u32) << 24)
 }
 
-fn clamp_u8(v: f32) -> u8 {
+pub(crate) fn clamp_u8(v: f32) -> u8 {
     if v <= 0.0 {
         0
     } else if v >= 255.0 {

@@ -53,7 +53,7 @@ pub fn cone(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, r_px: i32, base:
 /// Where a tower's clock faces are on screen (left and right faces), given the
 /// tile position of its south-east corner area.
 pub fn clock_faces(cam: &Camera, x: f32, y: f32, level: u8) -> [(f32, f32); 2] {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let hw = TOWER_HALF;
     [
         cam.project(x, y + hw, base + CLOCK_Z),
@@ -68,7 +68,7 @@ const CLOCK_Z: i32 = 68;
 /// clock stage with two blank faces (the hands are drawn per frame by
 /// [`clock_hands`]), a belfry and a slate spire.
 pub fn clock_tower(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let hw = TOWER_HALF;
     let (x0, y0, x1, y1) = (x - hw, y - hw, x + hw, y + hw);
     // Plinth.
@@ -338,7 +338,7 @@ fn flamingos(fb: &mut Framebuffer, x: i32, y: i32) {
 /// its animals and trees. `seed` mixes which animals are in which paddock.
 #[allow(clippy::too_many_arguments)]
 pub fn zoo(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, w: f32, h: f32, level: u8, seed: u32, lawn: Color) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (x0, y0, x1, y1) = (x + 0.12, y + 0.12, x + w - 0.12, y + h - 0.12);
     diamond(fb, cam, (x0, y0, x1, y1), base, lawn);
     speckle(fb, cam, (x0, y0, x1, y1), base, palette::shade(lawn, 1.12), seed as i32);
@@ -439,7 +439,7 @@ pub fn zoo(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, w: f32, h: f32, l
 /// is the plot in tiles.
 #[allow(clippy::too_many_arguments)]
 pub fn castle(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, w: f32, h: f32, level: u8, seed: u32, ground: Color) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (x0, y0, x1, y1) = (x + 0.35, y + 0.35, x + w - 0.35, y + h - 0.35);
     let wall_t = 0.26;
     let wall_h = 26;
@@ -586,7 +586,7 @@ fn civic_pane(fb: &mut Framebuffer, cam: &Camera, base: i32, axis_y: bool, fixed
 /// its plot. The facade faces +y, toward the viewer.
 #[allow(clippy::too_many_arguments)]
 pub fn civic_building(fb: &mut Framebuffer, cam: &Camera, kind: CivicBld, x: f32, y: f32, w: f32, h: f32, level: u8, seed: u32, biome: map::Biome, glow: f32) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (stone, brick, roof) = civic_palette(biome, seed);
     let (x0, y0, x1, y1) = (x + 0.2, y + 0.2, x + w - 0.2, y + h - 0.2);
     let lit = glow > 0.35;
@@ -624,6 +624,10 @@ pub fn civic_building(fb: &mut Framebuffer, cam: &Camera, kind: CivicBld, x: f32
             fb.fill_poly(&[(c.0 - 9.0, c.1), (c.0 + 9.0, c.1), (c.0, c.1 - 9.0)], roof);
         }
         CivicBld::Police => {
+            // B124: what is lit at night is emissive, so the night grade
+            // leaves it lit (the station never shuts).
+            let em = |c: Color| if lit { palette::with_alpha(c, 0xFE) } else { c };
+            let glass = em(glass);
             diamond(fb, cam, (x + 0.05, y + 0.05, x + w - 0.05, y + h - 0.05), base, palette::shade(pave, 0.95));
             let body = (x0, y0, x1, y1 - 0.95);
             iso_box(fb, cam, body, base, 0, 26, brick);
@@ -640,25 +644,72 @@ pub fn civic_building(fb: &mut Framebuffer, cam: &Camera, kind: CivicBld, x: f32
                 }
             }
             let dm = (x0 + x1) * 0.5;
-            civic_pane(fb, cam, base, true, body.3, dm - 0.18, dm + 0.18, 0, 10, dark);
+            civic_pane(fb, cam, base, true, body.3, dm - 0.18, dm + 0.18, 0, 10, if lit { em(palette::rgb(0xe8, 0xb8, 0x60)) } else { dark });
             let sg = cam.project(dm, body.3 + 0.12, base + 17);
             let (sx, sy) = (sg.0 as i32, sg.1 as i32);
-            fb.fill_rect(sx - 8, sy - 3, 16, 6, palette::rgb(0xf4, 0xf4, 0xf8));
+            fb.fill_rect(sx - 8, sy - 3, 16, 6, em(palette::rgb(0xf4, 0xf4, 0xf8)));
             fb.fill_rect(sx - 8, sy - 3, 16, 1, palette::rgb(0x20, 0x20, 0x28));
             fb.fill_rect(sx - 8, sy + 2, 16, 1, palette::rgb(0x20, 0x20, 0x28));
-            fb.fill_rect(sx - 6, sy - 1, 12, 2, palette::rgb(0x2c, 0x5c, 0xc8));
+            fb.fill_rect(sx - 6, sy - 1, 12, 2, em(palette::rgb(0x2c, 0x5c, 0xc8)));
             let lamp = if lit { palette::rgb(0x70, 0xb8, 0xff) } else { palette::rgb(0x34, 0x64, 0xb0) };
-            fb.fill_rect(sx - 2, sy - 7, 5, 4, lamp);
-            fb.fill_rect(sx - 1, sy - 8, 3, 1, palette::shade(lamp, 1.3));
-            for k in 0..2 {
-                let cx = x0 + 0.3 + k as f32 * 1.1;
-                let cy = y1 - 0.52;
-                iso_box(fb, cam, (cx, cy, cx + 0.62, cy + 0.3), base, 0, 5, palette::rgb(0xf2, 0xf2, 0xf4));
-                iso_box(fb, cam, (cx + 0.16, cy + 0.02, cx + 0.46, cy + 0.28), base, 5, 8, palette::rgb(0x22, 0x24, 0x2c));
-                let l = cam.project(cx + 0.31, cy + 0.15, base + 9);
-                fb.put(l.0 as i32 - 1, l.1 as i32, palette::rgb(0x40, 0x80, 0xff));
-                fb.put(l.0 as i32 + 1, l.1 as i32, palette::rgb(0xff, 0x40, 0x40));
+            fb.fill_rect(sx - 2, sy - 7, 5, 4, em(lamp));
+            fb.fill_rect(sx - 1, sy - 8, 3, 1, em(palette::shade(lamp, 1.3)));
+            // B124: the yard. Marked bays across the forecourt for the squad
+            // cars (the cars themselves are the sim's, drawn with the
+            // traffic, so a car out on a call leaves its bay empty).
+            let paint = palette::rgb(0xec, 0xec, 0xe4);
+            for k in 0..4 {
+                let bx = x + 0.21 + k as f32 * 0.82;
+                if bx > x + w - 0.1 {
+                    break;
+                }
+                let a = cam.project(bx, y + h - 0.95, base);
+                let b = cam.project(bx, y + h - 0.12, base);
+                fb.line(a, b, paint);
             }
+            // The sally port: a secure vehicle bay at the right end of the
+            // forecourt wall (the side the viewer sees), a steel roller door
+            // in a hazard-striped frame with a lamp over it.
+            let (sa, sb) = (x1 - 0.72, x1 - 0.12);
+            let wy = body.3;
+            civic_pane(fb, cam, base, true, wy, sa - 0.06, sb + 0.06, 0, 19, palette::shade(stone, 0.8));
+            civic_pane(fb, cam, base, true, wy, sa, sb, 0, 16, palette::rgb(0x8a, 0x92, 0x9e));
+            for z in (2..16).step_by(3) {
+                fb.line(cam.project(sa, wy, base + z), cam.project(sb, wy, base + z), palette::rgb(0x5a, 0x60, 0x6c));
+            }
+            let n = 6;
+            for i in 0..n {
+                let u0 = sa + (sb - sa) * i as f32 / n as f32;
+                let u1 = sa + (sb - sa) * (i + 1) as f32 / n as f32;
+                let c = if i % 2 == 0 { palette::rgb(0xf0, 0xc8, 0x20) } else { palette::rgb(0x22, 0x22, 0x26) };
+                for z in 16..18 {
+                    fb.line(cam.project(u0, wy, base + z), cam.project(u1, wy, base + z), c);
+                }
+            }
+            let l = cam.project((sa + sb) * 0.5, wy + 0.05, base + 21);
+            let lampc = if lit { palette::rgb(0xff, 0xe0, 0x90) } else { palette::rgb(0xd8, 0xd8, 0xd0) };
+            fb.fill_rect(l.0 as i32 - 1, l.1 as i32, 3, 2, em(lampc));
+            // The radio mast on the roof: a lattice that tapers to a red
+            // light, with a dish half way up.
+            let foot = cam.project(x0 + 0.4, y0 + 0.4, base + 29);
+            let (fx, fy) = (foot.0 as i32, foot.1 as i32);
+            let steel = palette::rgb(0xb8, 0xbc, 0xc4);
+            let steel_d = palette::rgb(0x7a, 0x7e, 0x88);
+            let tall = 44;
+            for k in 0..tall {
+                let half = 3 - (k * 3) / tall;
+                fb.put(fx - half, fy - k, steel_d);
+                fb.put(fx + half, fy - k, steel);
+                if k % 5 == 0 {
+                    for d in -half..=half {
+                        fb.put(fx + d, fy - k, steel);
+                    }
+                }
+            }
+            fb.fill_rect(fx + 2, fy - 26, 3, 3, palette::rgb(0xe8, 0xe8, 0xec));
+            fb.put(fx + 1, fy - 25, steel_d);
+            let tip = if lit { palette::rgb(0xff, 0x40, 0x30) } else { palette::rgb(0xc0, 0x30, 0x28) };
+            fb.fill_rect(fx - 1, fy - tall - 1, 2, 2, em(tip));
         }
         CivicBld::PostOffice => {
             diamond(fb, cam, (x + 0.05, y + 0.05, x + w - 0.05, y + h - 0.05), base, palette::shade(pave, 1.02));
@@ -685,10 +736,22 @@ pub fn civic_building(fb: &mut Framebuffer, cam: &Camera, kind: CivicBld, x: f32
             for k in 0..44 {
                 fb.put(fx, fy - k, palette::rgb(0xe0, 0xe0, 0xe4));
             }
-            for i in 0..14 {
+            // B243 round 5 (D59): an invented pennant, not a real flag (this
+            // was a canton over stripes): a long triangle of deep green with
+            // a gold band at the hoist. No national flag is this; the same in
+            // every world, themed or not.
+            for i in 0..16i32 {
                 let off = ((i as f32 * 0.7).sin() * 1.2).round() as i32;
-                for j in 0..9 {
-                    let c = if j % 3 == 1 { palette::rgb(0xf4, 0xf4, 0xf4) } else if i < 5 && j < 5 { palette::rgb(0x2c, 0x5c, 0xa8) } else { palette::rgb(0xc8, 0x34, 0x30) };
+                // Tapers from 10 px at the hoist to a point at the fly.
+                let half = (5.0 * (1.0 - i as f32 / 16.0)).round() as i32;
+                for j in (5 - half)..(5 + half).max(5 - half + 1) {
+                    let c = if i < 3 {
+                        palette::rgb(0xe0, 0xb0, 0x30)
+                    } else if j == 5 - half {
+                        palette::rgb(0x3a, 0x8a, 0x4a)
+                    } else {
+                        palette::rgb(0x1e, 0x6a, 0x3a)
+                    };
                     fb.put(fx + 1 + i, fy - 44 + j + off, c);
                 }
             }

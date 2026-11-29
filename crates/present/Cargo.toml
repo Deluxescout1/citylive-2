@@ -19,6 +19,7 @@ wildlife = { path = "../wildlife" }
 sky = { path = "../sky" }
 world = { path = "../world" }
 locate = { path = "../locate" }
+fuelprice = { path = "../fuelprice" }
 update = { path = "../update" }
 weather_fx = { path = "../weather_fx" }
 bytemuck = "1.25"
@@ -45,4 +46,4 @@ windows-sys = { version = "0.59", features = [
 
 [features]
 # Live weather needs the pure-Rust HTTPS client in `world` (B27 item 1).
-net = ["world/net", "locate/net", "update/net"]
+net = ["world/net", "locate/net", "update/net", "fuelprice/net"]

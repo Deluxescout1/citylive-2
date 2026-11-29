@@ -26,7 +26,7 @@
 use crate::bands::Bands;
 use crate::city::{CityObj, LandmarkKind, ObjKind, Stage};
 use crate::framebuffer::{Framebuffer, Rect};
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::palette::{self, rgb, Color};
 use crate::scene::KitSprite;
 use map::TileMap;
@@ -47,14 +47,28 @@ pub const STEAM_RISE: i32 = 22;
 
 /// A screen's brightness by the residents' clock (brief item 6): full until
 /// 01:00, dimming across the next hour, dark from 02:00 until it opens again.
+///
+/// B304: the dark stretch is the **small hours only**. The first version
+/// returned 0 for every hour past 02:00, so every screen in the city was dark
+/// from two in the morning until one the next night — all evening and through
+/// the night, when dusk is exactly when the screens should burn brightest.
+/// Unlit, a screen is drawn as its pale daytime board (no glow, no wall wash),
+/// which is what read as "small coloured cards floating in front of the
+/// towers" at dusk. The screens come back on for the morning commute.
 pub fn screen_dim(hour: f32) -> f32 {
     let h = hour.rem_euclid(24.0);
-    if h < 1.0 {
+    if (0.0..1.0).contains(&h) || h >= 8.0 {
+        // The night out (00:00–01:00) and the day's sessions from 08:00.
         1.0
-    } else if h >= 2.0 {
+    } else if h < 2.0 {
+        // Last orders: the picture fades over the hour after one.
+        2.0 - h
+    } else if h < 6.0 {
+        // The dead stretch: dark until the street comes back for the morning.
         0.0
     } else {
-        1.0 - (h - 1.0)
+        // Waking up over the two hours before eight.
+        (h - 6.0) * 0.5
     }
 }
 
@@ -309,26 +323,51 @@ impl Land {
 /// Invented glyphs: 3x5 marks that read as lettering at 1× and spell nothing.
 /// There is deliberately no alphabet: [`rune`] maps every glyph to a private-use
 /// code point, so no real word or brand can be composed (D75).
+///
+/// B304: the marks are **mixed width and mixed height** on purpose. The first
+/// set was eighteen 3-px boxes of the same size, so a row of them read as a
+/// number ("529", "829") rather than as a word — the owner's "coloured boards with
+/// numbers". Two-column marks give a narrow `i`/`l`/`E` rhythm, and the marks
+/// with no top row ([`glyph_ascender`] false) are a head shorter, so a run of
+/// them has the uneven baseline of lettering.
 pub const GLYPHS: [u16; 18] = [
-    0b111_101_101_101_111, // ring
-    0b110_010_010_010_111, // stem with a foot
-    0b111_001_101_100_111, // top bar
-    0b111_001_111_001_111, // double bar
-    0b101_101_111_001_001, // fork
-    0b111_100_110_001_111, // hook
-    0b110_101_101_101_110, // arch
+    0b110_100_110_100_100, // narrow E: two bars and a spine
+    0b000_110_010_010_110, // narrow n: a shoulder and two legs
+    0b010_010_010_010_100, // narrow j: a stem with a tail
+    0b000_110_010_010_010, // narrow p: a bowl on a stem
+    0b000_010_010_010_010, // small x-height stem
+    0b010_100_010_001_010, // narrow s: a lean
     0b111_001_010_100_111, // zig
-    0b101_101_101_101_111, // grid
+    0b101_101_111_101_101, // lattice
     0b010_101_111_001_010, // arrow
     0b111_100_111_100_111, // ladder
     0b101_001_010_100_101, // cross
-    0b111_010_010_010_111, // pillar
-    0b100_110_101_101_101, // flag
     0b001_010_111_010_001, // star
-    0b111_000_111_000_111, // stripes
     0b101_111_101_101_101, // crown
-    0b111_101_111_101_101, // box
+    0b110_101_110_101_110, // lobes
+    0b011_100_010_001_110, // s
+    0b101_101_101_111_001, // a leg
+    0b000_111_101_101_111, // small block
+    0b111_000_111_000_111, // stripes
 ];
+
+/// How many columns a glyph actually uses (2 or 3): the narrow marks are what
+/// give a row of lettering its rhythm. Trailing empty columns are never drawn.
+pub fn glyph_width(g: u16) -> i32 {
+    for w in (2..=3).rev() {
+        let col = w - 1;
+        if (0..5).any(|r| g & (1 << (14 - (r * 3 + col))) != 0) {
+            return w;
+        }
+    }
+    1
+}
+
+/// Does the glyph reach its top row? A mark that does not is a head shorter, so
+/// a row of lettering mixes heights the way lower-case type does.
+pub fn glyph_ascender(g: u16) -> bool {
+    (0..3).any(|c| g & (1 << (14 - c)) != 0)
+}
 
 /// The private-use rune a glyph stands for: every one is outside ASCII, so a
 /// sign can never spell a word from any alphabet (used by the banned-word test).
@@ -519,6 +558,10 @@ pub struct Plan {
     px: Vec<(i32, i32)>,
     /// The pavement pixel under each sign (for the coloured light).
     spill_px: Vec<(i32, i32)>,
+    /// B268: the ground height (world z, px) under each spot's pavement — the
+    /// lot's own floor. A pool projected at z = 0 landed far below a terrace
+    /// or podium lot's sign and read as a floating saucer on empty ground.
+    floor: Vec<f32>,
     beacon_px: Vec<(i32, i32)>,
     vent_px: Vec<(i32, i32)>,
     pool_px: Option<(i32, i32)>,
@@ -526,6 +569,14 @@ pub struct Plan {
     /// on the roads and the facades around it and not through a nearer block.
     pool_key: u16,
     rects: Vec<Rect>,
+    /// B162/B174: everything a spot can paint, not just its own panel: the
+    /// slanted panel, the pavement pool, the wet smear and the wall wash. A
+    /// damaged rectangle that touches only that light must still repaint it,
+    /// or a partial frame differs from the full one. `rects` stays the
+    /// panel's own box (the animation's damage).
+    reach: Vec<Rect>,
+    /// The tallest `reach`, so a rectangle looks back far enough up the bands.
+    reach_h: i32,
     bands: Bands,
     height: i32,
     /// How many distinct signed designs the plan holds.
@@ -556,13 +607,16 @@ impl Plan {
     pub fn project(&mut self, cam: &Camera, height: i32) {
         self.px.clear();
         self.spill_px.clear();
+        // (`floor` is build-time data like `spots` itself.)
         self.beacon_px.clear();
         self.vent_px.clear();
         self.rects.clear();
+        self.reach.clear();
+        self.reach_h = 0;
         self.height = height;
         self.px.reserve(self.spots.len());
         self.rects.reserve(self.spots.len());
-        for s in &self.spots {
+        for (i, s) in self.spots.iter().enumerate() {
             let p = cam.project(s.wx, s.wy, s.z.round() as i32);
             let (x, y) = (p.0.round() as i32, p.1.round() as i32);
             // A banner reaches sideways; the box is generous by one arm/leg.
@@ -575,9 +629,25 @@ impl Plan {
             } else {
                 (s.wx, s.wy + 1.2)
             };
-            let g = cam.project(gx, gy, 0);
-            self.spill_px.push((g.0.round() as i32, g.1.round() as i32));
-            self.rects.push(Rect::new(x - 1, y - h, x + w, y + 2));
+            // B268: the pool sits on the lot's own floor, not on sea level (see `floor`).
+            let g = cam.project(gx, gy, self.floor.get(i).copied().unwrap_or(0.0).round() as i32);
+            let ground = (g.0.round() as i32, g.1.round() as i32);
+            self.spill_px.push(ground);
+            // B174: most forms draw centred on the anchor (`x - w / 2`), a blade
+            // from the anchor out (`x + 1`): the box holds both, or the left
+            // half of a centred panel is neither culled in nor damaged.
+            let r = Rect::new(x - s.w as i32 / 2 - 2, y - h, x + w, y + 2);
+            self.rects.push(r);
+            // B162/B174: everything the spot paints. A wall panel follows the
+            // wall's 2:1 slope (`slant_fill`: a column moves by up to w/4 px),
+            // and `glow_boxes` is the pool (with the wet smear) and the wash
+            // exactly as `glow` paints them.
+            let rise = s.w as i32 / 4 + 1;
+            let panel = Rect::new(r.x0, r.y0 - rise, r.x1, r.y1 + rise);
+            let (pool_box, wash_box) = glow_boxes(s, x, y, ground);
+            let reach = panel.union(&pool_box).union(&wash_box);
+            self.reach_h = self.reach_h.max(reach.y1 - reach.y0);
+            self.reach.push(reach);
         }
         self.beacon_px.reserve(self.beacons.len());
         for b in &self.beacons {
@@ -596,15 +666,18 @@ impl Plan {
             self.pool_key = crate::actors::static_key((p.wx.floor() + p.wy.floor()) as i32, false);
         }
         self.bands
-            .rebuild(height, self.rects.iter().enumerate().map(|(i, r)| (r.y0, i as u32)));
+            .rebuild(height, self.reach.iter().enumerate().map(|(i, r)| (r.y0, i as u32)));
     }
 
     /// Visible spots in painter order for `clip`: the band index keeps a damaged
     /// rectangle's cost proportional to the signs on its rows.
     pub fn for_each_visible(&self, clip: Rect, mut f: impl FnMut(usize)) {
-        self.bands.for_each(clip, 0, |i| {
+        // B174: a spot is keyed by the top of everything it paints, so a
+        // rectangle below that top must look back up the bands by the tallest
+        // reach (pad 0 skipped a tall sign, or a glow, starting a band higher).
+        self.bands.for_each(clip, self.reach_h, |i| {
             let i = i as usize;
-            if self.rects[i].intersects(&clip) {
+            if self.reach[i].intersects(&clip) {
                 f(i);
             }
         });
@@ -884,7 +957,7 @@ pub fn build_in(
             if population >= SQUARE_POP {
                 // The junction itself, lit like day (D80's "whole junction").
                 let z = map
-                    .map(|m| m.surface_level_at(sx, sy) * HEIGHT_UNIT as f32)
+                    .map(|m| m.surface_level_at(sx, sy) * height_unit() as f32)
                     .unwrap_or(0.0);
                 plan.pool = Some(SquarePool {
                     wx: sx,
@@ -915,7 +988,7 @@ pub fn build_in(
         if fx1 - fx0 < 0.4 || fy1 - fy0 < 0.4 {
             continue;
         }
-        let base = o.level as i32 * HEIGHT_UNIT;
+        let base = o.level as i32 * height_unit();
         let walls_len = ((fx1 - fx0) + (fy1 - fy0)) * 0.5;
         let mut n = wanted(o, ch, weight);
         if n == 0 {
@@ -923,36 +996,12 @@ pub fn build_in(
         }
         // A balcony-wide facade cannot hold four signs: cap by its length.
         let cap = match ch {
-            Character::Neon => 12,
-            Character::Square => 5,
+            Character::Neon => 5,
+            Character::Square => 4,
             _ => 2,
         };
         n = n.min(cap.max(1));
         for k in 0..n {
-            // Width/height per form: a blade is tall and thin, a billboard wide.
-            let (form, w, h, mut z, flags) = pick(o, ch, k, n, top, walls_len, salt_for(k), land);
-            let mut h = h;
-            if !matches!(form, Form::Crown | Form::Rooftop) {
-                // A stack climbs the whole facade: evenly spaced from the shop
-                // fronts to just under the roof, whatever the building's height.
-                if matches!(ch, Character::Neon | Character::Square) {
-                    let room = (top - 10.0).max(8.0);
-                    let f = (k as f32 + 0.7) / (n as f32 + 0.7);
-                    z = 8.0 + room * f + h01(o.seed, 61 + k as u64) * 3.0;
-                }
-                // A panel never hangs past its own roof: a three-floor blade on a
-                // one-storey shop would float over the skyline.
-                h = h.min((top - 4.0).max(6.0) as u8).max(2);
-                // `z` is where the sign's top edge sits: hang it on the wall, a
-                // little above the ground, and keep it below the roofline.
-                z = z.max(h as f32 + 2.0);
-                if z > top - 1.5 {
-                    z = top - 1.5;
-                }
-                if z - (h as f32) < 1.0 {
-                    continue;
-                }
-            }
             // Face: the street side if it is one of the two the camera sees. In
             // a shelf district the signs alternate faces, so a stack climbs both
             // corners of the building and the block reads from either side.
@@ -979,14 +1028,52 @@ pub fn build_in(
                 _ => 0,
                 }
             };
+            // Width/height per form: a blade is tall and thin, a billboard wide.
+            let (form, w, h, mut z, flags) = pick(o, ch, k, n, top, walls_len, salt_for(k), land);
+            let mut h = h;
+            if !matches!(form, Form::Crown | Form::Rooftop) {
+                // A stack climbs the whole facade: evenly spaced from the shop
+                // fronts to just under the roof, whatever the building's height.
+                if matches!(ch, Character::Neon | Character::Square) {
+                    let room = (top - 10.0).max(8.0);
+                    let f = (k as f32 + 0.7) / (n as f32 + 0.7);
+                    z = 8.0 + room * f + h01(o.seed, 61 + k as u64) * 3.0;
+                }
+                // A panel never hangs past its own roof: a three-floor blade on a
+                // one-storey shop would float over the skyline.
+                h = h.min((top - 4.0).max(6.0) as u8).max(2);
+                // `z` is the bottom anchor of the sign on screen: keep the full
+                // panel above ground and below the roofline.
+                z = z.max(2.0);
+                let ceiling = (top - h as f32 - 1.5).max(2.0);
+                if z > ceiling {
+                    z = ceiling;
+                }
+                if top < h as f32 + 3.0 && o.storeys <= 1 {
+                    z = (top - h as f32).max(1.0);
+                }
+            }
             // Keep the panel on its facade: a wall is `face_len` tiles long (32 px
             // a tile across the screen), so a wide board near the corner would
             // hang off it. The anchor stays central and the width is clamped. A
             // wrapped screen (the square's corner) is allowed to run wider.
             let face_len = if face == 0 { fy1 - fy0 } else { fx1 - fx0 };
-            let face_px = (face_len * 32.0).max(6.0);
+            // One tile edge across the screen: 32 px on the old and product
+            // views, 64 on the hidden zoom tile (D108), so the fit holds at any
+            // scale instead of only at the one the art was written for.
+            let tile_edge = (map::iso_consts::tile_w() / 2) as f32;
+            let face_px = (face_len * tile_edge).max(6.0);
             let share = if ch == Character::Square { 0.90 } else { 0.66 };
-            let w = (w as f32).min(face_px * share).max(4.0) as u8;
+            let mut w = (w as f32).min(face_px * share).max(4.0) as u8;
+            // B304: width alone is not enough — a board anchored near a corner
+            // hung half its length past the wall's end, out over the gap beside
+            // the tower, which reads as a card in mid-air. A slanted panel reaches
+            // three quarters of its width to either side of the anchor, so shrink
+            // it to fit half the face and keep the anchor that far from both ends.
+            let reach = |w: u8| w as f32 * 0.75 + 1.0;
+            if reach(w) > face_px * 0.5 {
+                w = ((face_px * 0.5 - 1.0) / 0.75).floor().clamp(4.0, 255.0) as u8;
+            }
             // Signs spread along the facade, not bunched in its middle: a dense
             // quarter's wall is covered from corner to corner.
             let fpos = if matches!(ch, Character::Neon | Character::Square) {
@@ -994,11 +1081,28 @@ pub fn build_in(
             } else {
                 0.30 + h01(o.seed, 41 + k as u64) * 0.40
             };
-            let (wx, wy) = if face == 0 {
+            let margin = (reach(w) / face_px).min(0.5);
+            let fpos = if margin < 0.5 { fpos.clamp(margin, 1.0 - margin) } else { 0.5 };
+            let (mut wx, mut wy) = if face == 0 {
                 (fx1, fy0 + (fy1 - fy0) * fpos)
             } else {
                 (fx0 + (fx1 - fx0) * fpos, fy1)
             };
+            let kit_spr = (o.kit != 0).then(|| kit.get(o.kit as usize - 1)).flatten();
+            if let Some(ks) = kit_spr {
+                if !matches!(form, Form::Crown | Form::Rooftop | Form::Banner | Form::String) {
+                    if let Some((nx, ny, nz, nw)) =
+                        fit_wall_on_kit(ks, o, fx0, fy0, fx1, fy1, face, form, fpos, w, h, z)
+                    {
+                        wx = nx;
+                        wy = ny;
+                        z = nz;
+                        w = nw;
+                    } else {
+                        continue;
+                    }
+                }
+            }
             // Colour: the character's palette, but a neighbour gets another.
             let np = ch.palette().len();
             let mut pal = hi(o.seed, 71 + k as u64, np as u32) as u8;
@@ -1074,22 +1178,45 @@ pub fn build_in(
             plan.chars[ch.index()] += 1;
             plan.forms[form as usize] += 1;
             plan.spots.push(spot);
+            plan.floor.push(base as f32);
             if wrap {
-                // The other wall at the same corner, a high fpos so the two meet.
-                let fp = 0.88;
-                let (wx2, wy2) = if face == 0 {
+                // The other wall at the same corner, a high fpos so the two meet
+                // (kept clear of that wall's own end, as the first panel is).
+                let fp = (1.0 - margin).clamp(0.5, 0.95);
+                let (mut wx2, mut wy2) = if face == 0 {
                     (fx0 + (fx1 - fx0) * fp, fy1)
                 } else {
                     (fx1, fy0 + (fy1 - fy0) * fp)
                 };
-                plan.forms[form as usize] += 1;
-                plan.spots.push(Spot {
-                    wx: wx2,
-                    wy: wy2,
-                    face: 1 - face,
-                    flags: spot.flags | WRAP,
-                    ..spot
-                });
+                let (mut z2, mut w2, mut ok2) = (z, w, true);
+                if let Some(ks) = kit_spr {
+                    if !matches!(form, Form::Crown | Form::Rooftop | Form::Banner | Form::String) {
+                        if let Some((nx, ny, nz, nw)) =
+                            fit_wall_on_kit(ks, o, fx0, fy0, fx1, fy1, 1 - face, form, fp, w, h, z)
+                        {
+                            wx2 = nx;
+                            wy2 = ny;
+                            z2 = nz;
+                            w2 = nw;
+                        } else {
+                            ok2 = false;
+                        }
+                    }
+                }
+                if ok2 {
+                    plan.forms[form as usize] += 1;
+                    let wrap_ground = base as f32;
+                    plan.floor.push(wrap_ground);
+                    plan.spots.push(Spot {
+                        wx: wx2,
+                        wy: wy2,
+                        z: base as f32 + z2,
+                        w: w2,
+                        face: 1 - face,
+                        flags: spot.flags | WRAP,
+                        ..spot
+                    });
+                }
             }
             // Aviation lights: the tallest towers get one, at the very top.
             if matches!(o.kind, ObjKind::Tower) && top > 58.0 && k == 0 {
@@ -1269,6 +1396,116 @@ fn walls(o: &CityObj, kit: &[KitSprite]) -> (f32, f32, f32, f32, f32) {
     )
 }
 
+/// B268 (H258 06): keep every wall sign backed by real building pixels on its
+/// `KitSprite` facade. A setback tower or plaza-surrounded building has empty
+/// sky or lower terrace roof at the outer ground-floor `foot` at height `z`;
+/// scaling the anchor inward toward the tower centre moves the sign onto the
+/// real setback wall, and only signs where no wall backs them are dropped.
+#[allow(clippy::too_many_arguments)]
+fn fit_wall_on_kit(
+    k: &KitSprite,
+    o: &CityObj,
+    fx0: f32,
+    fy0: f32,
+    fx1: f32,
+    fy1: f32,
+    face: u8,
+    form: Form,
+    fpos: f32,
+    w: u8,
+    h: u8,
+    z_local: f32,
+) -> Option<(f32, f32, f32, u8)> {
+    if k.w == 0 || k.h == 0 || k.px.len() != k.w * k.h {
+        return Some((
+            if face == 0 { fx1 } else { fx0 + (fx1 - fx0) * fpos },
+            if face == 0 { fy0 + (fy1 - fy0) * fpos } else { fy1 },
+            z_local,
+            w,
+        ));
+    }
+    let hw = map::iso_consts::half_w() as f32;
+    let hh = map::iso_consts::half_h() as f32;
+    let lx0 = fx0 - o.x as f32;
+    let ly0 = fy0 - o.y as f32;
+    let lx1 = fx1 - o.x as f32;
+    let ly1 = fy1 - o.y as f32;
+    let (cx, cy) = ((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5);
+    let slope = if face == 0 { 1 } else { -1 };
+    let wall_at = |px: i32, py: i32, allow_ledge: bool| -> bool {
+        if px < 0 || py < 0 || px >= k.w as i32 || py >= k.h as i32 {
+            return false;
+        }
+        let idx = py as usize * k.w + px as usize;
+        if k.px[idx] == 0 {
+            return false;
+        }
+        if !k.surf.is_empty() {
+            let s = k.surf_at(px as usize, py as usize);
+            let ok_surf = s == crate::snow::NONE || (allow_ledge && s == crate::snow::LEDGE);
+            if !ok_surf {
+                return false;
+            }
+        }
+        true
+    };
+    let fits_at = |lx: f32, ly: f32, lz: f32, cw: u8| -> bool {
+        let sx = (k.ox as f32 + (lx - ly) * hw).round() as i32;
+        let sy = (k.oy as f32 + (lx + ly) * hh - lz).round() as i32;
+        let hi = (h as i32).max(2);
+        let top_y = sy - hi + 1;
+        let mid_y = sy - hi / 2;
+        let bot_y = sy - 1;
+        if matches!(form, Form::Blade | Form::Bracket) {
+            return wall_at(sx, bot_y, false)
+                && wall_at(sx, mid_y, false)
+                && wall_at(sx, top_y, true);
+        }
+        let half = ((cw as i32) / 2 - 1).max(1);
+        for dx in [-half, 0, half] {
+            let dy = dx * slope / 2;
+            if !wall_at(sx + dx, bot_y + dy, false)
+                || !wall_at(sx + dx, mid_y + dy, false)
+                || !wall_at(sx + dx, top_y + dy, true)
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    let narrowed = ((w as usize * 2) / 3).max(4) as u8;
+    let dzs: &[f32] = &[0.0, -4.0, -8.0];
+    for &dz in dzs {
+        let lz = z_local + dz;
+        if lz < 2.0 {
+            continue;
+        }
+        let candidates: &[(f32, u8)] = if narrowed < w {
+            &[(fpos, w), (0.5, w), (0.5, narrowed)]
+        } else {
+            &[(fpos, w), (0.5, w)]
+        };
+        for &(fp, cw) in candidates {
+            let (lx_edge, ly_edge) = if face == 0 {
+                (lx1, ly0 + (ly1 - ly0) * fp)
+            } else {
+                (lx0 + (lx1 - lx0) * fp, ly1)
+            };
+            let mut s = 1.0f32;
+            while s >= 0.25 {
+                let lx = cx + (lx_edge - cx) * s;
+                let ly = cy + (ly_edge - cy) * s;
+                if fits_at(lx, ly, lz, cw) {
+                    return Some((o.x as f32 + lx, o.y as f32 + ly, lz, cw));
+                }
+                s -= 0.04;
+            }
+        }
+    }
+    None
+}
+
 /// How many signs a lot wants, before the facade cap. `w` is the lot's weight
 /// in its anchored block (1 in the core, ~0.3 at the rim), so the neon quarter
 /// is wall-to-wall where it matters and thins towards its edge (brief item 2).
@@ -1289,27 +1526,28 @@ fn wanted(o: &CityObj, ch: Character, w: f32) -> usize {
         // D80: the quarter is wall-to-wall signage — every building in it wears
         // signs, whatever its use (a tower's base is a row of shops).
         Character::Neon => {
+            // B162: a block of signs, not a wall of them (the owner: "the signs are
+            // everywhere"). Half the stack the quarter carried at the old scale:
+            // the buildings are drawn twice the size now, so each sign reads
+            // twice as big.
             if w >= 0.85 {
-                // Wall to wall: a Mong Kok block is a stack of signs with a
-                // building behind it. The quarter is commerce only now, so the
-                // buildings that *do* stand in it carry the whole wall.
-                8 + (h * 3.99) as usize
+                // The core of the quarter: a stack on the facade, but one a
+                // person can count (3-5, was 8-11).
+                3 + (h * 2.99) as usize
             } else if w >= 0.6 {
-                5 + (h < 0.55) as usize
-            } else if h < 0.62 {
-                2
+                2 + (h < 0.45) as usize
+            } else if h < 0.50 {
+                1
             } else {
-                (h < 0.88) as usize
+                0
             }
         }
         // The square wraps its facades: three or four big panels next to it,
         // two or three on the blocks behind.
         Character::Square => {
             if w >= 0.85 {
-                4
-            } else if w >= 0.55 {
                 3
-            } else if h < 0.62 {
+            } else if w >= 0.55 {
                 2
             } else {
                 1
@@ -1317,7 +1555,8 @@ fn wanted(o: &CityObj, ch: Character, w: f32) -> usize {
         }
         Character::HighStreet => {
             if commercial(o.kind) || matches!(o.kind, ObjKind::Landmark(LandmarkKind::Museum)) {
-                1 + (h < 0.45) as usize
+                // B162: one board per shop front.
+                1
             } else {
                 0
             }
@@ -1654,7 +1893,7 @@ fn occluders(objects: &[CityObj], cam: &Camera) -> Vec<(i32, Rect)> {
         if matches!(o.kind, ObjKind::Park | ObjKind::Landmark(LandmarkKind::Plaza)) {
             continue;
         }
-        let base = o.level as i32 * HEIGHT_UNIT;
+        let base = o.level as i32 * height_unit();
         let wall = o.wall_height();
         // A tile is 32 px wide: the near corner (+x, +y) is the right edge, the
         // far corner the left one.
@@ -1679,10 +1918,10 @@ fn occluders(objects: &[CityObj], cam: &Camera) -> Vec<(i32, Rect)> {
 /// plane is hidden only by a *nearer* building standing in front of it.
 fn seen(cam: &Camera, map: Option<&TileMap>, boxes: &[(i32, Rect)], x: f32, y: f32) -> bool {
     let z = map
-        .map(|m| (m.surface_level_at(x, y) * HEIGHT_UNIT as f32).round() as i32)
+        .map(|m| (m.surface_level_at(x, y) * height_unit() as f32).round() as i32)
         .unwrap_or(0);
     let p = cam.project(x, y, z);
-    let d = (p.1 - cam.oy as f32) / (map::iso_consts::HALF_H as f32);
+    let d = (p.1 - cam.oy as f32) / (map::iso_consts::half_h() as f32);
     let (px, py) = (p.0.round() as i32, p.1.round() as i32);
     !boxes.iter().any(|&(bd, r)| {
         bd as f32 > d + 0.5 && px >= r.x0 && px < r.x1 && py >= r.y0 && py < r.y1
@@ -1781,23 +2020,56 @@ fn lit_colour(s: &Spot, land: Land) -> Color {
 
 /// Draw every visible sign and beacon in `clip`. `plan` must have been
 /// projected for the camera in force.
-pub fn draw(plan: &Plan, fb: &mut Framebuffer, clip: Rect, look: &Look, depth: Option<&[u16]>) {
+/// B162: is there a wall, a roof or a prop (anything the static layer tags as
+/// standing) within 3 px of the sign's anchor? Shared by the draw and the tests.
+pub fn on_a_wall(static_px: &[Color], w: i32, h: i32, x: i32, y: i32, s: &Spot) -> bool {
+    if x < 4 || y < 4 || x >= w - 4 || y >= h - 4 {
+        return true; // off the frame's edge: not judged
+    }
+    let rows = [y - (s.h as i32) / 2, y - 2, y + 2];
+    for ry in rows {
+        if ry < 0 || ry >= h {
+            continue;
+        }
+        for dx in -3..=3 {
+            let c = static_px.get((ry * w + x + dx) as usize).copied().unwrap_or(0);
+            let a = palette::alpha(c);
+            if a == crate::framebuffer::TAG_BUILT || a == crate::framebuffer::TAG_PROP {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn draw(plan: &Plan, fb: &mut Framebuffer, clip: Rect, look: &Look, depth: Option<&[u16]>, walls: Option<&[Color]>) {
     if plan.spots.is_empty() && plan.vents.is_empty() && plan.pool.is_none() {
         return;
     }
-    let b = fb.bounds();
-    let (w, h) = (b.x1, b.y1);
+    // The frame's size, not the band a composite worker holds (B269).
+    let (w, h) = (fb.w as i32, fb.h as i32);
     // The bright square first: the junction is lit like day, so its wash is the
     // base every panel around it sits in (D80, brief item 3).
     draw_pool(plan, fb, clip, look, depth, w, h);
     let mut drawn = 0usize;
     let mut blocked = 0usize;
+    let mut floating = 0usize;
     plan.for_each_visible(clip, |i| {
         let s = &plan.spots[i];
         let (x, y) = plan.screen(i);
         if let Some(d) = depth {
             if x >= 0 && y >= 0 && x < w && y < h && d[(y * w + x) as usize] > s.key {
                 blocked += 1;
+                return;
+            }
+        }
+        // B162: a sign hangs on a wall. Where the building the plan placed it
+        // on is not drawn under it (a sprite that does not fill its lot, a
+        // lot that was cleared, a tower whose art sits elsewhere) it would
+        // float in the air: those are never drawn.
+        if let Some(st) = walls {
+            if !on_a_wall(st, w, h, x, y, s) {
+                floating += 1;
                 return;
             }
         }
@@ -1819,11 +2091,12 @@ pub fn draw(plan: &Plan, fb: &mut Framebuffer, clip: Rect, look: &Look, depth: O
         keys.sort_unstable();
         keys.dedup();
         eprintln!(
-            "sign draw: {} spots, {} drawn ({} animated), {} blocked at the anchor, {} distinct designs on screen, {} vents, square {:?}, clip {:?}",
+            "sign draw: {} spots, {} drawn ({} animated), {} blocked at the anchor, {} not on a wall, {} distinct designs on screen, {} vents, square {:?}, clip {:?}",
             plan.spots.len(),
             drawn,
             plan.spots.iter().enumerate().filter(|(i, s)| animated(s.flags) && plan.rect(*i).intersects(&clip)).count(),
             blocked,
+            floating,
             keys.len(),
             plan.vents.len(),
             plan.square,
@@ -2038,6 +2311,14 @@ fn paint(s: &Spot, look: &Look) -> Paint {
     let grey = palette::rgb(0x8c, 0x86, 0x7c);
     let painted = palette::mix(palette::shade(c, 0.70), grey, 0.28);
     let painted_dark = palette::mix(palette::shade(c, 0.30), grey, 0.34);
+    // B304: a board **that is not lit** belongs to the light it stands in. At
+    // dusk and night the city goes dark and a closed sign is a dark plate on a
+    // dark wall; drawn with its daytime colours it stayed a pale pastel card
+    // that looked pasted in front of the tower, which is what the owner saw. Keep a
+    // fifth of the colour so a boarded-up shop still reads as a board.
+    let shut = 1.0 - 0.80 * look.night.clamp(0.0, 1.0) * (1.0 - lit);
+    let painted = palette::shade(painted, shut);
+    let painted_dark = palette::shade(painted_dark, shut);
     let f = s.form();
     let (body, edge, ink) = if is_panel(f) {
         (
@@ -2275,8 +2556,10 @@ fn draw_spot(
         Form::Billboard => {
             let (px, py, slope) = (x - w / 2, y - h, slope_of(s));
             slant_fill(fb, px, py, w, h, slope, p.edge);
-            // Two painted halves, so the panel reads as a poster.
-            let split = (w / 2).clamp(2, w - 2);
+            // Two painted halves, so the panel reads as a poster. A sign only a
+            // few pixels wide has no halves to split; keep the bounds in order
+            // (B166, the same clamp pattern).
+            let split = (w / 2).clamp(2, (w - 2).max(2));
             let other = palette::mix(p.glow, palette::shade(p.glow, 0.42), 0.55);
             let a = if lit > 0.0 { p.glow } else { p.body };
             let b = if lit > 0.0 { other } else { palette::shade(p.body, 1.15) };
@@ -2400,6 +2683,9 @@ fn draw_spot(
                 }
             }
         }
+        // B162: a crown is a light: by day it is not there (it used to leave a
+        // dark 1-px dash on every tower top, floating once the haze took the roof).
+        Form::Crown if lit <= 0.02 => {}
         Form::Crown => {
             // A crown band along the roof edge, in the tower's own colour, with a
             // slow colour cycle on a few (D80: an occasional slow change).
@@ -2432,6 +2718,42 @@ fn draw_spot(
 
 /// How much light a form throws: the big bright things (screens, billboards,
 /// blades, marquees) wash the street; a window pane barely does.
+/// How far a form's glow throws: (pavement pool radius, wall wash, core).
+fn glow_shape(s: &Spot) -> (i32, i32, f32) {
+    match s.form() {
+        Form::Screen | Form::Billboard | Form::Marquee => (14, 6, 0.72),
+        Form::Blade | Form::Fascia | Form::Rooftop => (12, 7, 0.66),
+        Form::WallBox | Form::Bracket | Form::Banner | Form::Crown => (8, 4, 0.52),
+        Form::Window | Form::String => (5, 3, 0.34),
+    }
+}
+
+/// The two boxes [`glow`] paints in: the pavement pool (and the wet smear in
+/// it) and the wall's wash round the panel. Shared with the cull (B174), so a
+/// damaged rectangle repaints a glow that reaches it from outside the panel.
+fn glow_boxes(s: &Spot, x: i32, y: i32, ground: (i32, i32)) -> (Rect, Rect) {
+    let (pool_r, wash, _) = glow_shape(s);
+    let (w, hgt) = (s.w as i32, s.h as i32);
+    let r = (pool_r + w / 8).clamp(pool_r - 2, pool_r + 4);
+    // B268: the pool is a ground ellipse now (squashed 2:1 like the tiles), so
+    // it reaches up-screen half its depth as well as down it.
+    let rh = (r / 2).max(2);
+    let pool_box = Rect::new(
+        ground.0 - r - 2,
+        ground.1 - rh - 2,
+        ground.0 + r + 2,
+        ground.1 + rh + 3 + 20,
+    );
+    let cy = y - hgt / 2;
+    let wash_box = Rect::new(
+        x - w / 2 - wash - 1,
+        cy - hgt / 2 - wash - 1,
+        x + w / 2 + wash + 2,
+        cy + hgt / 2 + wash + 2,
+    );
+    (pool_box, wash_box)
+}
+
 fn glow_reach(s: &Spot) -> f32 {
     match s.form() {
         Form::Screen | Form::Billboard => 1.0,
@@ -2465,29 +2787,25 @@ fn glow(
     let hgt = s.h as i32;
     // How far a form throws: the big bright panels light the street, a window
     // pane only its own sill.
-    let (pool_r, wash, core) = match s.form() {
-        Form::Screen | Form::Billboard | Form::Marquee => (14, 6, 0.72),
-        Form::Blade | Form::Fascia | Form::Rooftop => (12, 7, 0.66),
-        Form::WallBox | Form::Bracket | Form::Banner | Form::Crown => (8, 4, 0.52),
-        Form::Window | Form::String => (5, 3, 0.34),
-    };
+    let (pool_r, wash, core) = glow_shape(s);
     let pool_col = palette::shade(c, 0.66);
     let face_col = palette::mix(palette::shade(c, 0.82), c, 0.30);
     // --- the pavement pool, in front of the wall the sign hangs on -----------
     // (A damaged rectangle only pays for the part of the glow it can see: this
     // is what keeps a night city's per-frame cost at a few small boxes.)
     let r = (pool_r + w / 8).clamp(pool_r - 2, pool_r + 4);
-    let pool_box = Rect::new(
-        ground.0 - r - 2,
-        ground.1 - 1,
-        ground.0 + r + 2,
-        ground.1 + r + 20,
-    );
+    let (pool_box, wash_box) = glow_boxes(s, x, y, ground);
     if clip.intersects(&pool_box) {
-    for j in 0..=r {
-        let t = j as f32 / r as f32;
-        let half = ((1.0 - t * t * 0.55) * r as f32) as i32;
-        let cov = core * a * (1.0 - t).powf(1.3);
+    // B268: a full ground-sitting ellipse, squashed 2:1 like the tiles' own
+    // diamonds. The old pool held only the rows below the anchor, so its top
+    // was a straight cut and the whole pool floated off the ground under a
+    // sign.
+    let rh = (r / 2).max(2);
+    for jj in 0..=(rh * 2) {
+        let j = jj - rh;
+        let t = (j.abs() as f32 / rh as f32).max(0.0);
+        let half = (r as f32 * (1.0 - t * t).max(0.0)) as i32;
+        let cov = core * a * (1.0 - t).powf(1.3) * 0.72;
         if cov < 0.03 {
             continue;
         }
@@ -2502,12 +2820,6 @@ fn glow(
     // blend) with a hot additive core, falling off over a few pixels, so a stack
     // of blades reads as a wall of light at 1x.
     let cy = y - hgt / 2;
-    let wash_box = Rect::new(
-        x - w / 2 - wash - 1,
-        cy - hgt / 2 - wash - 1,
-        x + w / 2 + wash + 2,
-        cy + hgt / 2 + wash + 2,
-    );
     if clip.intersects(&wash_box) {
     for dy in -(hgt / 2 + wash)..=(hgt / 2 + wash) {
         let t = (dy as f32 / (hgt as f32 / 2.0 + wash as f32)).abs();
@@ -2535,12 +2847,13 @@ fn glow(
     // --- a wet road holds the sign: a vertical smear below it ----------------
     if look.wet > 0.18 && clip.intersects(&pool_box) {
         let len = (4.0 + look.wet * 11.0) as i32;
+        let rh = (r / 2).max(2);
         for j in 0..len {
             let cov = 0.30 * look.wet * a * (1.0 - j as f32 / len as f32);
             let half = (w / 6).clamp(0, 4);
             for i in -half..=half {
                 let edge = 1.0 - (i.abs() as f32 / (half as f32 + 1.0)) * 0.5;
-                fb.add(ground.0 + i, ground.1 + 3 + j, c, cov * edge);
+                fb.add(ground.0 + i, ground.1 + rh + 3 + j, c, cov * edge);
             }
         }
     }
@@ -2598,17 +2911,24 @@ fn glyph_slanted(
     }
     let dy = |col: i32| (col - w / 2) * slope / 2;
     if h >= 6 && w >= 4 {
-        let cells = (w / 4).max(1);
-        for i in 0..cells {
+        // B304: a row of lettering, not a row of equal boxes: each mark takes its
+        // own width and the short ones sit a pixel lower.
+        let mut bx = x;
+        let mut i = 0;
+        while bx < x + w {
             let g = GLYPHS[(s.glyph as usize >> ((i * 3) % 16)) % GLYPHS.len()];
-            let bx = x + i * 4;
+            let gw = glyph_width(g);
+            // A mark with an empty top row is a lower-case shape: it is drawn in
+            // the bottom four rows of its cell, so the row mixes heights.
             for r in 0..5 {
-                for c in 0..3 {
+                for c in 0..gw {
                     if g & (1 << (14 - (r * 3 + c))) != 0 && bx + c < x + w {
                         fb.put(bx + c, y + r + dy(bx + c - x), ink);
                     }
                 }
             }
+            bx += gw + 1;
+            i += 1;
         }
         return;
     }
@@ -2634,17 +2954,20 @@ fn glyph_row(fb: &mut Pen, s: &Spot, x: i32, y: i32, w: i32, h: i32, ink: Color,
         return;
     }
     if h >= 5 && w >= 4 {
-        let cells = (w / 4).max(1);
-        for i in 0..cells {
+        let mut bx = x;
+        let mut i = 0;
+        while bx < x + w {
             let g = GLYPHS[(s.glyph as usize >> ((i * 3) % 16)) % GLYPHS.len()];
-            let bx = x + i * 4;
+            let gw = glyph_width(g);
             for r in 0..5 {
-                for c in 0..3 {
-                    if g & (1 << (14 - (r * 3 + c))) != 0 && bx + c < x + w {
+                for c in 0..gw {
+                    if g & (1 << (14 - (r * 3 + c))) != 0 && bx + c < x + w && y + r < y + h {
                         fb.put(bx + c, y + r, ink);
                     }
                 }
             }
+            bx += gw + 1;
+            i += 1;
         }
         return;
     }
@@ -2750,6 +3073,8 @@ mod tests {
             front: 1,
             t: 0.0,
             kit: 0, wear: Default::default(),
+            driveway: 0,
+            arch: 0,
         }
     }
 
@@ -2886,8 +3211,8 @@ mod tests {
         let mut plan_a = plan_a;
         plan_a.project(&Camera::new(12, 18), 24);
         let mut plan_b = plan_a.clone();
-        draw(&plan_a, &mut a, bounds, &look_day, None);
-        draw(&mut plan_b, &mut b, bounds_b, &look_night, None);
+        draw(&plan_a, &mut a, bounds, &look_day, None, None);
+        draw(&mut plan_b, &mut b, bounds_b, &look_night, None, None);
         let bright = |fb: &Framebuffer| {
             fb.px().iter().filter(|&&p| p != 0).map(|&p| {
                 palette::r(p) as u32 + palette::g(p) as u32 + palette::b(p) as u32
@@ -2895,6 +3220,82 @@ mod tests {
         };
         assert!(bright(&a) > 0, "the panel exists by day");
         assert!(bright(&b) > bright(&a) + 60, "and it is much brighter at night");
+    }
+
+    /// B268 (H258 03): a sign's light pool sits on the lot's own floor. The old
+    /// z = 0 anchor dropped the pool one to three tiles below a terrace or
+    /// podium lot's sign — floating flat-topped pools on empty plaza.
+    #[test]
+    fn a_pool_sits_on_the_lot_floor() {
+        let shop = lot(10, 12, ObjKind::Shop, 3, 5); // level 2
+        let plan = build(&[shop], &[], &cam(), Land::Temperate, 800, 400);
+        assert!(!plan.spots.is_empty(), "the shop wears a sign");
+        let cam = cam();
+        let mut plan = plan;
+        plan.project(&cam, 1200);
+        assert_eq!(plan.spill_px.len(), plan.spots.len());
+        for (i, s) in plan.spots.iter().enumerate() {
+            let (gx, gy) = if s.face == 0 {
+                (s.wx + 1.2, s.wy)
+            } else {
+                (s.wx, s.wy + 1.2)
+            };
+            let want = cam.project(gx, gy, plan.floor[i].round() as i32);
+            assert_eq!(
+                plan.spill_px[i],
+                (want.0.round() as i32, want.1.round() as i32),
+                "spot {i} pool is on the lot's floor"
+            );
+        }
+    }
+
+    /// B268 (H258 03): the pool is a full ground ellipse — its top half reaches
+    /// up-screen like the tile diamonds, instead of a straight flat top.
+    #[test]
+    fn the_pool_of_light_reaches_up_the_ground_too() {
+        let spot = Spot {
+            wx: 10.0,
+            wy: 10.0,
+            z: 60.0, // the panel sits high, its wash off the pool strip
+            w: 20,
+            h: 6,
+            form: Form::Billboard as u8,
+            character: Character::HighStreet as u8,
+            pal: 0,
+            open: 0.0,
+            close: 48.0,
+            flags: SPILL,
+            glyph: 0x1234,
+            lot: 0,
+            face: 0,
+            key: 0,
+        };
+        let mut plan = Plan { spots: vec![spot], ..Default::default() };
+        let cam = Camera::new(80, -180);
+        plan.project(&cam, 1200);
+        let (gx, gy) = plan.spill_px[0];
+        let look = Look { night: 1.0, hour: 21.0, t: 0.0, wet: 0.0, land: Land::Temperate };
+        let mut fb = Framebuffer::new(160, 160);
+        let base = palette::rgb(40, 44, 52);
+        for y in 0..160 {
+            for x in 0..160 {
+                fb.px_mut()[y * 160 + x] = base;
+            }
+        }
+        draw(&plan, &mut fb, Rect::new(0, 0, 160, 160), &look, None, None);
+        // Rows above the ground point gain light (the pool's up-screen half).
+        let mut lit = 0;
+        for j in 1..=4 {
+            for i in -8..=8 {
+                let p = fb.px()[((gy - j) as usize) * 160 + (gx + i) as usize];
+                if p != base && (palette::r(p) + palette::g(p) + palette::b(p))
+                    > (palette::r(base) + palette::g(base) + palette::b(base))
+                {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit >= 6, "the pool's top half is missing ({lit} px lit above the ground row)");
     }
 
     #[test]
@@ -3062,6 +3463,142 @@ mod tests {
         assert!(s.lit_at(1.0, 2.5) > 0.9);
     }
 
+    /// B304: a screen burns at dusk and through the evening. The first
+    /// `screen_dim` was 0 for every hour from 02:00 on, so every screen in the
+    /// city was dark all evening and drawn as its pale daytime board — the
+    /// "small coloured cards" that looked pasted in front of the towers.
+    #[test]
+    fn screens_burn_at_dusk_and_come_back_in_the_morning() {
+        for h in [16.5f32, 17.0, 18.7, 20.25, 23.5] {
+            assert_eq!(screen_dim(h), 1.0, "a screen is on at {h}:00");
+        }
+        assert_eq!(screen_dim(3.5), 0.0, "and dark in the small hours");
+        assert_eq!(screen_dim(6.0), 0.0, "still dark before the morning");
+        assert!((screen_dim(7.0) - 0.5).abs() < 0.01, "warming up at seven");
+        assert_eq!(screen_dim(8.0), 1.0, "on for the day at eight");
+        // Through a Spot: a square's billboard at dusk is a lit panel, not a board.
+        let s = Spot {
+            wx: 0.0,
+            wy: 0.0,
+            z: 10.0,
+            w: 20,
+            h: 10,
+            form: Form::Screen as u8,
+            character: Character::Square as u8,
+            pal: 0,
+            open: 0.0,
+            close: 26.0,
+            flags: SCREEN | ALL_NIGHT,
+            glyph: 7,
+            lot: 3,
+            face: 0,
+            key: 0,
+        };
+        assert!(s.lit_at(1.0, 18.7) > 0.9, "a screen is lit at 18:40");
+        assert!(s.lit_at(1.0, 3.0) == 0.0, "and dark at three in the morning");
+    }
+
+    /// B304: a **closed** sign is a dark board in a dark street. Unlit panels
+    /// used to keep their daytime pastel colours whatever the hour, which is
+    /// what made them read as pale cards floating over the night city.
+    #[test]
+    fn an_unlit_board_goes_dark_at_night() {
+        let mut s = Spot {
+            wx: 0.0,
+            wy: 0.0,
+            z: 10.0,
+            w: 12,
+            h: 4,
+            form: Form::WallBox as u8,
+            character: Character::HighStreet as u8,
+            pal: 0,
+            open: 9.0,
+            close: 17.0,
+            flags: 0,
+            glyph: 7,
+            lot: 3,
+            face: 0,
+            key: 0,
+        };
+        let noon = Look { night: 0.0, hour: 12.0, t: 0.0, wet: 0.0, land: Land::Temperate };
+        let night = Look { night: 1.0, hour: 23.0, t: 0.0, wet: 0.0, land: Land::Temperate };
+        let pn = paint(&s, &noon);
+        let pd = paint(&s, &night);
+        assert_eq!(pn.lit, 0.0);
+        assert_eq!(pd.lit, 0.0);
+        let lum = |c: Color| {
+            let r = ((c >> 16) & 0xFF) as f32;
+            let g = ((c >> 8) & 0xFF) as f32;
+            let b = (c & 0xFF) as f32;
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        assert!(
+            lum(pd.body) < lum(pn.body) * 0.45,
+            "a shut board is dark at night: noon {:.0}, night {:.0}",
+            lum(pn.body),
+            lum(pd.body)
+        );
+        // ... and a lit one is unchanged by the same rule.
+        s.open = 0.0;
+        s.close = 26.0;
+        s.flags = ALL_NIGHT;
+        let pd = paint(&s, &night);
+        assert!(pd.lit > 0.9);
+        assert!(lum(pd.body) > lum(pn.body), "a lit panel is brighter than its day board");
+    }
+
+    /// B304: every wall panel stays on its own facade. A board anchored near a
+    /// corner used to hang half its length past the wall's end, out over the
+    /// gap beside the tower — the "card in mid-air". (Engine-art lots: the kit
+    /// path has its own fit, `fit_wall_on_kit`.)
+    #[test]
+    fn every_panel_stays_on_its_facade() {
+        let objs = big_city();
+        let c = cam();
+        let plan = build_in(&objs, &[], &wide_cam(), Land::Temperate, 1600, 900, TownStats { population: 9_000, era: 4 }, None);
+        let _ = (&c, &plan);
+        let mut checked = 0;
+        for s in &plan.spots {
+            if matches!(s.form(), Form::Crown | Form::Rooftop | Form::Banner | Form::String) {
+                continue;
+            }
+            let lx = (s.lot & 0xFFFF) as i32;
+            let ly = (s.lot >> 16) as i32;
+            let o = objs.iter().find(|o| o.x == lx && o.y == ly).expect("the spot's lot");
+            let (fx0, fy0, fx1, fy1, _) = walls(o, &[]);
+            let (a, b) = if s.face == 0 { ((fx1, fy0), (fx1, fy1)) } else { ((fx0, fy1), (fx1, fy1)) };
+            let cam = wide_cam();
+            let pa = cam.project(a.0, a.1, s.z.round() as i32);
+            let pb = cam.project(b.0, b.1, s.z.round() as i32);
+            let (lo, hi) = (pa.0.min(pb.0), pa.0.max(pb.0));
+            let (px, _) = plan.screen(plan.spots.iter().position(|t| std::ptr::eq(t, s)).unwrap_or(0));
+            let reach = s.w as f32 * 0.75;
+            assert!(
+                px as f32 - reach >= lo - 1.0 && px as f32 + reach <= hi + 1.0,
+                "a {} of lot ({lx},{ly}) spans {}..{} but its facade is {lo:.1}..{hi:.1}",
+                s.form().name(),
+                px as f32 - reach,
+                px as f32 + reach
+            );
+            checked += 1;
+        }
+        assert!(checked > 40, "the fixture should carry wall signs ({checked})");
+    }
+
+    /// B304: the marks read as lettering, not as digits: a row mixes two widths
+    /// and two baselines.
+    #[test]
+    fn the_glyphs_read_as_lettering() {
+        let widths: Vec<i32> = GLYPHS.iter().map(|&g| glyph_width(g)).collect();
+        assert!(widths.contains(&2), "some marks are narrow");
+        assert!(widths.contains(&3), "some marks are wide");
+        let short = GLYPHS.iter().filter(|&&g| !glyph_ascender(g)).count();
+        let tall = GLYPHS.iter().filter(|&&g| glyph_ascender(g)).count();
+        assert!(short >= 3 && tall >= 6, "both heights: {short} short, {tall} tall");
+        let narrow = widths.iter().filter(|&&w| w == 2).count();
+        assert!(narrow >= 4, "the narrow letters carry the rhythm: {narrow}");
+    }
+
     /// Brief item 6: a third of the square's screens scroll rather than cut.
     #[test]
     fn a_third_of_the_square_screens_scroll() {
@@ -3123,7 +3660,7 @@ mod tests {
                 land: Land::Temperate,
             };
             let clip = fb.bounds();
-            draw(&plan, &mut fb, clip, &look, None);
+            draw(&plan, &mut fb, clip, &look, None, None);
             (fb, plan.screen(0), plan.spill_px[0])
         };
         let (day, (x, y), ground) = build(0.0);
@@ -3143,6 +3680,76 @@ mod tests {
         let day_wall = lum(&day, x + 6, y - 10);
         let lit_wall = lum(&night, x + 6, y - 10);
         assert!(lit_wall > day_wall, "the wall takes it too: {day_wall} -> {lit_wall}");
+    }
+
+    /// B162: the wallpaper repaints only damaged rectangles (the pointer's, a bird's). Whatever a
+    /// sign throws (the pavement pool, the wet smear, the wall wash, a slanted panel) must be
+    /// repainted by a rectangle that touches only that light: the pixels a clipped draw puts down
+    /// inside the rectangle equal the full draw's.
+    #[test]
+    fn a_clipped_draw_equals_the_full_draw_inside_the_clip() {
+        let forms = [
+            Form::Blade, Form::WallBox, Form::Fascia, Form::Rooftop, Form::Billboard, Form::Screen,
+            Form::Marquee, Form::Bracket, Form::Banner, Form::String, Form::Crown, Form::Window,
+        ];
+        let mut spots = Vec::new();
+        for (k, f) in forms.iter().enumerate() {
+            for face in 0..2u8 {
+                spots.push(Spot {
+                    wx: 3.0 + k as f32 * 1.7,
+                    wy: 4.0 + face as f32 * 3.1 + (k % 3) as f32,
+                    z: 10.0 + (k * 9 % 40) as f32,
+                    w: 4 + (k as u8 * 5 % 24),
+                    h: 6 + (k as u8 * 7 % 40),
+                    form: *f as u8,
+                    character: (k % 6) as u8,
+                    pal: (k % 5) as u8,
+                    face,
+                    open: 0.0,
+                    close: 48.0,
+                    flags: SPILL,
+                    glyph: 0x5A5A + k as u32 * 977,
+                    lot: k as u32,
+                    key: 40,
+                });
+            }
+        }
+        let mut plan = Plan { spots, ..Default::default() };
+        let (w, h) = (360usize, 300usize);
+        plan.project(&Camera::new(120, -20), h as i32);
+        let mut base = Framebuffer::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                base.px_mut()[y * w + x] = palette::rgb(60 + (x % 40) as u8, 70 + (y % 50) as u8, 80);
+            }
+        }
+        for wet in [0.0f32, 0.9] {
+            let look = Look { night: 1.0, hour: 22.0, t: 1.3, wet, land: Land::Temperate };
+            let mut full = Framebuffer::new(w, h);
+            full.px_mut().copy_from_slice(base.px());
+            draw(&plan, &mut full, Rect::new(0, 0, w as i32, h as i32), &look, None, None);
+            let mut state = 0x2545_F491_4F6C_DD1Du64;
+            let mut next = |m: i32| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % m as u64) as i32
+            };
+            for _ in 0..400 {
+                let (rw, rh) = (3 + next(60), 2 + next(40));
+                let (x, y) = (next(w as i32 - rw), next(h as i32 - rh));
+                let r = Rect::new(x, y, x + rw, y + rh);
+                let mut part = Framebuffer::new(w, h);
+                part.px_mut().copy_from_slice(base.px());
+                draw(&plan, &mut part, r, &look, None, None);
+                for yy in r.y0..r.y1 {
+                    for xx in r.x0..r.x1 {
+                        let i = yy as usize * w + xx as usize;
+                        assert_eq!(part.px()[i], full.px()[i], "wet {wet}: rect {r:?} differs from the full draw at ({xx},{yy})");
+                    }
+                }
+            }
+        }
     }
 
     /// D80: the steam belongs to the neon quarter and nowhere else.
@@ -3168,5 +3775,76 @@ mod tests {
         let plan = build(&big_city(), &[], &cam(), Land::Temperate, 800, 400);
         assert!(plan.designs > 20, "distinct designs {} too few", plan.designs);
     }
-}
 
+    /// B162: a sign is only ever drawn against a wall. With no wall pixel near the
+    /// anchor it is skipped (it would float in the air); with one it is drawn.
+    #[test]
+    fn a_sign_with_no_wall_behind_it_is_not_drawn() {
+        let (w, h) = (64i32, 64i32);
+        let spot = Spot {
+            wx: 0.0, wy: 0.0, z: 0.0, w: 8, h: 8, form: Form::WallBox as u8, character: 2,
+            pal: 0, face: 0, open: 0.0, close: 24.0, flags: 0, glyph: 0, lot: 0, key: 0,
+        };
+        let empty = vec![0 as Color; (w * h) as usize];
+        assert!(!on_a_wall(&empty, w, h, 32, 32, &spot), "a sign over bare ground floats");
+        let mut wall = empty.clone();
+        for y in 20..40 {
+            for x in 30..34 {
+                wall[(y * w + x) as usize] = (crate::framebuffer::TAG_BUILT as u32) << 24 | 0x808080;
+            }
+        }
+        assert!(on_a_wall(&wall, w, h, 32, 32, &spot), "a sign on a wall is drawn");
+        let mut prop = empty.clone();
+        prop[(30 * w + 33) as usize] = (crate::framebuffer::TAG_PROP as u32) << 24 | 0x808080;
+        assert!(on_a_wall(&prop, w, h, 32, 32, &spot), "a post counts");
+        // 8 px from the wall is too far.
+        assert!(!on_a_wall(&wall, w, h, 40, 32, &spot), "a sign 6 px off the wall floats");
+    }
+
+    /// B174: a damaged rectangle must visit every sign that paints into it — a
+    /// tall panel whose top is a band or more above the rectangle, the left
+    /// half of a panel drawn centred on its anchor, and the glow's pool on the
+    /// pavement. (The pad-0 band lookup and the `x - 1` box skipped all three,
+    /// so a partial repaint dropped pieces a full frame drew.)
+    #[test]
+    fn a_damaged_rect_visits_every_sign_that_paints_into_it() {
+        let tall = Spot {
+            wx: 10.0,
+            wy: 10.0,
+            z: 0.0,
+            w: 6,
+            h: 200,
+            form: Form::Blade as u8,
+            character: Character::Neon as u8,
+            pal: 0,
+            open: 0.0,
+            close: 24.0,
+            flags: ALL_NIGHT,
+            glyph: 1,
+            lot: 1,
+            face: 0,
+            key: 0,
+        };
+        let wide = Spot { wx: 20.0, wy: 4.0, w: 40, h: 8, form: Form::WallBox as u8, lot: 2, ..tall };
+        let mut plan = Plan { spots: vec![tall, wide], ..Plan::default() };
+        let height = 1200;
+        plan.project(&cam(), height);
+        let seen = |plan: &Plan, r: Rect| {
+            let mut v = Vec::new();
+            plan.for_each_visible(r, |i| v.push(i));
+            v
+        };
+        // The tall blade: a small rect near its bottom, well below its top band.
+        let (x, y) = plan.screen(0);
+        let low = Rect::new(x + 2, y - 10, x + 4, y - 6);
+        assert!(seen(&plan, low).contains(&0), "the tall sign's lower half was skipped");
+        // The centred panel: a rect over its left half.
+        let (x, y) = plan.screen(1);
+        let left = Rect::new(x - 18, y - 6, x - 14, y - 2);
+        assert!(seen(&plan, left).contains(&1), "the centred sign's left half was skipped");
+        // Its glow's pool on the pavement in front of it.
+        let g = plan.spill_px[1];
+        let pool = Rect::new(g.0 - 1, g.1 + 2, g.0 + 1, g.1 + 4);
+        assert!(seen(&plan, pool).contains(&1), "the sign's pavement glow was skipped");
+    }
+}

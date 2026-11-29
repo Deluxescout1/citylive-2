@@ -10,7 +10,7 @@ use map::{Kind, TileMap};
 
 use crate::actors::{DEFAULT_CARS, DEFAULT_PEDS, Life};
 use crate::building::Building;
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::palette;
 use crate::palette::pal;
 
@@ -136,7 +136,7 @@ pub fn place_buildings(map: &mut TileMap, cam: &Camera, seed: u64, count: usize)
             ty,
             fw,
             fh,
-            base.min_level() as i32 * HEIGHT_UNIT,
+            base.min_level() as i32 * height_unit(),
             height,
             wall,
             roof,

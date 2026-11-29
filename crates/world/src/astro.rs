@@ -523,7 +523,7 @@ pub fn sun_ra_dec(ms: i64) -> RaDec {
 
 /// Nutation in longitude (deg) + the true obliquity (deg).
 /// Port of the old `ecNutation` (Meeus ch.22, low-precision terms).
-fn nutation(jd: f64) -> (f64, f64) {
+pub(crate) fn nutation(jd: f64) -> (f64, f64) {
     let t = (jd - 2_451_545.0) / 36_525.0;
     let om = 125.044_52 - 1_934.136_261 * t;
     let ls = 280.466_5 + 36_000.769_8 * t;
@@ -544,7 +544,7 @@ fn nutation(jd: f64) -> (f64, f64) {
 }
 
 /// Apparent Greenwich sidereal time (deg), port of the old `ecGAST`.
-fn gast(jd: f64) -> f64 {
+pub(crate) fn gast(jd: f64) -> f64 {
     let t = (jd - 2_451_545.0) / 36_525.0;
     let (dpsi, eps) = nutation(jd);
     let th = 280.460_618_37
@@ -555,7 +555,7 @@ fn gast(jd: f64) -> f64 {
 }
 
 /// Ecliptic (lon, lat deg) → equatorial RA (deg) / Dec (deg).
-fn ecl_to_eq(lon: f64, lat: f64, eps_deg: f64) -> RaDec {
+pub(crate) fn ecl_to_eq(lon: f64, lat: f64, eps_deg: f64) -> RaDec {
     let (sl, cl) = ((lon * DEG).sin(), (lon * DEG).cos());
     let (sb, cb) = ((lat * DEG).sin(), (lat * DEG).cos());
     let (se, ce) = ((eps_deg * DEG).sin(), (eps_deg * DEG).cos());
@@ -674,7 +674,7 @@ const EARTH_R: f64 = 6378.14;
 /// because the bug it warns about is the easy one to reintroduce).
 /// Geocentric → TOPOCENTRIC for the observer (Meeus ch.40).
 #[allow(clippy::too_many_arguments)]
-fn topo_ra_dec(ra_deg: f64, dec_deg: f64, dist_km: f64, jd: f64, lat: f64, lon: f64) -> (f64, f64, f64) {
+pub(crate) fn topo_ra_dec(ra_deg: f64, dec_deg: f64, dist_km: f64, jd: f64, lat: f64, lon: f64) -> (f64, f64, f64) {
     let u = (0.996_647_19 * (lat * DEG).tan()).atan();
     let rho_sin = 0.996_647_19 * u.sin();
     let rho_cos = u.cos();

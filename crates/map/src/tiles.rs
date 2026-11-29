@@ -16,6 +16,10 @@ pub struct River {
     pub exit: (i32, i32),
     pub entry_edge: Edge,
     pub exit_edge: Edge,
+    /// B171: the current, per tile (`w * h`): downstream direction in tile
+    /// space (unit vector) and speed 0..1 (fast in the middle of the channel,
+    /// slow against the banks). Zero speed = no river here. Drawing only.
+    pub flow: Vec<[f32; 3]>,
 }
 
 /// The sea along one side of the screen: one flat surface, a beach shelf and
@@ -156,6 +160,15 @@ pub struct TileMap {
     /// B70: the drawing layer that smooths open ground. Empty (everything flat
     /// and unlit) unless the renderer fills it in; the simulation never reads it.
     pub soft: SoftGround,
+    /// B223: what the world is made of (landform, water, features). A legacy
+    /// recipe (version 0) for every world the pre-B223 generator built.
+    pub recipe: crate::recipe::WorldRecipe,
+    /// B223: tributaries and the delta's distributaries (the main river is
+    /// `river`). Each flows downhill end to end and ends in another river, a
+    /// lake, the sea or the map edge.
+    pub tributaries: Vec<River>,
+    /// B223: where the recipe's secondary features stand (tile centre).
+    pub features: Vec<(crate::recipe::Feature, i32, i32)>,
 }
 
 /// B70: per-tile-corner data for smooth open ground, kept beside the tiles so
@@ -223,7 +236,21 @@ impl TileMap {
             landforms: Vec::new(),
             hills: Vec::new(),
             soft: SoftGround::default(),
+            recipe: crate::recipe::WorldRecipe::legacy(Biome::Temperate),
+            tributaries: Vec::new(),
+            features: Vec::new(),
         }
+    }
+
+    /// B171: the river's current at tile `(x, y)`: `(dx, dy, speed)` with
+    /// `(dx, dy)` the downstream unit vector in tile space, or `None` where
+    /// the map has no river current (lakes, sea, a map without a river).
+    pub fn river_flow(&self, x: i32, y: i32) -> Option<(f32, f32, f32)> {
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        let f = self.river.as_ref()?.flow.get(self.index(x, y))?;
+        (f[2] > 0.0).then_some((f[0], f[1], f[2]))
     }
 
     /// Which land this world is (D66).
@@ -257,6 +284,16 @@ impl TileMap {
         match self.neighbour {
             Some(n) if crate::biome::has_neighbour(self.blend_at(x, y), x, y, self.seed) => n,
             _ => self.biome,
+        }
+    }
+
+    /// B138d: the signed tongue field at a tile (positive where `biome_at` is
+    /// the neighbour). `-1` when there is no neighbour.
+    #[inline]
+    pub fn tongue_at(&self, x: i32, y: i32) -> f32 {
+        match self.neighbour {
+            Some(_) => crate::biome::tongue_value(self.blend_at(x, y), x, y, self.seed),
+            None => -1.0,
         }
     }
 
@@ -504,7 +541,14 @@ impl TileMap {
         let mut edge = |dist: f32, own: (f32, f32), other: (f32, f32)| {
             if dist < R {
                 let w = 0.5 * (1.0 - dist / R);
-                d += w * (self.surface_level_at(other.0, other.1) - self.surface_level_at(own.0, own.1));
+                let step = self.surface_level_at(other.0, other.1) - self.surface_level_at(own.0, own.1);
+                // B154: only a seam a road really climbs (a level or so) is
+                // eased. Beside a cliff or a steep bank the neighbour is a wall,
+                // not a way on: a car on a plot's edge was lifted 18 px up the
+                // hillside and drawn on the rock.
+                if step.abs() <= 1.5 {
+                    d += w * step;
+                }
             }
         };
         edge(u, (tx + E, fy), (tx - E, fy));
@@ -519,7 +563,7 @@ impl TileMap {
     /// its damage rectangle agree.
     #[inline]
     pub fn ground_px(&self, fx: f32, fy: f32) -> i32 {
-        (self.ground_level_at(fx, fy) * crate::iso_consts::HEIGHT_UNIT as f32).round() as i32
+        (self.ground_level_at(fx, fy) * crate::iso_consts::height_unit() as f32).round() as i32
     }
 
     pub fn count_trees(&self) -> usize {

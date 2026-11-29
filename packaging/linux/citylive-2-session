@@ -1,0 +1,127 @@
+#!/bin/sh
+# Select the right Citylive 2 presenter for the active desktop session.
+# Used by system-wide packages (.deb, .rpm, Arch PKGBUILD).
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+is_x11() {
+    [ "${XDG_SESSION_TYPE:-}" = x11 ] && return 0
+    # A Wayland session with XWayland also sets DISPLAY: never call it X11.
+    [ "${XDG_SESSION_TYPE:-}" = wayland ] && return 1
+    [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && return 0
+    return 1
+}
+
+is_kde() {
+    case ":${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}:" in
+        *KDE*|*plasma*|*Plasma*) return 0 ;;
+    esac
+    return 1
+}
+
+is_gnome() {
+    case ":${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}:" in
+        *GNOME*|*gnome*|*Unity*|*ubuntu*|*Ubuntu*) return 0 ;;
+    esac
+    return 1
+}
+
+# Wait briefly for a display socket if launched early during login.
+i=0
+while [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ] && [ "$i" -lt 20 ]; do
+    sleep 0.25
+    i=$((i + 1))
+done
+
+plasma_plugin_installed() {
+    [ -d "$DATA_HOME/plasma/wallpapers/org.citylive.iso" ] || [ -d /usr/share/plasma/wallpapers/org.citylive.iso ]
+}
+
+# The native org.citylive.frames QML module (the fast shared-memory path). Without it the
+# plugin falls back to PPM frames, so the wallpaper must write those instead (B245).
+plasma_module_installed() {
+    for d in "$HOME/.local/lib/qt6/qml" /usr/lib/qt6/qml /usr/lib64/qt6/qml /usr/lib/x86_64-linux-gnu/qt6/qml; do
+        [ -f "$d/org/citylive/frames/qmldir" ] && return 0
+    done
+    return 1
+}
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/citylive-2"
+
+# B245 (H238 problem 3): a system package (.deb, .rpm, AUR) on KDE Plasma cannot ship the
+# per-user Plasma wallpaper plugin. Offer it once per login with a notification; the
+# answer "Install" runs `citylive-iso --install-plasma` (user level, the old wallpaper
+# config is backed up byte for byte, plasmashell restarts once) and restarts this
+# service. CITYLIVE_INSTALL_PLASMA=yes installs without asking, =no never asks.
+offer_plasma() {
+    mkdir -p "$STATE_DIR"
+    case "${CITYLIVE_INSTALL_PLASMA:-ask}" in
+        no|never) return 0 ;;
+        yes|always) answer=install ;;
+        *)
+            [ -f "$STATE_DIR/plasma-offer-declined" ] && return 0
+            command -v notify-send >/dev/null 2>&1 || return 0
+            title="Citylive 2"
+            body="Show the living city as your Plasma wallpaper, under the desktop icons? This installs the Citylive wallpaper for your user and restarts the Plasma shell once. (Or later: citylive-2 --install-plasma)"
+            if notify-send --help 2>&1 | grep -q -- '--action'; then
+                answer=$(notify-send --app-name="$title" --icon=citylive-2 --wait \
+                    --action=install="Install" --action=never="Don't ask again" "$title" "$body" 2>/dev/null || true)
+            else
+                notify-send --app-name="$title" --icon=citylive-2 "$title" "$body" 2>/dev/null || true
+                : > "$STATE_DIR/plasma-offer-declined"   # told once; no buttons to answer with
+                answer=""
+            fi
+            ;;
+    esac
+    case "$answer" in
+        install)
+            echo "citylive-2-session: installing the Plasma wallpaper plugin (--install-plasma)"
+            if "$HERE/citylive-iso" --install-plasma; then
+                if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet citylive-2.service; then
+                    systemctl --user restart citylive-2.service
+                fi
+            else
+                echo "citylive-2-session: --install-plasma failed; the wallpaper stays on the fallback" >&2
+            fi
+            ;;
+        never) : > "$STATE_DIR/plasma-offer-declined" ;;
+    esac
+}
+
+if is_kde && plasma_plugin_installed; then
+    if plasma_module_installed; then
+        exec "$HERE/citylive-iso" --export-shm "${XDG_RUNTIME_DIR:-/tmp}/citylive-iso/shm" "$@"
+    fi
+    exec "$HERE/citylive-iso" --export-frames "${XDG_RUNTIME_DIR:-/tmp}/citylive-iso/frames" "$@"
+elif is_kde; then
+    # No plugin yet: offer it in the background and show the city meanwhile. On Plasma's
+    # Wayland session the layer-shell surface goes on the bottom layer (over the plain
+    # wallpaper, under windows; the desktop icons are covered until the plugin is in);
+    # on Plasma X11 the X11 desktop window does the same.
+    offer_plasma &
+    if is_x11; then
+        exec "$HERE/citylive-iso-x11" "$@"
+    fi
+    exec "$HERE/citylive-iso" --layer bottom "$@"
+elif is_gnome; then
+    # System packages put the GNOME 45+ extension in /usr/share; GNOME 42-44 need the
+    # legacy form, which a per-user copy (it wins over the system one) provides.
+    LEGACY=/usr/share/citylive-2/gnome-extension/legacy/citylive-iso@citylive.org
+    USER_EXT="$DATA_HOME/gnome-shell/extensions/citylive-iso@citylive.org"
+    major=$(gnome-shell --version 2>/dev/null | sed -n 's/^GNOME Shell \([0-9]*\).*/\1/p')
+    if [ -n "$major" ] && [ "$major" -lt 45 ] && [ -d "$LEGACY" ] && [ ! -e "$USER_EXT" ]; then
+        mkdir -p "$(dirname "$USER_EXT")" && cp -R "$LEGACY" "$USER_EXT" || true
+    fi
+    # GNOME on Xorg ("Ubuntu on Xorg", NVIDIA, a GDM fallback): the extension's
+    # Wayland window cannot exist there, so draw the X11 desktop window instead.
+    if is_x11; then
+        exec "$HERE/citylive-iso-x11" "$@"
+    fi
+    exec "$HERE/citylive-iso-gnome" "$@"
+elif is_x11; then
+    exec "$HERE/citylive-iso-x11" "$@"
+else
+    exec "$HERE/citylive-iso" "$@"
+fi

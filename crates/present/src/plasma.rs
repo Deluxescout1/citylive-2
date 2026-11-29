@@ -319,6 +319,41 @@ Item {
 }
 "##;
 
+/// Point every desktop containment of an appletsrc at the CityLive wallpaper.
+/// Only a containment's own `wallpaperplugin` key changes — never an applet's,
+/// and never a panel's (B238: panels carry the key too, and KConfig writes
+/// `plugin=` before `wallpaperplugin=`, so the section is known by then).
+/// Returns the new text and how many containments changed.
+fn select_plugin(text: &str) -> (String, usize) {
+    let mut section = String::new();
+    let mut panel = false;
+    let mut changed = 0;
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('[') {
+            section = line.to_string();
+            panel = false;
+        }
+        if line == "plugin=org.kde.panel" {
+            panel = true;
+        }
+        if line.starts_with("wallpaperplugin=")
+            && section.starts_with("[Containments]")
+            && !section.contains("[Applets]")
+            && !panel
+            && line != "wallpaperplugin=org.citylive.iso"
+        {
+            lines.push("wallpaperplugin=org.citylive.iso".to_string());
+            changed += 1;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let mut body = lines.join("\n");
+    body.push('\n');
+    (body, changed)
+}
+
 /// Install the plugin and point every desktop containment at it.
 /// Returns the lines to print (the caller prints them, including the warning
 /// that plasmashell is restarted).
@@ -393,27 +428,7 @@ pub fn install() -> io::Result<Vec<String>> {
     }
 
     let text = fs::read_to_string(&cfg)?;
-    let mut section = String::new();
-    let mut changed = 0;
-    let mut lines: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if line.starts_with('[') {
-            section = line.to_string();
-        }
-        // Only the containment's own key — never a panel's or an applet's.
-        if line.starts_with("wallpaperplugin=")
-            && section.starts_with("[Containments]")
-            && !section.contains("[Applets]")
-            && line != "wallpaperplugin=org.citylive.iso"
-        {
-            lines.push("wallpaperplugin=org.citylive.iso".to_string());
-            changed += 1;
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    let mut body = lines.join("\n");
-    body.push('\n');
+    let (body, changed) = select_plugin(&text);
     fs::write(&cfg, body)?;
     out.push(format!(
         "switched {changed} desktop containment(s) to the CityLive Iso wallpaper"
@@ -661,6 +676,17 @@ mod tests {
 
     /// B63: main.qml only chooses between the native item and the PPM fallback,
     /// and the native item's file name matches what `sanitise` + `.frame` make.
+    #[test]
+    fn only_desktop_containments_switch_not_panels_or_applets() {
+        let rc = "[Containments][1]\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n\n\
+                  [Containments][2]\nplugin=org.kde.panel\nwallpaperplugin=org.kde.image\n\n\
+                  [Containments][2][Applets][7]\nplugin=org.kde.plasma.systemtray\nwallpaperplugin=org.kde.image\n";
+        let (out, n) = select_plugin(rc);
+        assert_eq!(n, 1, "{out}");
+        assert_eq!(out.matches("wallpaperplugin=org.citylive.iso").count(), 1, "{out}");
+        assert!(out.contains("plugin=org.kde.panel\nwallpaperplugin=org.kde.image"), "{out}");
+    }
+
     #[test]
     fn the_main_qml_prefers_the_native_item_and_keeps_the_fallback() {
         assert!(MAIN_QML.contains("source: \"CityFrame.qml\""), "{}", MAIN_QML);

@@ -193,9 +193,14 @@ pub fn draw_corporate_plaza(spec: &BuildingSpec, light: &Light, sprite: &mut Spr
         }
 
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 8 + v_win / 9 * 31) as u32) % 100) < 45;
+            let (cx, fy) = (u / 8, v_win / 9);
+            if v_win % 9 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
             if lit {
-                Some((color::WIN_COOL, depth))
+                Some((color::pane_glow(spec.seed, cx, fy), depth))
             } else {
                 Some((color::WIN_OFF_NIGHT, depth))
             }
@@ -217,9 +222,14 @@ pub fn draw_corporate_plaza(spec: &BuildingSpec, light: &Light, sprite: &mut Spr
         }
 
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 8 + v_win / 9 * 31 + 7) as u32) % 100) < 45;
+            let (cx, fy) = (u / 8, v_win / 9);
+            if v_win % 9 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 7);
             if lit {
-                Some((color::WIN_COOL, depth))
+                Some((color::pane_glow(spec.seed, cx, fy), depth))
             } else {
                 Some((color::WIN_OFF_NIGHT, depth))
             }
@@ -260,8 +270,13 @@ pub fn draw_teal_curtain(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
             return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 7 * 31) as u32) % 100) < 45;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 7);
+            if v_win % 7 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(teal_c, light, FACE_R), depth))
@@ -275,8 +290,13 @@ pub fn draw_teal_curtain(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
             return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 7 * 31 + 7) as u32) % 100) < 45;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 7);
+            if v_win % 7 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 7);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(teal_c, light, FACE_L), depth))
@@ -312,8 +332,13 @@ pub fn draw_bronze_pavilion(spec: &BuildingSpec, light: &Light, sprite: &mut Spr
             return Some((color::surf(copper_c, light, 1.20), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 5 + v_win / 8 * 27) as u32) % 100) < 50;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 5, v_win / 8);
+            if v_win % 8 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BRONZE, light, FACE_R), depth))
@@ -327,8 +352,13 @@ pub fn draw_bronze_pavilion(spec: &BuildingSpec, light: &Light, sprite: &mut Spr
             return Some((color::surf(copper_c, light, 1.20), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 5 + v_win / 8 * 27 + 5) as u32) % 100) < 50;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 5, v_win / 8);
+            if v_win % 8 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 5);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BRONZE, light, FACE_L), depth))
@@ -369,8 +399,13 @@ pub fn draw_brutalist_concrete(spec: &BuildingSpec, light: &Light, sprite: &mut 
             return Some((color::surf(pal::METAL_STEEL_DARK, light, 1.0), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 7 + v_win / 10 * 31) as u32) % 100) < 40;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 7, v_win / 10);
+            if v_win % 10 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_DARK, light, FACE_R), depth))
@@ -388,8 +423,13 @@ pub fn draw_brutalist_concrete(spec: &BuildingSpec, light: &Light, sprite: &mut 
             return Some((color::surf(pal::METAL_STEEL_DARK, light, 1.0), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 7 + v_win / 10 * 31 + 7) as u32) % 100) < 40;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 7, v_win / 10);
+            if v_win % 10 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 7);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_DARK, light, FACE_L), depth))

@@ -26,6 +26,12 @@ pub const CHILD: u8 = 7;
 pub const WADER: u8 = 8;
 pub const DEBRIS: u8 = 9;
 pub const HAZARD: u8 = 10;
+/// B215 r2: the harbour at work.
+pub const FISH_BOXES: u8 = 11;
+pub const FORKLIFT: u8 = 12;
+pub const PASSENGER: u8 = 13;
+pub const BUOY: u8 = 14;
+pub const LINE: u8 = 15;
 
 const SKIN: [Color; 5] = [
     rgb(0xf0, 0xc4, 0x9c),
@@ -440,6 +446,12 @@ pub fn extent(set: u8, lift: i32) -> (i32, i32, i32) {
         GULL_PERCHED => (6, 10, 3),
         DEBRIS => (9, 6, 5),
         HAZARD => (8, 22, 4),
+        FISH_BOXES => (10, 14, 5),
+        FORKLIFT => (11, 18, 6),
+        PASSENGER => (5, 15, 3),
+        BUOY => (8, 20, 5),
+        // A towline reaches up to three tiles either way.
+        LINE => (110, 60, 60),
         _ => (9, 14, 4),
     }
 }
@@ -460,7 +472,7 @@ pub fn draw(
     night: bool,
     depth: &[u16],
     haze: Option<&[f32]>,
-    under: &[Color],
+    under: &dyn Fn(usize) -> Color,
 ) {
     let a = art();
     let (kind, var) = decode(set);
@@ -478,7 +490,7 @@ pub fn draw(
         // Fade towards the static layer's colour under it, not whatever the
         // frame holds (a damaged part of the frame may hold stale pixels).
         let (qx, qy) = ((px + s.ax).clamp(0, fb.w as i32 - 1) as usize, (py + s.ay).clamp(0, fb.h as i32 - 1) as usize);
-        let bg = under.get(qy * fb.w + qx).copied().filter(|&c| c != 0).unwrap_or_else(|| fb.px()[qy * fb.w + qx]);
+        let bg = under(qy * fb.w + qx);
         let rows: Vec<f32>;
         let rows_ref: &[f32] = match haze {
             Some(h) => h,
@@ -596,6 +608,136 @@ pub fn draw(
             }
             for i in -3..=3 {
                 fb.put_blended(sx + i, sy + 1, rgb(0xf0, 0xf8, 0xfc), 0.3);
+            }
+        }
+        FISH_BOXES => {
+            // Plastic fish boxes, blue and white, iced, stacked two by two.
+            let n = var.max(1) as i32;
+            let blue = if night { rgb(0x1e, 0x3a, 0x66) } else { rgb(0x2e, 0x6a, 0xb8) };
+            let white = if night { rgb(0x6a, 0x72, 0x7c) } else { rgb(0xe8, 0xec, 0xf0) };
+            let ice = if night { rgb(0x8a, 0x96, 0xa4) } else { rgb(0xf4, 0xfa, 0xfc) };
+            for (dx, dy) in [(-6, 1), (-3, 2), (0, 2), (3, 1), (6, 0)] {
+                fb.put_blended(sx + dx, sy + dy, rgb(0x20, 0x1c, 0x18), 0.25);
+            }
+            for i in 0..n {
+                let layer = i / 2;
+                let col = i % 2;
+                let bx = sx - 5 + col * 5;
+                let by = sy - 3 - layer * 3 + col;
+                let c = if i % 3 == 2 { white } else { blue };
+                fb.fill_rect(bx, by, 5, 3, c);
+                fb.fill_rect(bx, by + 2, 5, 1, palette::shade(c, 0.7));
+                if i >= n - 2 {
+                    fb.fill_rect(bx + 1, by, 3, 1, ice);
+                }
+            }
+        }
+        FORKLIFT => {
+            // A small yellow forklift; the mast and forks ahead, boxes on them
+            // when it is carrying (`phase` > 0.5).
+            let right = dir.0 > 0 as f32 || dir.1 < 0.0;
+            let f = if right { 1 } else { -1 };
+            let body = if night { rgb(0x80, 0x6a, 0x20) } else { rgb(0xf0, 0xc0, 0x28) };
+            let dark = rgb(0x2a, 0x2a, 0x2e);
+            for i in -6..=6 {
+                fb.put_blended(sx + i, sy + 1, rgb(0x20, 0x1c, 0x18), 0.22);
+            }
+            fb.fill_rect(sx - 4, sy - 5, 8, 4, body);
+            fb.fill_rect(sx - 4, sy - 2, 8, 1, palette::shade(body, 0.7));
+            // Overhead guard and seat.
+            fb.fill_rect(sx - 3 * f - 1, sy - 11, 1, 6, dark);
+            fb.fill_rect(sx - 1, sy - 11, 1, 6, dark);
+            fb.fill_rect(sx - 3 * f - 1, sy - 11, 4, 1, dark);
+            fb.put(sx - f, sy - 7, rgb(0x3a, 0x6a, 0x9a));
+            fb.put(sx - f, sy - 8, rgb(0xe0, 0xb0, 0x88));
+            // Wheels.
+            fb.fill_rect(sx - 4, sy - 1, 2, 2, dark);
+            fb.fill_rect(sx + 2, sy - 1, 2, 2, dark);
+            // Mast and forks.
+            let mx = sx + 5 * f;
+            fb.fill_rect(mx, sy - 10, 1, 10, dark);
+            for k in 0..3 {
+                fb.put(mx + f * (k + 1), sy - 1, dark);
+            }
+            if phase > 0.5 {
+                let blue = if night { rgb(0x1e, 0x3a, 0x66) } else { rgb(0x2e, 0x6a, 0xb8) };
+                for layer in 0..2 {
+                    let bx = if f > 0 { mx + 1 } else { mx - 5 };
+                    fb.fill_rect(bx, sy - 4 - layer * 3, 5, 3, blue);
+                    fb.fill_rect(bx, sy - 2 - layer * 3, 5, 1, palette::shade(blue, 0.7));
+                }
+            }
+        }
+        PASSENGER => {
+            // A walking figure with a bag; legs swing with the phase.
+            let coat = [rgb(0x3a, 0x4a, 0x6a), rgb(0xa8, 0x3a, 0x34), rgb(0x4a, 0x6a, 0x3a), rgb(0xd8, 0xc0, 0x60), rgb(0x6a, 0x4a, 0x7a), rgb(0x2e, 0x2e, 0x34), rgb(0xc8, 0x7a, 0x3a), rgb(0x8a, 0x8e, 0x94)][var & 7];
+            let coat = if night { palette::shade(coat, 0.55) } else { coat };
+            let skin = if night { palette::shade(SKIN[var % 5], 0.55) } else { SKIN[var % 5] };
+            let hair = HAIR[(var + 2) % 5];
+            for i in -2..=2 {
+                fb.put_blended(sx + i, sy + 1, rgb(0x20, 0x1c, 0x18), 0.25);
+            }
+            let step = if phase < 0.5 { 1 } else { -1 };
+            let legs = rgb(0x2a, 0x2c, 0x36);
+            fb.put(sx - 1 + step.max(0), sy, legs);
+            fb.put(sx + step.min(0) + 1, sy, legs);
+            fb.fill_rect(sx - 1, sy - 2, 3, 2, legs);
+            fb.fill_rect(sx - 1, sy - 7, 3, 5, coat);
+            fb.put(sx + 2, sy - 4, palette::shade(coat, 0.8));
+            fb.fill_rect(sx - 1, sy - 9, 3, 2, skin);
+            fb.fill_rect(sx - 1, sy - 10, 3, 1, hair);
+            if var % 3 == 0 {
+                fb.fill_rect(sx + 2, sy - 3, 2, 2, rgb(0x5a, 0x3a, 0x22));
+            }
+        }
+        BUOY => {
+            // An IALA lateral mark: a red can or a green cone on a float, its
+            // topmark; at night its light flashes (`phase` < 0.12).
+            let red = var == 0;
+            let c = if red { rgb(0xd8, 0x32, 0x2a) } else { rgb(0x2a, 0x9a, 0x48) };
+            let c = if night { palette::shade(c, 0.6) } else { c };
+            let bob = if (phase * std::f32::consts::TAU * 2.0).sin() > 0.3 { 1 } else { 0 };
+            let y0 = sy + bob;
+            for i in -5..=5 {
+                fb.put_blended(sx + i, y0 + 1, rgb(0xf0, 0xf8, 0xfc), 0.3);
+                fb.put_blended(sx + i, y0 + 2, rgb(0x10, 0x34, 0x44), 0.22);
+            }
+            fb.fill_rect(sx - 3, y0 - 2, 7, 3, c);
+            fb.fill_rect(sx - 3, y0, 7, 1, palette::shade(c, 0.65));
+            fb.fill_rect(sx - 1, y0 - 9, 3, 7, c);
+            fb.fill_rect(sx + 1, y0 - 9, 1, 7, palette::shade(c, 0.8));
+            if red {
+                fb.fill_rect(sx - 1, y0 - 12, 3, 2, c);
+            } else {
+                fb.put(sx, y0 - 13, c);
+                fb.fill_rect(sx - 1, y0 - 12, 3, 1, c);
+            }
+            if night && phase < 0.12 {
+                let lc = if red { rgb(0xff, 0x40, 0x30) } else { rgb(0x40, 0xff, 0x70) };
+                for dy in -4i32..=4 {
+                    for dx in -4i32..=4 {
+                        let r2 = (dx * dx + dy * dy) as f32;
+                        if r2 <= 17.0 {
+                            fb.put_blended(sx + dx, y0 - 15 + dy, lc, (0.45 * (1.0 - r2.sqrt() / 4.3)).max(0.0));
+                        }
+                    }
+                }
+                fb.fill_rect(sx, y0 - 15, 2, 2, palette::mix(lc, rgb(0xff, 0xff, 0xff), 0.35));
+            }
+        }
+        LINE => {
+            // A towline with a little sag, from (x, y) to `dir` tenths of a
+            // tile away, a metre or so above the water.
+            let (ex, ey) = (x + dir.0 / 10.0, y + dir.1 / 10.0);
+            let ez = map.ground_px(ex, ey);
+            let (tx, ty) = cam.project(ex, ey, ez);
+            let (a, b) = ((sx as f32, sy as f32 - 4.0), (tx, ty - 6.0));
+            let n = ((b.0 - a.0).abs().max((b.1 - a.1).abs())).ceil().max(1.0) as i32;
+            let rope = if night { rgb(0x50, 0x48, 0x3a) } else { rgb(0x6a, 0x5a, 0x40) };
+            for i in 0..=n {
+                let u = i as f32 / n as f32;
+                let sag = 4.0 * u * (1.0 - u) * 3.0;
+                fb.put_blended((a.0 + (b.0 - a.0) * u) as i32, (a.1 + (b.1 - a.1) * u + sag) as i32, rope, 0.9);
             }
         }
         _ => {}

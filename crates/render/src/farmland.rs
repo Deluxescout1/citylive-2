@@ -17,7 +17,10 @@ use crate::iso::Pt;
 use crate::palette::{self, Color};
 use crate::tex;
 
-const S: i32 = map::iso_consts::DETAIL;
+#[inline]
+fn dd() -> i32 {
+    map::iso_consts::detail()
+}
 
 /// Grass-covered crops are drawn by the ordinary grass pipeline.
 #[inline]
@@ -85,18 +88,24 @@ impl FieldTile {
             | (same(map, x, y + 1, crop) as u8) << 3;
         let staged = matches!(
             look.biome,
-            map::Biome::Tropical | map::Biome::Bamboo | map::Biome::Swamp | map::Biome::Lagoon
+            map::Biome::Tropical | map::Biome::Bamboo | map::Biome::Swamp | map::Biome::Lagoon | map::Biome::Savanna
         ) || crop == Crop::Paddy;
-        // A tropical field is not on the temperate year: each field sits at its
+        // A tropical or savanna field is not on the temperate year: each field sits at its
         // own point of a growing cycle.
         let stage = if staged { (0.14 + tone * 0.84).clamp(0.0, 1.0) } else { stage };
+        let soil_k = 0.90 + tone * 0.20;
+        let soil = [
+            palette::shade(look.dirt[2], soil_k * 0.92),
+            palette::shade(look.dirt[3], soil_k),
+            palette::shade(look.dirt[4], soil_k * 1.08),
+        ];
         FieldTile {
             crop,
             along_x,
             tone,
             stage,
             snow,
-            soil: [look.dirt[2], look.dirt[3], look.dirt[4]],
+            soil,
             staged,
             link,
         }
@@ -355,14 +364,18 @@ fn pasture_px(f: &FieldTile, base: Color, px: i32, py: i32, gx: f32, gy: f32) ->
     // flowers, at hand-placed scale (blocks of a third of a tile).
     let block = tex::hash2(px.div_euclid(7), py.div_euclid(3), 0xA5 ^ (f.tone * 255.0) as u32);
     let _ = (gx, gy);
+    // B302: a tundra's pasture stands on a snowfield. The clover and the flowers
+    // are grass, not snow, so they only show where the ground under them is
+    // green (the land's own tone, not the field's).
+    let grassy = ((palette::g(base) as i32 - palette::b(base) as i32) as f32 / 36.0).clamp(0.0, 1.0);
     let mut c = base;
     if block > 0.80 {
         c = palette::shade(c, 0.91);
-    } else if block < 0.14 {
-        c = palette::mix(c, palette::rgb(0xb6, 0xb6, 0x68), 0.30);
+    } else if block < 0.14 && grassy > 0.0 {
+        c = palette::mix(c, palette::rgb(0xb6, 0xb6, 0x68), 0.30 * grassy);
     }
     let h = tex::hash2(px, py, 0xA6);
-    if h > 0.993 {
+    if h > 0.993 && grassy >= 0.5 {
         c = if tex::hash2(px / 2, py, 0xA7) > 0.5 { palette::rgb(0xf4, 0xf0, 0xd8) } else { palette::rgb(0xf0, 0xd8, 0x52) };
     } else if h > 0.975 {
         c = palette::shade(c, 1.12);
@@ -642,6 +655,27 @@ fn edge_kind(map: &TileMap, x: i32, y: i32, nx: i32, ny: i32, crop: Crop, biome:
     }
 }
 
+/// B136: the field edges that stand up and so cast a shadow: for each side of a
+/// field tile `(corner a, corner b, height in px, how solid 0..=1)`. A hedge and a
+/// dry-stone wall are solid; a rail fence lets most of the light through.
+pub fn shadow_edges(map: &TileMap, x: i32, y: i32, biome: map::Biome) -> Vec<(usize, usize, f32, f32)> {
+    let t = map.at(x, y);
+    if t.kind != Kind::Field {
+        return Vec::new();
+    }
+    let crop = map::crop_of(&t);
+    let mut out = Vec::new();
+    for (a, b, dx, dy) in [(0usize, 1usize, 0i32, -1i32), (1, 2, 1, 0), (2, 3, 0, 1), (3, 0, -1, 0)] {
+        match edge_kind(map, x, y, x + dx, y + dy, crop, biome) {
+            Edge::Hedge => out.push((a, b, 9.0, 1.0)),
+            Edge::Fence => out.push((a, b, (4 * dd()) as f32, 0.5)),
+            Edge::Wall => out.push((a, b, (4 + dd()) as f32, 1.0)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Hedges, fences and walls on the sides of this field tile that meet open
 /// ground, a street or another crop.
 pub fn draw_edges(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[Pt; 4], f: &FieldTile, look: &Ground, season_bare: f32, snow: f32) {
@@ -664,7 +698,7 @@ pub fn draw_edges(fb: &mut Framebuffer, map: &TileMap, x: i32, y: i32, p: &[Pt; 
 
 fn hedge(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look: &Ground, bare: f32, snow: f32) {
     let len = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt();
-    let n = (len / (4.0 * S as f32)).round().max(2.0) as i32;
+    let n = (len / (4.0 * dd() as f32)).round().max(2.0) as i32;
     // A hedge in winter is bare twigs with a dark core, not green.
     let leaf = palette::mix(look.bush[0], palette::rgb(0x6a, 0x5a, 0x3c), bare * 0.55);
     let leaf2 = palette::mix(look.bush[1], palette::rgb(0x4e, 0x42, 0x2c), bare * 0.55);
@@ -685,7 +719,7 @@ fn hedge(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look
         fb.put(cx - 1, cy - hh + 1, palette::shade(leaf, 1.32));
         if snow > 0.05 {
             for dx in -w / 2..=w / 2 {
-                fb.put(cx + dx, cy - hh, palette::rgb(0xec, 0xf3, 0xfa));
+                fb.put(cx + dx, cy - hh, crate::snow::snow_colour());
             }
         }
         // A tree standing in the hedge now and then.
@@ -701,7 +735,7 @@ fn hedge(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look
 }
 
 fn fence(fb: &mut Framebuffer, pa: Pt, pb: Pt, look: &Ground, snow: f32) {
-    let post_h = 4 * S;
+    let post_h = 4 * dd();
     let wood = look.trunk;
     let len = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt();
     if len < 4.0 {
@@ -713,16 +747,16 @@ fn fence(fb: &mut Framebuffer, pa: Pt, pb: Pt, look: &Ground, snow: f32) {
         let lift = post_h as f32 * frac;
         fb.line((pa.0, pa.1 - lift), (pb.0, pb.1 - lift), col);
     }
-    let posts = (len / (5.0 * S as f32)).round().max(2.0) as i32;
+    let posts = (len / (5.0 * dd() as f32)).round().max(2.0) as i32;
     for k in 0..=posts {
         let t = k as f32 / posts as f32;
         let px = (pa.0 + (pb.0 - pa.0) * t).round() as i32;
         let py = (pa.1 + (pb.1 - pa.1) * t).round() as i32;
-        fb.fill_rect(px, py - post_h, S.max(1), post_h + 1, wood);
+        fb.fill_rect(px, py - post_h, dd().max(1), post_h + 1, wood);
         fb.fill_rect(px, py - post_h, 1, post_h, palette::shade(wood, 1.15));
         fb.put(px, py + 1, palette::shade(wood, 0.8));
         if snow > 0.05 {
-            fb.put(px, py - post_h - 1, palette::rgb(0xec, 0xf3, 0xfa));
+            fb.put(px, py - post_h - 1, crate::snow::snow_colour());
         }
     }
 }
@@ -737,7 +771,7 @@ fn wall(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look:
     let _ = look;
     let len = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt();
     let n = (len * 1.0) as i32;
-    let hgt = 4 + (S);
+    let hgt = 4 + (dd());
     for k in 0..=n {
         let t = k as f32 / n.max(1) as f32;
         let cx = (pa.0 + (pb.0 - pa.0) * t).round() as i32;
@@ -760,7 +794,7 @@ fn wall(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look:
             fb.put(cx, cy - r, c);
         }
         if snow > 0.05 {
-            fb.put(cx, cy - hgt, palette::rgb(0xec, 0xf3, 0xfa));
+            fb.put(cx, cy - hgt, crate::snow::snow_colour());
         }
     }
 }
@@ -780,7 +814,7 @@ fn balk(fb: &mut Framebuffer, pa: Pt, pb: Pt, x: i32, y: i32, side: usize, look:
             fb.put(cx, cy - r, if r == 1 { palette::shade(g, 1.12) } else { palette::shade(g, 0.86) });
         }
         if snow > 0.05 {
-            fb.put(cx, cy - up, palette::rgb(0xec, 0xf3, 0xfa));
+            fb.put(cx, cy - up, crate::snow::snow_colour());
         }
     }
     let sh = tex::hash2(x * 3 + side as i32, y * 3, 0xEA);
@@ -807,7 +841,7 @@ fn bund(fb: &mut Framebuffer, pa: Pt, pb: Pt, f: &FieldTile, snow: f32) {
         fb.put(cx, cy, palette::rgb(0x8a, 0x6c, 0x44));
         fb.put(cx, cy - 1, if h > 0.4 { palette::rgb(0x84, 0xa8, 0x4c) } else { palette::rgb(0x6c, 0x8e, 0x3c) });
         if snow > 0.05 {
-            fb.put(cx, cy - 2, palette::rgb(0xec, 0xf3, 0xfa));
+            fb.put(cx, cy - 2, crate::snow::snow_colour());
         }
     }
 }

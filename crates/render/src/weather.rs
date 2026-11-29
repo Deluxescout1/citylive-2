@@ -80,6 +80,21 @@ pub struct Ambient {
     pub haze: f32,
     /// Lightning, 0..1 (dynamic: it changes every frame of a strike).
     pub flash: f32,
+    /// B153a: how far the fog reaches the *near* city, 0..1. 0 keeps the
+    /// B99/D73 look (the viewer's end stays clear); a whiteout takes it to 1,
+    /// where the street at the bottom of the frame is as lost as the far land.
+    pub near: f32,
+
+    /// B153a round 2: the strike of the current flash — its kind (1 bolt,
+    /// 0 sheet, 2 flicker; stale between strikes, always read with `flash`)
+    /// and where it sits (0..=1023 of the frame width). The scene keeps its
+    /// own sky off the overlay's bolt and lights the clouds at the strike.
+    pub flash_kind: u8,
+    pub flash_x: u32,
+    /// B207 stage 2: how much of the flat white flash wash to hold back
+    /// (0 = all of it, the overlay-only tools; the scene lights the city with
+    /// its own per-pixel flash pass and keeps only a trace of the wash).
+    pub flash_dim: f32,
 
     /// Per-row composed factors, one per frame row (B61b). Built by
     /// [`Ambient::rebuild_rows`] for a frame `height`; empty until then.
@@ -145,7 +160,7 @@ impl Ambient {
         let consts: [(Color, f32); 3] = [
             (DIM, 0.26 * self.dim),
             (SNOW_HAZE, (0.07 * self.haze).min(0.07)),
-            (FLASH, self.flash),
+            (FLASH, self.flash * (1.0 - self.flash_dim.clamp(0.0, 1.0))),
         ];
         let has_const = consts.iter().any(|&(_, a)| a > EPS);
         let fog_a = 0.78 * self.fog;
@@ -161,7 +176,8 @@ impl Ambient {
         let far = if y >= land {
             let t = (y - land) as f32 / (h - land).max(1) as f32;
             let k = (1.0 - t.clamp(0.0, 1.0)).powi(2);
-            0.18 + 0.82 * k
+            let nf = 0.18 + 0.70 * self.near.clamp(0.0, 1.0);
+            nf + (1.0 - nf) * k
         } else {
             1.0 - 0.5 * ((land - y) as f32 / land.max(1) as f32).clamp(0.0, 1.0)
         };
@@ -227,6 +243,9 @@ impl Ambient {
         self.mist = a.mist;
         self.haze = a.haze;
         self.flash = a.flash;
+        self.near = a.near;
+        self.flash_kind = a.flash_kind;
+        self.flash_x = a.flash_x;
     }
 
     /// Recompute the per-row factors for a frame of `height` rows. This is the
@@ -261,7 +280,7 @@ impl Ambient {
         let h = fb.h;
         let lut = (self.rows_h == h && self.rows.len() == h).then_some(&self.rows);
         let w = fb.w;
-        let px = fb.px_mut();
+        let (px, band) = fb.band_mut();
         for y in y0..y1 {
             let (km, add) = match lut {
                 Some(rows) => rows[y],
@@ -271,8 +290,8 @@ impl Ambient {
                 continue; // nothing on this row
             }
             let base = y * w;
-            for i in base + x0..base + x1 {
-                px[i] = mix_pixel(px[i], km, add);
+            for p in px[base + x0 - band..base + x1 - band].iter_mut() {
+                *p = mix_pixel(*p, km, add);
             }
         }
     }
@@ -284,7 +303,7 @@ impl Ambient {
         if !self.is_active() {
             return;
         }
-        let r = r.intersect(&Rect::from_size(fb.w, fb.h));
+        let r = r.intersect(&fb.bounds());
         if r.is_empty() {
             return;
         }

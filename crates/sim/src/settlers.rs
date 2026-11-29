@@ -32,6 +32,10 @@ pub const FALL_SECONDS: f64 = 3.0;
 pub const LOAD_SECONDS: f64 = 5.0;
 /// The settlement hands over to the village planner after this many cabins.
 pub const CABINS_TO_SETTLE: u32 = 4;
+/// B106 item 11 (D104): the tent camp is *seen* for a morning, three hours at
+/// month pace from the walk-in, even though the settlement itself (the cabins,
+/// the planner, the worn trails) is exactly what it always was. See [`Ghost`].
+pub const CAMP_SECONDS: f64 = 3.0 * 3600.0;
 
 /// One member of the party.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +119,19 @@ pub struct Falling {
     pub variant: u8,
 }
 
+/// What is still *drawn* of the camp after the settlement has struck it (B106
+/// item 11). The sim's own camp, party, trails and strike are untouched (so the
+/// growth, the layout and a reload stay exactly as before); this only keeps the
+/// tents, the fire, the parked wagon, a cook and a few settlers resting at the
+/// fire on screen until [`CAMP_SECONDS`] after the walk-in. Not saved, not
+/// hashed, never read by the sim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ghost {
+    pub camp: Camp,
+    /// Sim time the picture ends.
+    pub until: f64,
+}
+
 /// The whole settlement phase.
 #[derive(Clone, Debug, Default)]
 pub struct Settlers {
@@ -144,6 +161,8 @@ pub struct Settlers {
     pub struck: bool,
     /// Tiles the party wore a trail into, faded when the camp is struck.
     pub worn_trail: std::collections::BTreeSet<(i32, i32)>,
+    /// The camp as drawn after it was struck, for the rest of the morning.
+    pub ghost: Option<Ghost>,
 }
 
 impl Settlers {
@@ -235,6 +254,7 @@ impl Sim {
             road_laid: false,
             struck: false,
             worn_trail: std::collections::BTreeSet::new(),
+            ghost: None,
         };
         self.events.push(crate::Event {
             time: 0.0,
@@ -710,6 +730,13 @@ impl Sim {
             return;
         }
         let had_camp = self.settlers.camp.is_some() || !self.settlers.party.is_empty();
+        // B106 item 11: keep the picture (and only the picture) for the morning.
+        if let Some(c) = self.settlers.camp.clone() {
+            let until = self.settlers.arrived_at + CAMP_SECONDS;
+            if self.settlers.arrived && now < until {
+                self.settlers.ghost = Some(Ghost { camp: c, until });
+            }
+        }
         self.settlers.camp = None;
         self.settlers.party.clear();
         self.settlers.piles.clear();
@@ -767,7 +794,10 @@ impl Sim {
     /// Where the camp is, for the renderer: none once struck, and never on
     /// ground the village has taken.
     pub fn camp(&self) -> Option<Camp> {
-        let c = self.settlers.camp.as_ref()?;
+        let c = match self.settlers.camp.as_ref() {
+            Some(c) => c,
+            None => &self.settlers.ghost.as_ref().filter(|g| self.smooth_time() < g.until)?.camp,
+        };
         let (fx, fy) = self.founding;
         let mut tents: Vec<(i32, i32)> = c
             .tents
@@ -800,6 +830,25 @@ impl Sim {
     /// The party at a smooth clock time: (x, y, kind, phase) where `phase` is
     /// 0..1 through the chop swing (or the walk cycle) for the renderer.
     pub fn settlers_at(&self, t: f64) -> Vec<(f32, f32, u8, f32)> {
+        // B106 item 11: after the strike, the morning's picture: the wagon, the
+        // cook and four settlers resting round the fire (drawing only).
+        if let Some(g) = self.settlers.ghost.as_ref().filter(|g| t < g.until && self.settlers.struck) {
+            let (fx, fy) = self.founding;
+            let fire = (fx as f32 + g.camp.fire.0 as f32 + 0.5, fy as f32 + g.camp.fire.1 as f32 + 0.5);
+            let spots: [(f32, f32, u8); 6] = [
+                (fx as f32 + 3.2, fy as f32 + 2.4, 1),
+                (fire.0 + 1.0, fire.1 + 0.7, 4),
+                (fire.0 - 1.4, fire.1 + 0.4, 0),
+                (fire.0 + 1.5, fire.1 - 0.9, 0),
+                (fire.0 - 0.6, fire.1 - 1.5, 0),
+                (fire.0 + 0.4, fire.1 + 1.6, 0),
+            ];
+            return spots
+                .iter()
+                .filter(|&&(x, y, _)| self.settler_ground(x.floor() as i32, y.floor() as i32))
+                .map(|&(x, y, k)| (x, y, k, (t as f32 * 1.6 + x).rem_euclid(1.0)))
+                .collect();
+        }
         self.settlers
             .party
             .iter()

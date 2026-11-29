@@ -111,6 +111,8 @@ fn test_row_variety_yields_at_least_6_distinct_sprites() {
         let seed = (lot_idx as u64 % 6) * 0x9E37_79B9;
         let variant = (lot_idx % 4) as u8;
         let spec = buildkit::BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: None, // uses resolved_type()
             function: buildkit::BuildingFunction::Apartment,
             style: buildkit::BuildingStyle::BrickMainStreet,
@@ -123,6 +125,8 @@ fn test_row_variety_yields_at_least_6_distinct_sprites() {
             variant,
             landmark_kind: None,
             biome: buildkit::BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         };
         let mut sprite = Sprite::new(1, 1);
         draw(&spec, &light, &mut sprite);
@@ -194,4 +198,28 @@ fn test_cacheability_hash_eq() {
 
     assert_eq!(set.len(), 3);
     assert!(set.contains(&(spec1, Light::DAY_BUCKET)));
+}
+
+#[test]
+fn test_civic_sprites_with_pitched_roof() {
+    let civic_types = [
+        BuildingType::CivicLibrary,
+        BuildingType::CivicTownHall,
+        BuildingType::CivicSchool,
+        BuildingType::CivicFireStation,
+        BuildingType::CivicChurch,
+        BuildingType::LandmarkCathedral,
+        BuildingType::LandmarkTownHall,
+    ];
+    let light = Light::day();
+    for &bt in &civic_types {
+        for variant in 0..4 {
+            let spec = bt.default_spec(12345, variant);
+            let mut sprite = Sprite::new(1, 1);
+            draw(&spec, &light, &mut sprite);
+            assert!(sprite.w > 0 && sprite.h > 0, "Sprite dimensions non-zero for {:?} v{}", bt, variant);
+            let opaque_count = sprite.px.iter().filter(|&&c| c != 0).count();
+            assert!(opaque_count > 100, "Expected opaque pixels for {:?} v{}", bt, variant);
+        }
+    }
 }

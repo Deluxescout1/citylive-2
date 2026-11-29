@@ -9,3 +9,6 @@ publish.workspace = true
 [dependencies]
 render = { path = "../render" }
 sim = { path = "../sim" }
+
+[dev-dependencies]
+map = { path = "../map" }

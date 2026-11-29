@@ -12,7 +12,9 @@ use render::light::{self, LightState, Orb};
 use render::palette;
 use render::shadow::{HeightField, bake_mask};
 
-const G: f32 = 2.0 * map::iso_consts::HEIGHT_UNIT as f32;
+fn g() -> f32 {
+    2.0 * map::iso_consts::height_unit() as f32
+}
 
 fn sun(alt: f64, az: f64) -> LightState {
     let mut ls = LightState::default();
@@ -48,7 +50,7 @@ fn reach(f: &HeightField, m: &[u8], x: f32, y: f32, dx: f32, dy: f32) -> f32 {
 fn a_box_shadow_follows_the_sun_at_every_azimuth_and_altitude() {
     let mut f = field();
     let h = 60.0;
-    f.stamp_rect(19.0, 19.0, 20.0, 20.0, G + h);
+    f.stamp_rect(19.0, 19.0, 20.0, 20.0, g() + h);
     for alt in [15.0f64, 30.0, 50.0] {
         let want = h / ((alt as f32).to_radians().tan() * 64.0);
         for az in (0..360).step_by(45) {
@@ -77,7 +79,7 @@ fn a_box_shadow_follows_the_sun_at_every_azimuth_and_altitude() {
 #[test]
 fn a_shadow_touches_its_caster() {
     let mut f = field();
-    f.stamp_rect(19.0, 19.0, 20.0, 20.0, G + 40.0);
+    f.stamp_rect(19.0, 19.0, 20.0, 20.0, g() + 40.0);
     let mut mask = Vec::new();
     let c = bake_mask(&f, &sun(30.0, 120.0), &mut mask).unwrap();
     let away = (-c.toward.0, -c.toward.1);
@@ -89,8 +91,8 @@ fn a_shadow_touches_its_caster() {
 #[test]
 fn a_tower_throws_a_longer_shadow_than_a_house() {
     let mut f = field();
-    f.stamp_rect(10.0, 19.0, 11.0, 20.0, G + 24.0);
-    f.stamp_rect(29.0, 19.0, 30.0, 20.0, G + 120.0);
+    f.stamp_rect(10.0, 19.0, 11.0, 20.0, g() + 24.0);
+    f.stamp_rect(29.0, 19.0, 30.0, 20.0, g() + 120.0);
     let mut mask = Vec::new();
     let c = bake_mask(&f, &sun(25.0, 200.0), &mut mask).unwrap();
     let a = (-c.toward.0, -c.toward.1);
@@ -106,13 +108,13 @@ fn a_tower_throws_a_longer_shadow_than_a_house() {
 fn a_hip_roof_shows_its_ridge_in_the_shadow() {
     let mut f = field();
     // 2 x 1 footprint, eave 20 px, ridge 44 px, ridge along x.
-    f.stamp_hip(18.0, 19.0, 20.0, 20.0, G, 20.0, 44.0);
+    f.stamp_hip(18.0, 19.0, 20.0, 20.0, g(), 20.0, 44.0);
     let mut mask = Vec::new();
     let c = bake_mask(&f, &sun(30.0, 45.0), &mut mask).unwrap();
     let (ex, ey) = (-c.toward.0, -c.toward.1);
     let ridge = reach(&f, &mask, 19.0, 19.5, ex, ey);
     let mut flat = field();
-    flat.stamp_rect(18.0, 19.0, 20.0, 20.0, G + 20.0);
+    flat.stamp_rect(18.0, 19.0, 20.0, 20.0, g() + 20.0);
     let mut m2 = Vec::new();
     bake_mask(&flat, &sun(30.0, 45.0), &mut m2);
     let boxy = reach(&flat, &m2, 19.0, 19.5, ex, ey);
@@ -275,5 +277,41 @@ fn a_pole_throws_a_line_away_from_the_sun() {
         let (tx, ty) = ls.ground_offset(24.0).unwrap();
         let want = (((tx - ty) * 32.0).powi(2) + ((tx + ty) * 16.0).powi(2)).sqrt();
         assert!((len - want).abs() < 3.0, "len {len} want {want}");
+    }
+}
+
+/// B309: a shop's sign board on two posts, standing in front of the near
+/// corner and a few pixels lower than the walls, is not the wall corner: the
+/// footprint stays on the lot (it used to move a tenth of a tile sideways, out
+/// of the lot and into the neighbour's walls).
+#[test]
+fn a_sign_board_in_front_of_the_corner_does_not_move_the_walls() {
+    let (w, h, ox, oy) = (140usize, 120usize, 64i32, 30i32);
+    let proj = |x: f32, y: f32, z: f32| ((ox as f32 + (x - y) * 32.0).round() as i32, (oy as f32 + (x + y) * 16.0 - z).round() as i32);
+    for side in [-1i32, 1] {
+        let mut px = vec![palette::TRANSPARENT; w * h];
+        // a 2x2 block filling its lot, solid faces
+        for zi in 0..=40 {
+            for t in 0..=160 {
+                let tt = 2.0 * t as f32 / 160.0;
+                for (a, b) in [(tt, 2.0), (2.0, tt)] {
+                    let (sx, sy) = proj(a, b, zi as f32);
+                    px[sy as usize * w + sx as usize] = palette::rgb(120, 110, 100);
+                }
+            }
+        }
+        // the sign: a 20x10 board on posts, its feet 3 px below the corner, to one side
+        let (cx, cy) = proj(2.0, 2.0, 0.0);
+        let bx = cx + side * 8 - 10;
+        for y in cy - 9..=cy + 3 {
+            for x in bx..bx + 20 {
+                let post = x == bx + 2 || x == bx + 17;
+                if y <= cy - 2 || post {
+                    px[y as usize * w + x as usize] = palette::rgb(200, 40, 40);
+                }
+            }
+        }
+        let f = render::scene::KitSprite::footprint_of(&px, w, h, ox, oy);
+        assert!((f[2] - 2.0).abs() <= 0.03 && (f[3] - 2.0).abs() <= 0.03, "sign on side {side}: {f:?}");
     }
 }

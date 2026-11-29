@@ -62,11 +62,28 @@ fn make_sim_scene(a: &Args, days: f64) -> (Scene, sim::Sim) {
         let p: Vec<i64> = d.split('-').filter_map(|x| x.parse().ok()).collect();
         if p.len() == 3 {
             s.set_calendar_date(p[0] as i32, p[1] as u8, p[2] as u8);
+            // B211: with `CITYLIVE_REGION` the real calendar runs the week: the real
+            // weekday, the public holidays, the school terms, the shops.
+            if let Some(r) = skylight::region() {
+                let (y, m, d) = (p[0] as i32, p[1] as u8, p[2] as u8);
+                let date = world::model::Date::new(y, m, d, 12);
+                s.set_day_rules(Some(sim::DayRules {
+                    weekday: date.weekday() as u8,
+                    public_holiday: world::pubhol::is_public(&r, y, m, d),
+                    shops_shut: world::pubhol::shops_shut(&r, y, m, d),
+                    school_off: world::school::school_holiday(&r, skylight::latlon().0, y, m, d).holiday,
+                }));
+            }
         }
     }
     // B99: the desktop always tells the sim where the land line is (B42f); a
     // still that skipped it showed towers and lots the real wallpaper never has.
     s.set_horizon(sky_h as i32, 160);
+    // B243: CITYLIVE_THEME=fantasy|neon|none forces a world's theme (testing,
+    // the review shots), before it grows, as the wallpaper's env does.
+    if let Some(t) = std::env::var("CITYLIVE_THEME").ok().and_then(|v| map::Theme::parse(&v)) {
+        s.set_theme(t);
+    }
     // B99: endings use the same frame as every other still (camera + sky band, the
     // wallpaper's own viewport). A separate viewport without the sky offset made
     // the belt swallow the map and shrank the city to a village.
@@ -173,7 +190,7 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
     let time = time;
     let hour = time
         .and_then(|t| t.split(':').next().and_then(|h| h.parse::<f32>().ok()))
-        .unwrap_or_else(|| (s.time / 3600.0).rem_euclid(24.0) as f32);
+        .unwrap_or_else(|| s.hod() as f32);
     // B99: day or night from the sun (the sky's window glow), like the wallpaper.
     let glow = match time {
         Some(_) => skylight::glow_at(time, date),
@@ -186,6 +203,22 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
             light.bucket, light.night, light.is_night
         );
     }
+    // B243 stage 4: where each themed world's piece is on screen (for crops).
+    if std::env::var("B243_PIECES").is_ok() {
+        for l in &s.lots {
+            if let Some(k) = l.theme_piece() {
+                let q = scene.cam.project(l.x as f32 + l.w as f32 * 0.5, l.y as f32 + l.h as f32 * 0.5, l.level as i32 * render::iso::height_unit());
+                let over: Vec<String> = s
+                    .lots
+                    .iter()
+                    .filter(|o| !std::ptr::eq(*o, l) && o.x < l.x + l.w && l.x < o.x + o.w && o.y < l.y + l.h && l.y < o.y + o.h)
+                    .map(|o| format!("{:?}@{},{}", o.kind, o.x, o.y))
+                    .collect();
+                let rails = s.rail.line.iter().chain(s.rail.twin.iter()).filter(|p| l.covers(p.0, p.1)).count();
+                eprintln!("piece {k:?} at {},{} {}x{} level {} stage {} screen {:.0},{:.0} over {:?} rail tiles {rails}", l.x, l.y, l.w, l.h, l.level, l.storeys, q.0, q.1, over);
+            }
+        }
+    }
     let objs = endfx::kinds::objects(s);
     let objs_view = objs.clone();
     if std::env::var("SIM_DEBUG").is_ok() {
@@ -194,7 +227,7 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
                 let (sx, sy) = scene.cam.project(
                     o.x as f32,
                     o.y as f32,
-                    o.level as i32 * render::iso::HEIGHT_UNIT,
+                    o.level as i32 * render::iso::height_unit(),
                 );
                 eprintln!(
                     "landmark {:?} at {},{} ({}x{}) stage {:?} screen {:.0},{:.0} kit {}",
@@ -224,6 +257,10 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
     scene.set_logs(s.log_piles().iter().map(|p| (p.x, p.y, p.kind)).collect());
     // B72 (D78): the windows follow the people inside, at this still's hour.
     scene.set_window_plan(&endfx::kinds::window_plan(s, hour));
+    scene.set_window_company(&endfx::kinds::window_company(s, hour));
+    // B170: open windows by the still's weather (steady: it has been this way for ever).
+    scene.set_window_open(&endfx::kinds::window_open_plan(s, hour, &endfx::kinds::air_of(&scene.weather()), sim::winopen::Ages::FAIR));
+    scene.settle_windows();
     let style = buildkit::BiomeStyle::of(scene.biome());
     let ruin = endfx::ruins(s);
     if std::env::var("B73B_TOWERS").is_ok() {
@@ -242,7 +279,7 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
     }
     // B73r2: the nightlife's gate is the sim's own town (D80), not the lot count.
     scene.set_town_stats(s.population(), s.era().index());
-    let report = buildkit::set_city_ruined(scene, objs, &light, style, &ruin);    // B73: a still is taken at a fixed moment of the nightlife's own animation
+    let report = buildkit::set_city_themed(scene, objs, &light, style, &ruin, &s.map, s.theme);    // B73: a still is taken at a fixed moment of the nightlife's own animation
     // clock (a frame strip is the same city at 0, 2, 4 ... s).
     if std::env::var("CITYLIVE_SIGN_DEBUG").is_ok() {
         let p = scene.nightlife();
@@ -326,7 +363,7 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
             scene.set_turbines(s.tech().turbines.clone());
         }
         if wants("drone") {
-            let ds = drone_positions(s);
+            let ds = endfx::kinds::drone_positions(s);
             if std::env::var("SIM_DEBUG").is_ok() {
                 for (dx, dy) in &ds {
                     let z = render::iso::level_px(s.map.surface_level_at(*dx, *dy));
@@ -394,14 +431,14 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
                 eprintln!("{label} {x},{y} -> screen ({:.0},{:.0})", p.0, p.1);
                 // The same point *on the ground it stands on*: this is where the
                 // structure is actually drawn (the crop uses it).
-                let z = s.map.at(x, y).min_level() as i32 * render::iso::HEIGHT_UNIT;
+                let z = s.map.at(x, y).min_level() as i32 * render::iso::height_unit();
                 let q = scene.cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
                 eprintln!("{label}-at {x},{y} -> screen ({:.0},{:.0})", q.0, q.1);
             }
         }
         for &(x, y, k) in &s.tech().crews() {
             let p = scene.cam.project(x as f32 + 0.5, y as f32 + 0.5, 0);
-            let z = s.map.at(x, y).min_level() as i32 * render::iso::HEIGHT_UNIT;
+            let z = s.map.at(x, y).min_level() as i32 * render::iso::height_unit();
             let q = scene.cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
             eprintln!("techcrew k{k} {x},{y} -> screen ({:.0},{:.0})", q.0, q.1);
             let _ = p;
@@ -604,7 +641,7 @@ fn attach_city(scene: &mut Scene, s: &sim::Sim, time: Option<&str>, date: Option
 /// them (no sim dependency in `render`).
 pub fn sim_traffic(s: &sim::Sim) -> Vec<render::traffic::Body> {
     use sim::traffic::VehicleKind;
-    let glow = (s.time / 3600.0).rem_euclid(24.0);
+    let glow = s.hod();
     let night = !(6.5..19.0).contains(&glow);
     let mut all: Vec<sim::traffic::Vehicle> = s.vehicles().into_iter().cloned().collect();
     // B77: the week's own vehicles ride the same layer.
@@ -637,13 +674,14 @@ pub fn sim_traffic(s: &sim::Sim) -> Vec<render::traffic::Body> {
                 y,
                 dir: (dir.0, dir.1),
                 kind,
-                variant: (v.started as u64 % 8) as u8,
+                variant: if v.started < 0.0 || v.style == sim::traffic::style::POLICE { v.variant } else { (v.started as u64 % 8) as u8 },
                 style: render::traffic::Style::from_u8(v.style),
                 lights: night || v.kind == VehicleKind::Emergency,
                 blink: v.blink,
                 lift: 0.0,
                 brake: v.braking,
                 signal: v.signal,
+            motion: Default::default(), wreck: if v.wreck { ((v.started.to_bits() >> 8) as u32) | 1 } else { 0 },
             }
         })
         .collect()
@@ -656,7 +694,7 @@ pub fn sim_fixtures(s: &sim::Sim) -> render::rail::Fixtures {
 
 /// B58: every mover, barrier and crew body.
 pub fn sim_movers(s: &sim::Sim) -> Vec<render::rail::Body> {
-    let hod = (s.time / 3600.0).rem_euclid(24.0);
+    let hod = s.hod();
     let night = !(6.5..19.0).contains(&hod);
     transitview::bodies(s, night)
 }
@@ -767,17 +805,6 @@ fn tech_look(sim: &sim::Sim, only: Option<&str>) -> render::tech::TechLook {
         look.drones = look.drones && want("drone");
     }
     look
-}
-
-/// B49: the delivery drones over the city, five of them, by day.
-fn drone_positions(sim: &sim::Sim) -> Vec<(f32, f32)> {
-    if !sim.drones_active() {
-        return Vec::new();
-    }
-    let now = sim.time;
-    (0..5)
-        .filter_map(|i| sim.drone_at(i, 5, now))
-        .collect()
 }
 
 fn street_look(sim: &sim::Sim) -> render::street::StreetLook {
@@ -895,6 +922,8 @@ fn run_dayloop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> {
         skylight::apply(&mut scene, Some(&time), a.date.as_deref(), a.water_anim);
         // B72: the windows follow the hour, frame by frame.
         scene.set_window_plan(&endfx::kinds::window_plan(&sim, mins as f32 % 24.0));
+        scene.set_window_open(&endfx::kinds::window_open_plan(&sim, mins as f32 % 24.0, &endfx::kinds::air_of(&scene.weather()), sim::winopen::Ages::FAIR));
+        scene.settle_windows();
         let mut fb = Framebuffer::new(a.w, a.h);
         scene.composite(&mut fb);
         pngio::write_png(&dir.join(format!("day-{i:04}.png")), &fb)?;
@@ -912,6 +941,12 @@ fn run_waterloop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> 
     let dir = Path::new(dir);
     std::fs::create_dir_all(dir)?;
     let (mut scene, _sim) = make_sim_scene(a, a.sim_days);
+    // B171 r3: `B171_CITY=1` puts the grown city (`--sim-days`) in the frames, to see the
+    // water's streaks stop at a tower, a tree or a bridge deck standing in front of it.
+    if std::env::var("B171_CITY").is_ok() {
+        attach_city(&mut scene, &_sim, a.light.as_deref().or(a.time.as_deref()), a.date.as_deref());
+        scene.flush_dirty();
+    }
     let st = skylight::apply(&mut scene, a.time.as_deref(), a.date.as_deref(), a.water_anim);
     // B89: `--weather` for the water frames (sea colour, glitter, chop, rain).
     if let Some(wx) = a.weather.as_deref().and_then(weather_fx::look::preset) {
@@ -926,6 +961,49 @@ fn run_waterloop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> 
         let look = book.update(0.0, &wx);
         scene.set_weather(look);
         skylight::apply_weather(&mut scene, &st, look);
+    }
+    // B171: `B171_BRIDGE=1` lays a plank bridge across the river a third of the
+    // way down, to look at the eddies behind its piers (shots only).
+    if std::env::var("B171_BRIDGE").is_ok() {
+        if let Some(r) = scene.map.river.clone() {
+            let (px, py) = r.path[r.path.len() / 3];
+            let (fx, fy, _) = scene.map.river_flow(px, py).unwrap_or((1.0, 0.0, 1.0));
+            // Clear the trees round the crossing so it can be seen.
+            for dy in -6..=6 {
+                for dx in -6..=6 {
+                    let mut t = scene.map.at(px + dx, py + dy);
+                    if t.prop.is_tree() {
+                        t.prop = map::Prop::None;
+                        scene.set_tile(px + dx, py + dy, t);
+                    }
+                }
+            }
+            for k in -5..=5 {
+                let (bx, by) = if fx.abs() > fy.abs() { (px, py + k) } else { (px + k, py) };
+                let t = scene.map.at(bx, by);
+                if t.is_water() {
+                    let mut b = t;
+                    b.kind = map::Kind::Bridge;
+                    scene.set_tile(bx, by, b);
+                }
+            }
+            scene.flush_dirty();
+            let sp = scene.cam.project(px as f32, py as f32, 0);
+            let n = (-5..=5).filter(|k| scene.map.at(px, py + k).kind == map::Kind::Bridge || scene.map.at(px + k, py).kind == map::Kind::Bridge).count();
+            println!("BRIDGE at tile {px},{py} screen {},{} flow {fx:.2},{fy:.2} bridge tiles {n}", sp.0, sp.1);
+        }
+    }
+    if std::env::var("B171_ISLAND").is_ok() {
+        for y in 1..scene.map.h - 1 {
+            for x in 1..scene.map.w - 1 {
+                if !scene.map.at(x, y).is_water()
+                    && (-1..=1).all(|dy| (-1..=1).all(|dx| (dx, dy) == (0, 0) || scene.map.water_kind(x + dx, y + dy) == map::WaterKind::River))
+                {
+                    let sp = scene.cam.project(x as f32, y as f32, 0);
+                    println!("ISLAND tile {x},{y} screen {},{}", sp.0, sp.1);
+                }
+            }
+        }
     }
     scene.set_water_anim(true);
     let mut fb = Framebuffer::new(a.w, a.h);
@@ -970,9 +1048,477 @@ fn run_walkerloop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// `--clouds-bench`: what B57's drifting cloud shadows cost a frame at a few
-/// covers — the tick (its damage) plus the composite of exactly those strips
-/// (B61c item 2). Real frame size, the test scene, one minute of drift.
+/// B104g: which live layers to leave out. Every one is **on** by default: a
+/// bench with a layer missing measures a floor, which is exactly the mistake
+/// B104e/f made (walkers only, so the night came out at 0.5 ms against the
+/// desktop's 11). The `DUSK_NO_*` switches exist so one layer at a time can be
+/// taken away and the damage attributed (see `DUSK_BREAKDOWN`).
+#[derive(Clone, Copy, Debug)]
+struct DuskOff {
+    people: bool,
+    traffic: bool,
+    parked: bool,
+    movers: bool,
+    drones: bool,
+    crews: bool,
+    turbines: bool,
+    civic: bool,
+    spec: bool,
+    settlers: bool,
+    windows: bool,
+    signs: bool,
+    water: bool,
+    clouds: bool,
+}
+
+impl DuskOff {
+    /// `DUSK_NO_<LAYER>` takes one layer away; `DUSK_ONLY_<LAYER>` keeps nothing
+    /// else. `DUSK_NOACTORS` (B104e) still means people and traffic together,
+    /// and `DUSK_NOLIGHTS` still turns the cars' lamps off.
+    fn from_env() -> Self {
+        let no = |n: &str| std::env::var(format!("DUSK_NO_{n}")).is_ok();
+        let only = std::env::var("DUSK_ONLY").ok();
+        let acts = std::env::var("DUSK_NOACTORS").is_err();
+        let want = |n: &str| match only.as_deref() {
+            Some(o) => o.eq_ignore_ascii_case(n),
+            None => false,
+        };
+        let only_on = only.is_some();
+        let d = |n: &str, on: bool| (only_on && !want(n)) || no(n) || !on;
+        Self {
+            people: d("people", acts),
+            traffic: d("traffic", acts),
+            parked: d("parked", true),
+            movers: d("movers", true),
+            drones: d("drones", true),
+            crews: d("crews", true),
+            turbines: d("turbines", true),
+            civic: d("civic", true),
+            spec: d("spec", true),
+            settlers: d("settlers", true),
+            windows: d("windows", true),
+            signs: d("signs", true),
+            water: d("water", true),
+            clouds: d("clouds", true),
+        }
+    }
+}
+
+/// One step of the sweep, and one attribution row.
+#[derive(Clone, Copy, Default)]
+struct DuskRow {
+    comp_ms: f64,
+    kpx: f64,
+    boxes: f64,
+    worst: i64,
+    full: usize,
+    cars: usize,
+    peds: usize,
+    moved: usize,
+    rebuilds: usize,
+    raw: (usize, i64, i64),
+    union: i64,
+    draws: u64,
+    rims: u64,
+}
+
+/// The state the sweep carries between frames.
+struct Dusk {
+    figs: Vec<sim::people::Figure>,
+    live: endfx::live::Layers,
+    water: f32,
+    clock: f32,
+    seed: u64,
+    off: DuskOff,
+    no_lights: bool,
+    forced: Vec<String>,
+}
+
+/// Push every live layer for one animation frame, the way `present::animate`
+/// does (B104g). The order is the wallpaper's; the wiring is `endfx::live`'s,
+/// so this bench and the wallpaper cannot drift apart again.
+fn dusk_push(
+    d: &mut Dusk,
+    scene: &mut render::Scene,
+    s: &mut sim::Sim,
+    hour: f64,
+    rebuilds: &mut usize,
+) -> (usize, usize) {
+    let dt = 1.0f32 / 30.0;
+    d.clock += dt;
+    let o = d.off;
+    let clock = d.clock;
+    // 0b. The civic layer (elections, fires, blackouts, smog, street life).
+    if !o.civic {
+        if d.live.civic(scene, s, clock) == endfx::live::Civic::RebuildCity {
+            // The wallpaper re-attaches the city here (`update_city`); count it
+            // so a step that pays for it cannot hide inside the mean.
+            *rebuilds += 1;
+        }
+    }
+    // 2. The settlers: the party, the camp, the felled logs, the trees going over.
+    if !o.settlers && (s.settlers.is_active() || !s.settlers.party.is_empty()) {
+        d.live.settlers(scene, s);
+    }
+    // 3. The residents (B43/D65), every resident who is out, gliding.
+    if !o.people {
+        s.people_view_into(&mut d.figs);
+        let figs: Vec<render::people::Figure> = d
+            .figs
+            .iter()
+            .map(|f| render::people::Figure {
+                x: f.x,
+                y: f.y,
+                pose: f.pose.to_u8(),
+                tone: f.tone,
+                child: f.child,
+                prop: f.prop.to_u8(),
+                dir: f.dir,
+                open: f.open,
+                lift: f.lift,
+                frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
+            })
+            .collect();
+        scene.set_people(&figs, s.motion_smooth() as f32);
+    }
+    // 4. Water: the phase is fractional, so ripples scroll at the display rate.
+    if !o.water {
+        d.water = (d.water + dt * render::terrain::WATER_PHASE_HZ) % render::terrain::WATER_PHASE;
+        scene.animate_water(d.water);
+    }
+    // 4b. The cloud shadows drift, and a cloud repaints only what it swept.
+    if !o.clouds && scene.clouds_live() {
+        scene.cloud_tick(dt);
+    }
+    // 4c. The trees sway.
+    scene.tree_tick(dt);
+
+    // 4d. The nightlife: chasers, screens, crown cycles, bad tubes.
+    if !o.signs {
+        scene.sign_tick(dt);
+    }
+    // 5. Traffic, and the cars standing in their bays.
+    if !o.traffic {
+        let mut traf = sim_traffic(s);
+        if d.no_lights {
+            for b in traf.iter_mut() {
+                b.lights = false;
+            }
+        }
+        scene.set_traffic(traf);
+    }
+    if !o.parked {
+        scene.set_parked(endfx::kinds::parked_bodies(s));
+    }
+    // 5b. The drones, the technology crews and the rotors (B49/B49b).
+    if !o.drones || !o.crews || !o.turbines {
+        if !o.drones {
+            scene.set_drones(endfx::kinds::drone_positions(s));
+        }
+        if !o.crews {
+            scene.set_tech_crews(s.tech().crews());
+        }
+        if !o.turbines {
+            scene.turbine_tick();
+        }
+    }
+    // 6. Rail, trams, boats, ships and planes.
+    if !o.movers {
+        scene.set_movers(sim_movers(s));
+    }
+    // 7b. The spectacle: the calendar's events, the crowd, the band, the
+    // performers (`spec.extra`), and the sky's balloons and rainbow.
+    if !o.spec {
+        let day = (s.time / 86400.0).floor() as i64;
+        let mut act = endfx::live::events(d.seed, day, hour as f32);
+        for f in &d.forced {
+            let mid = 0.5f32;
+            match f.as_str() {
+                "festival" => act.festival = Some(mid),
+                "market" => act.night_market = Some(mid),
+                "parade" => act.parade = Some(mid),
+                "show" => act.fireworks = Some(mid * 1100.0),
+                _ => {}
+            }
+        }
+        scene.set_events(endfx::live::render_events(act), (hour * 3600.0) as f32);
+        let wx = scene.weather();
+        scene.set_sky_spectacle(&[], wx.wind_dir, wx.wind_kmh, 0.0, 0.5, false);
+        scene.set_side(&[], &[]);
+    }
+    // The window plan: the hour moved a minute, or the town's people changed.
+    if !o.windows {
+        d.live.windows(scene, s, hour);
+    }
+    (0, d.figs.len())
+}
+
+/// Composite what was asked for and add its area up. A full frame counts as the
+/// whole frame — the old bench added **zero** for one, which is how a frame
+/// that repainted everything could look cheaper than a frame that did not.
+fn dusk_composite(scene: &mut render::Scene, fb: &mut Framebuffer, row: &mut DuskRow, area: &mut i64) {
+    let t1 = Instant::now();
+    match scene.take_pending() {
+        None => {
+            row.full += 1;
+            *area += (scene.width() * scene.height()) as i64;
+            scene.composite(fb);
+        }
+        Some(list) => {
+            for r in &list {
+                let w = (r.x1 - r.x0).max(0) as i64;
+                let h = (r.y1 - r.y0).max(0) as i64;
+                *area += w * h;
+                row.boxes += 1.0;
+                row.worst = row.worst.max(w * h);
+                scene.composite_rect(fb, *r);
+            }
+        }
+    }
+    row.comp_ms += t1.elapsed().as_secs_f64() * 1000.0;
+}
+
+/// One 10-minute step: `n` frames of wallpaper time at the step's hour.
+fn dusk_step(
+    d: &mut Dusk,
+    scene: &mut render::Scene,
+    s: &mut sim::Sim,
+    fb: &mut Framebuffer,
+    hour: f64,
+    n: usize,
+) -> DuskRow {
+    let mut row = DuskRow::default();
+    let mut area = 0i64;
+    let mut rebuilds = 0usize;
+    for _ in 0..n {
+        s.advance(1.0 / 30.0);
+        let (_, peds) = dusk_push(d, scene, s, hour, &mut rebuilds);
+        row.peds = peds;
+        row.moved = scene.people_moved();
+        let (pn, pmax, psum) = scene.pending_stats();
+        row.raw = (pn, pmax, psum);
+        let (draws, rims) = render::people::take_draw_stats();
+        row.draws += draws;
+        row.rims += rims;
+        if std::env::var("DUSK_RAW").is_ok() {
+            row.union = scene.pending_union_area();
+        }
+        row.cars = scene.traffic_count();
+        dusk_composite(scene, fb, &mut row, &mut area);
+    }
+    row.kpx = area as f64 / 1000.0 / n as f64;
+    row.boxes /= n as f64;
+    row.comp_ms /= n as f64;
+    row.rebuilds = rebuilds;
+    row
+}
+
+/// `--dusk-bench`: what a *partial* composite costs through the afternoon,
+/// evening and night.
+///
+/// Sweeps the clock in 10-minute steps on a grown city and reports, per step,
+/// the damage the frame asked for (kpx, box count, worst box) and what
+/// compositing it cost. The wallpaper lives or dies by these numbers: a dusk
+/// frame that invalidates a megapixel is 6 ms wherever the sky is.
+///
+/// B104g: **every** live layer is wired (drones, crews, rotors, civic, the
+/// spectacle's crowd, settlers, the window plan, the signage, water, clouds),
+/// because the wallpaper feeds them all and a bench that does not is a floor.
+/// `DUSK_BREAKDOWN=1` re-runs the peak hours with one layer removed at a time
+/// and prints what each one costs.
+fn bench_dusk(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    render::scene::pass_time::enable_from_env();
+    let (mut scene, mut s) = make_sim_scene(a, a.sim_days);
+    s.warm_traffic(240.0);
+    s.plan_rail();
+    scene.set_fixtures(sim_fixtures(&s));
+    skylight::apply_season(&mut scene, a.date.as_deref(), 51.48);
+    scene.set_cloud_wind(250.0, 8.0);
+    // B104f: the wallpaper feeds more than walkers — the cars standing in their
+    // bays and the rail/tram/boat movers are half of what is still moving at
+    // night, and leaving them out made the night look free.
+    scene.set_parked(endfx::kinds::parked_bodies(&s));
+    scene.set_movers(sim_movers(&s));
+    let mut fb = Framebuffer::new(a.w, a.h);
+    // The wallpaper's steady state (B67): the shadow bake is sliced, so a tile
+    // change re-tints a band at a time instead of taking a whole frame. The
+    // bench used to leave it off, which charged every step one 10.1 Mpx frame.
+    if std::env::var("DUSK_OLD").is_err() {
+        scene.set_async_shadow(true);
+    }
+    let off = DuskOff::from_env();
+    let forced: Vec<String> = std::env::var("DUSK_SPEC")
+        .map(|v| v.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let mut d = Dusk {
+        figs: Vec::new(),
+        live: endfx::live::Layers::new(),
+        water: 0.0,
+        clock: 0.0,
+        seed: a.seed,
+        off,
+        no_lights: std::env::var("DUSK_NOLIGHTS").is_ok(),
+        forced,
+    };
+    scene.set_people(&[], 0.0);
+    scene.composite(&mut fb);
+    let _ = scene.take_pending();
+    let n = 90usize; // 3 s of wallpaper time per step
+    println!(
+        "{:>5}  {:>8}  {:>10}  {:>7}  {:>14}  {:>6}  {:>6}  {:>6}  {:>5}  {:>5}",
+        "time", "comp ms", "damage kpx", "boxes", "worst box", "cars", "peds", "moved", "full", "city"
+    );
+    for &t in &dusk_hours() {
+        let hh = format!("{:02}:{:02}", (t / 60) % 24, t % 60);
+        let hour = (t as f64) / 60.0;
+        s.set_clock_hour(hour);
+        let _st = skylight::apply(&mut scene, Some(&hh), a.date.as_deref(), false);
+        // Settle: one full composite so nothing lazy lands inside the window.
+        scene.set_parked(endfx::kinds::parked_bodies(&s));
+        scene.composite(&mut fb);
+        let _ = scene.take_pending();
+        // B104g: `DUSK_SKIP=1` throws away a few frames first, so the measured
+        // window is the steady state. Without it every step's first frame pays
+        // for the whole crowd moving when the clock jumps ten minutes, and that
+        // one frame is the step's "worst box".
+        if std::env::var("DUSK_SKIP").is_ok() {
+            // B67/B76: the shadow bake, the static rebuild and the re-tint run a
+            // few milliseconds a frame in the wallpaper. Settle them here, where
+            // they cost a step nothing, and measure the steady state — a frame
+            // that repaints the land band because the clock jumped is not the
+            // night's cost.
+            let mut throw = 0usize;
+            for _ in 0..30 {
+                s.advance(1.0 / 30.0);
+                dusk_push(&mut d, &mut scene, &mut s, hour, &mut throw);
+                scene.shadow_tick(1.0 / 30.0);
+                scene.composite(&mut fb);
+                let _ = scene.take_pending();
+            }
+        }
+        let row = dusk_step(&mut d, &mut scene, &mut s, &mut fb, hour, n);
+        println!(
+            "{:>5}  {:>8.2}  {:>10.0}  {:>7.1}  {:>14}  {:>6}  {:>6}  {:>6}  {:>5}  {:>5}",
+            hh, row.comp_ms, row.kpx, row.boxes, row.worst, row.cars, row.peds, row.moved, row.full, row.rebuilds
+        );
+        if std::env::var("DUSK_RAW").is_ok() {
+            println!(
+                "      raw pending: {} boxes, largest {} px, total {} px, union {} px",
+                row.raw.0, row.raw.1, row.raw.2, row.union
+            );
+            println!(
+                "      figures blitted {:.0}/frame, rim sprites rebuilt {:.0}/frame",
+                row.draws as f64 / 90.0,
+                row.rims as f64 / 90.0
+            );
+        }
+        if std::env::var("CITYLIVE_PASS_TIME").is_ok()
+            && std::env::var("DUSK_PASS_AT").map_or(t == 17 * 60, |v| parse_hhmm(&v) == Some(t))
+        {
+            render::scene::report_pass_times(n);
+        }
+    }
+    if std::env::var("DUSK_BREAKDOWN").is_ok() {
+        bench_dusk_breakdown(a, &mut scene, &mut s, &mut d, &mut fb);
+    }
+    Ok(())
+}
+
+/// The 10-minute steps 14:00 → 24:00, or the ones `DUSK_HOURS="17:40,22:30"` asks for.
+fn dusk_hours() -> Vec<i64> {
+    if let Ok(v) = std::env::var("DUSK_HOURS") {
+        return v.split(',').filter_map(parse_hhmm).collect();
+    }
+    (14 * 60..=24 * 60).step_by(10).collect()
+}
+
+/// `DUSK_BREAKDOWN=1`: at each of `DUSK_AT` (default the peak evening and the
+/// half-past ten night), measure the all-in frame and then the frame with one
+/// layer taken away. What disappears is that layer's share of the damage and
+/// of the milliseconds — the attribution table the brief asks for **before**
+/// anything in the renderer is touched.
+///
+/// One city, one scene: the layers are toggled on the same city at the same
+/// clock, so the rows differ only by the layer named.
+fn bench_dusk_breakdown(
+    a: &Args,
+    scene: &mut render::Scene,
+    s: &mut sim::Sim,
+    d: &mut Dusk,
+    fb: &mut Framebuffer,
+) {
+    let at: Vec<i64> = std::env::var("DUSK_AT")
+        .ok()
+        .map(|v| v.split(',').filter_map(parse_hhmm).collect())
+        .unwrap_or_else(|| vec![17 * 60 + 40, 22 * 60 + 30]);
+    let n = 60usize;
+    let names = [
+        "all", "people", "traffic", "parked", "movers", "drones", "crews", "turbines",
+        "civic", "spec", "settlers", "windows", "signs", "water", "clouds",
+    ];
+    println!("\nbreakdown: one layer away at a time ({n} frames each)");
+    for &t in &at {
+        let hh = format!("{:02}:{:02}", (t / 60) % 24, t % 60);
+        let hour = (t as f64) / 60.0;
+        println!("{hh}");
+        println!(
+            "  {:>9}  {:>9}  {:>11}  {:>8}  {:>12}  {:>5}  {:>5}",
+            "away", "comp ms", "damage kpx", "boxes", "worst box", "full", "peds"
+        );
+        for name in names {
+            let mut off = DuskOff::from_env();
+            if name != "all" {
+                set_off(&mut off, name, true);
+            }
+            d.off = off;
+            d.live = endfx::live::Layers::new();
+            s.set_clock_hour(hour);
+            skylight::apply(scene, Some(&hh), a.date.as_deref(), false);
+            scene.composite(fb);
+            let _ = scene.take_pending();
+            let row = dusk_step(d, scene, s, fb, hour, n);
+            println!(
+                "  {:>9}  {:>9.2}  {:>11.0}  {:>8.1}  {:>12}  {:>5}  {:>5}",
+                if name == "all" { "-" } else { name },
+                row.comp_ms,
+                row.kpx,
+                row.boxes,
+                row.worst,
+                row.full,
+                row.peds
+            );
+        }
+    }
+}
+
+fn parse_hhmm(p: &str) -> Option<i64> {
+    let mut it = p.trim().split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next().unwrap_or("0").parse().ok()?;
+    Some(h * 60 + m)
+}
+
+fn set_off(o: &mut DuskOff, layer: &str, v: bool) {
+    match layer {
+        "people" => o.people = v,
+        "traffic" => o.traffic = v,
+        "parked" => o.parked = v,
+        "movers" => o.movers = v,
+        "drones" => o.drones = v,
+        "crews" => o.crews = v,
+        "turbines" => o.turbines = v,
+        "civic" => o.civic = v,
+        "spec" => o.spec = v,
+        "settlers" => o.settlers = v,
+        "windows" => o.windows = v,
+        "signs" => o.signs = v,
+        "water" => o.water = v,
+        "clouds" => o.clouds = v,
+        _ => {}
+    }
+}
+
 fn bench_clouds(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut scene = if a.sim { make_sim_scene(a, a.sim_days).0 } else { make_scene(a) };
     scene.set_cloud_wind(255.0, 35.0);
@@ -1399,6 +1945,9 @@ fn run_png(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
     if a.clouds_bench {
         return bench_clouds(a);
     }
+    if a.dusk_bench {
+        return bench_dusk(a);
+    }
     if let Some(dir) = &a.landform_sheet {
         return landform_sheet(a, dir);
     }
@@ -1410,6 +1959,9 @@ fn run_png(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Ok(dir) = std::env::var("CITYLIVE_B75_STRIP") {
         return run_b75_strip(a, &dir);
+    }
+    if let Ok(dir) = std::env::var("CITYLIVE_B241_STRIP") {
+        return run_b241_strip(a, &dir);
     }
     if let Ok(dir) = std::env::var("CITYLIVE_VEHICLE_SHEET") {
         return vehicle_sheet(Path::new(&dir));
@@ -1574,6 +2126,8 @@ fn run_stage_strip(a: &Args, out: &str) -> Result<(), Box<dyn std::error::Error>
                 front: 1,
                 t: 0.0,
                 kit: 0, wear: Default::default(),
+                driveway: 0,
+                arch: 0,
             });
         }
     }
@@ -1653,10 +2207,11 @@ fn run_b76_trace(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 open: f.open,
                 lift: f.lift,
                 frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
             })
             .collect();
         scene.set_traffic(sim_traffic(&s));
-        scene.set_people(&figs_render, s.smooth_time() as f32);
+        scene.set_people(&figs_render, s.motion_smooth() as f32);
         scene.tree_tick(1.0 / 30.0);
         scene.flush_dirty();
         let t_tick = Instant::now();
@@ -1756,10 +2311,11 @@ fn run_b75_bench(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 open: f.open,
                 lift: f.lift,
                 frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
             })
             .collect();
         scene.set_traffic(traf);
-        scene.set_people(&figs_render, s.smooth_time() as f32);
+        scene.set_people(&figs_render, s.motion_smooth() as f32);
         // B76: the sway layer ticks every frame (the leaves are the season's
         // particle cost), exactly as the wallpaper does it.
         scene.tree_tick(1.0 / 30.0);
@@ -1810,10 +2366,11 @@ fn run_b75_bench(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 open: f.open,
                 lift: f.lift,
                 frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
             })
             .collect();
         scene.set_traffic(sim_traffic(&s));
-        scene.set_people(&figs_render, s.smooth_time() as f32);
+        scene.set_people(&figs_render, s.motion_smooth() as f32);
         match scene.take_pending() {
             None => scene.composite(&mut fb),
             Some(list) => {
@@ -1905,9 +2462,10 @@ fn run_b75_strip(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> 
                 open: f.open,
                 lift: f.lift,
                 frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
             })
             .collect();
-        scene.set_people(&figs, s.smooth_time() as f32);
+        scene.set_people(&figs, s.motion_smooth() as f32);
         scene.composite(&mut fb);
         pngio::write_png(&dir.join(format!("frame-{i:04}.png")), &fb)?;
     }
@@ -1915,11 +2473,188 @@ fn run_b75_strip(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// B241 (D192): the handback's clock strip — eight frames of the world driven
+/// the way the wallpaper drives it (D100's real clock on, `advance` by the
+/// frame's real time, the traffic and the transport by the same `dt`), at one
+/// pace, with the distance every walker covers per frame printed beside it.
+///
+/// ```text
+/// B241_PACE=day   CITYLIVE_B241_STRIP=out/day   --frames 8 --time 08:30 ...
+/// B241_PACE=month CITYLIVE_B241_STRIP=out/month --frames 8 --time 08:30 ...
+/// ```
+///
+/// The town is always grown at the month pace (`--pace month --sim-days N`),
+/// so both strips start from the same city and only the clock under test
+/// differs. `B241_DT` is the seconds between frames (default 1.0).
+fn run_b241_strip(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = Path::new(dir);
+    std::fs::create_dir_all(dir)?;
+    let (mut scene, mut s) = make_sim_scene(a, a.sim_days);
+    if let Some(t) = a.time.as_deref() {
+        let secs: Vec<i64> = t.split(':').filter_map(|p| p.parse().ok()).collect();
+        if secs.len() >= 2 {
+            let target = a.sim_days * 86400.0 + (secs[0] * 3600 + secs[1] * 60) as f64;
+            if target > s.time {
+                s.run_to(target);
+            }
+        }
+    }
+    let pace = sim::Pace::from_name(&std::env::var("B241_PACE").unwrap_or_else(|_| a.pace.clone()))
+        .unwrap_or(sim::Pace::Day);
+    s.set_pace(pace);
+    s.set_viewport(scene.cam.ox, scene.cam.oy, a.w as i32, a.h as i32);
+    s.warm_traffic(240.0);
+    s.plan_rail();
+    scene.set_fixtures(sim_fixtures(&s));
+    scene.flush_dirty();
+    skylight::apply_season(&mut scene, a.date.as_deref(), 51.48);
+    skylight::apply(&mut scene, a.time.as_deref(), a.date.as_deref(), a.water_anim);
+
+    let dt: f64 = std::env::var("B241_DT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    let start_h: f64 = a
+        .time
+        .as_deref()
+        .and_then(|t| {
+            let p: Vec<f64> = t.split(':').filter_map(|x| x.parse().ok()).collect();
+            (p.len() == 2).then(|| p[0] + p[1] / 60.0)
+        })
+        .unwrap_or(8.5);
+    // D108 / H109: a tile is about 7 m (32 px of the 64 px tile edge is one
+    // 3.5 m lane, `worldscale::PX_PER_M_EDGE`).
+    const M_PER_TILE: f64 = 7.0;
+    let walkers = |s: &sim::Sim| -> Vec<(f32, f32)> {
+        s.people_view()
+            .into_iter()
+            .filter(|f| f.pose == sim::people::Pose::Walk && f.lift == 0)
+            .map(|f| (f.x, f.y))
+            .collect()
+    };
+    let d2 = |p: (f32, f32), q: (f32, f32)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+    // The median step of the movers that were unambiguously in both frames and
+    // actually moved — walkers and vehicles measured the same way, so the two
+    // paces can be compared frame for frame.
+    let med_step = |prev: &[(f32, f32)], now: &[(f32, f32)]| -> f64 {
+        let mut steps: Vec<f64> = Vec::new();
+        for &p in now {
+            let mut best = f32::MAX;
+            let mut second = f32::MAX;
+            for &q in prev {
+                let x = d2(p, q);
+                if x < best {
+                    second = best;
+                    best = x;
+                } else if x < second {
+                    second = x;
+                }
+            }
+            if best > 1e-4 && second >= 3.0 * best.max(0.02) {
+                steps.push(best as f64);
+            }
+        }
+        steps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        steps.get(steps.len() / 2).copied().unwrap_or(0.0)
+    };
+
+    let mut fb = Framebuffer::new(a.w, a.h);
+    let mut prev: Vec<(f32, f32)> = Vec::new();
+    let mut vprev: Vec<(f32, f32)> = Vec::new();
+    let mut steps_all: Vec<f64> = Vec::new();
+    let mut cars_all: Vec<f64> = Vec::new();
+    println!(
+        "B241 strip: pace {} dt {dt:.2}s frames {} seed {} sim-days {} (grown at month)",
+        pace.name(),
+        a.frames,
+        a.seed,
+        a.sim_days
+    );
+    for i in 0..a.frames {
+        // The wallpaper's frame, exactly: the day follows the real clock, then
+        // growth, the traffic and the timetable take the same real second.
+        let h = start_h + (i as f64) * dt / 3600.0;
+        s.set_real_clock(h);
+        s.advance(dt);
+        s.traffic_step(dt);
+        s.transport_step(dt);
+
+        let now = walkers(&s);
+        let med = if prev.is_empty() { 0.0 } else { med_step(&prev, &now) };
+        let vnow: Vec<(f32, f32)> = sim_traffic(&s).iter().map(|b| (b.x, b.y)).collect();
+        let vmed = if vprev.is_empty() { 0.0 } else { med_step(&vprev, &vnow) };
+        if i > 0 {
+            steps_all.push(med);
+            cars_all.push(vmed);
+        }
+
+        let figs: Vec<render::people::Figure> = s
+            .people_view()
+            .into_iter()
+            .map(|f| render::people::Figure {
+                x: f.x,
+                y: f.y,
+                pose: f.pose.to_u8(),
+                tone: f.tone,
+                child: f.child,
+                prop: f.prop.to_u8(),
+                dir: f.dir,
+                open: f.open,
+                lift: f.lift,
+                frame: 0,
+                gait: render::people::Gait::from_sim(
+                    f.gait.dist,
+                    f.gait.door.map(|d| (d.phase, d.leaving)),
+                ),
+            })
+            .collect();
+        scene.set_people(&figs, s.motion_smooth() as f32);
+        scene.set_traffic(sim_traffic(&s));
+        scene.set_movers(sim_movers(&s));
+        scene.composite(&mut fb);
+        pngio::write_png(&dir.join(format!("b241-{i:04}.png")), &fb)?;
+
+        println!(
+            "  f{}  walkers {:>4}  step {med:.4} tiles = {:.3} m = {:.3} m/s  |  cars {:>3}  step {vmed:.4} tiles = {:.3} m = {:.3} m/s  |  growth t={:.1}s motion t={:.1}s",
+            i,
+            now.len(),
+            med * M_PER_TILE,
+            med * M_PER_TILE / dt,
+            vnow.len(),
+            vmed * M_PER_TILE,
+            vmed * M_PER_TILE / dt,
+            s.smooth_time(),
+            s.motion_smooth(),
+        );
+        prev = now;
+        vprev = vnow;
+    }
+    let n = steps_all.len().max(1) as f64;
+    let mean = steps_all.iter().sum::<f64>() / n;
+    let cars_mean = cars_all.iter().sum::<f64>() / n;
+    println!(
+        "B241 strip {} : mean walker step {:.4} tiles/frame = {:.3} m/frame = {:.3} m/s; mean car step {:.4} tiles = {:.3} m = {:.3} m/s ({}) -> {}",
+        pace.name(),
+        mean,
+        mean * M_PER_TILE,
+        mean * M_PER_TILE / dt,
+        cars_mean,
+        cars_mean * M_PER_TILE,
+        cars_mean * M_PER_TILE / dt,
+        dir.display(),
+        scene.people_count()
+    );
+    Ok(())
+}
+
 fn run_traffic_loop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error>> {
     let dir = Path::new(dir);
     std::fs::create_dir_all(dir)?;
     let (mut scene, mut s) = make_sim_scene(a, a.sim_days);
-    s.warm_traffic(300.0);
+    // (`B94_WARM=seconds` runs the traffic in for longer: vehicles come in from
+    // the edge of the map now and take a while to reach the middle.)
+    let warm: f64 = std::env::var("B94_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(300.0);
+    s.warm_traffic(warm);
     s.plan_rail();
     for _ in 0..300 {
         s.transport_step(0.2);
@@ -1932,6 +2667,83 @@ fn run_traffic_loop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error
             s.traffic_step(0.1);
         }
     }
+    // B94: `B94_CRASH=1` stages a collision on the straight street nearest the
+    // founding, `B94_SHOTS=12,300,...` writes only those frames, and
+    // `B94_CROP=x,y,w,h` cuts them to a real-size crop (no scaling).
+    if std::env::var("B94_CRASH").is_ok() {
+        s.traffic.vehicles.clear();
+        if s.stage_traffic_crash(s.founding) {
+            if let Some(v) = s.traffic.vehicles.first() {
+                let ((x, y), _) = v.pose();
+                let z = s.map.surface_level_at(x, y) as i32 * 6;
+                let p = scene.cam.project(x, y, z);
+                eprintln!("B94 crash staged at tile {x:.1},{y:.1} -> screen ({:.0},{:.0})", p.0, p.1);
+            }
+        } else {
+            eprintln!("B94: no straight street to stage a crash on");
+        }
+    }
+    let shots: Vec<usize> = std::env::var("B94_SHOTS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let crop: Option<(usize, usize, usize, usize)> = std::env::var("B94_CROP").ok().and_then(|v| {
+        let p: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
+    });
+    // B94b: `B94_AT=tx,ty` cuts the crop round a tile (a junction), 600x300 at
+    // scale 1 unless `B94_AT_WH=w,h` says otherwise.
+    // `B94_FIND=1` picks the spot itself: the vehicle with the most others within
+    // three tiles of it (a busy junction), once the traffic has been run in.
+    let found_at: Option<String> = if std::env::var("B94_FIND").is_ok() {
+        let vs = s.vehicles();
+        let mut best: Option<(usize, (f32, f32))> = None;
+        for v in &vs {
+            let p = v.pose().0;
+            // Only somewhere the camera can see.
+            let z = s.map.surface_level_at(p.0, p.1) as i32 * 6;
+            let sp = scene.cam.project(p.0, p.1, z);
+            if sp.0 < 320.0 || sp.0 > a.w as f32 - 320.0 || sp.1 < 150.0 || sp.1 > a.h as f32 - 150.0 {
+                continue;
+            }
+            let n = vs
+                .iter()
+                .filter(|o| {
+                    let q = o.pose().0;
+                    (q.0 - p.0).abs() < 3.0 && (q.1 - p.1).abs() < 3.0
+                })
+                .count();
+            if best.map_or(true, |b| n > b.0) {
+                best = Some((n, p));
+            }
+        }
+        best.map(|(n, p)| {
+            eprintln!("B94b: busiest spot {:.1},{:.1} with {n} vehicles within 3 tiles", p.0, p.1);
+            format!("{:.1},{:.1}", p.0, p.1)
+        })
+    } else {
+        None
+    };
+    let crop = crop.or_else(|| {
+        let at = std::env::var("B94_AT").ok().or(found_at.clone())?;
+        let p: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if p.len() != 2 {
+            return None;
+        }
+        let (cw, ch) = std::env::var("B94_AT_WH")
+            .ok()
+            .and_then(|v| {
+                let q: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (q.len() == 2).then(|| (q[0], q[1]))
+            })
+            .unwrap_or((600, 300));
+        let z = s.map.surface_level_at(p[0], p[1]) as i32 * 6;
+        let sp = scene.cam.project(p[0], p[1], z);
+        eprintln!("B94b: tile {:.1},{:.1} is at screen ({:.0},{:.0})", p[0], p[1], sp.0, sp.1);
+        let cx = (sp.0 as i32 - cw as i32 / 2).max(0) as usize;
+        let cy = (sp.1 as i32 - ch as i32 / 2).max(0) as usize;
+        Some((cx, cy, cw, ch))
+    });
     scene.flush_dirty();
     skylight::apply_season(&mut scene, a.date.as_deref(), 51.48);
     skylight::apply(&mut scene, a.time.as_deref(), a.date.as_deref(), a.water_anim);
@@ -1966,12 +2778,46 @@ fn run_traffic_loop(a: &Args, dir: &str) -> Result<(), Box<dyn std::error::Error
     }
     scene.set_fixtures(sim_fixtures(&s));
     for i in 0..a.frames {
+        if std::env::var("B94_CRASH").is_ok() {
+            s.time += 0.1;
+        }
         s.traffic_step(0.1);
         s.transport_step(0.1);
         scene.set_traffic(sim_traffic(&s));
         scene.set_movers(sim_movers(&s));
         scene.composite(&mut fb);
-        pngio::write_png(&dir.join(format!("frame-{i:04}.png")), &fb)?;
+        if !shots.is_empty() && !shots.contains(&(i as usize)) {
+            continue;
+        }
+        // B105 item 6: what the crash scene holds at this frame.
+        if std::env::var("B105_CRASH").is_ok() {
+            let responders: Vec<&str> = s
+                .traffic
+                .vehicles
+                .iter()
+                .filter(|v| v.scene)
+                .map(|v| v.kind.name())
+                .collect();
+            let wrecks = s.traffic.vehicles.iter().filter(|v| v.wreck).count();
+            eprintln!(
+                "frame {i}: {} scene(s), {wrecks} wreck(s), responders {responders:?}",
+                s.traffic.crashes.len()
+            );
+        }
+        if let Some((cx, cy, cw, ch)) = crop {
+            let mut cf = Framebuffer::new(cw, ch);
+            for y in 0..ch {
+                for x in 0..cw {
+                    let (sx, sy) = (cx + x, cy + y);
+                    if sx < fb.w && sy < fb.h {
+                        cf.put(x as i32, y as i32, fb.px()[sy * fb.w + sx]);
+                    }
+                }
+            }
+            pngio::write_png(&dir.join(format!("frame-{i:04}.png")), &cf)?;
+        } else {
+            pngio::write_png(&dir.join(format!("frame-{i:04}.png")), &fb)?;
+        }
     }
     println!(
         "traffic loop: {} frames, {} vehicles -> {}",
@@ -2104,7 +2950,7 @@ fn b75_counts(figs: &[render::people::Figure], scene: &Scene, s: &sim::Sim) {
         pose[(f.pose as usize).min(7)] += 1;
     }
     let on = scene.people_count();
-    let hour = (s.time / 3600.0).rem_euclid(24.0);
+    let hour = s.hod();
     let mut bbox = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for (i, _f) in figs.iter().enumerate() {
         if let Some(&(px, py)) = scene.people_px().get(i) {
@@ -2152,13 +2998,13 @@ fn b75_counts(figs: &[render::people::Figure], scene: &Scene, s: &sim::Sim) {
     let mut stalls = 0usize;
     let mut boxes = 0usize;
     let mut papers = 0usize;
-    let hour = (s.time / 3600.0).rem_euclid(24.0);
+    let hour = s.hod();
     if std::env::var("B77_COUNTS").is_ok() {
         let mut w = Vec::new();
         s.bins_out_into(hour, &mut w);
         bins = w.len();
         let mut m = Vec::new();
-        s.market_figures_into(hour, s.time, &mut m);
+        s.market_figures_into(hour, s.motion_smooth(), &mut m);
         stalls = m.iter().filter(|f| f.pose == sim::people::Pose::Object).count();
         let mut sc = Vec::new();
         s.school_run_into(hour, s.time, &mut sc);
@@ -2295,6 +3141,7 @@ fn ending_people(scene: &mut Scene, s: &sim::Sim) {
             open: f.open,
             lift: f.lift,
             frame: 0,
+            gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
         })
         .collect();
     let mut drones: Vec<(f32, f32)> = Vec::new();
@@ -2307,7 +3154,7 @@ fn ending_people(scene: &mut Scene, s: &sim::Sim) {
         }
     });
     scene.set_ending_drones(drones);
-    scene.set_people(&figs, s.smooth_time() as f32);
+    scene.set_people(&figs, s.motion_smooth() as f32);
 }
 
 /// B50: bring the scene up to the ending as the sim has it now.
@@ -2460,6 +3307,8 @@ fn run_wear_sheet(a: &Args, out: &str) -> Result<(), Box<dyn std::error::Error>>
             t: 0.0,
             kit: 0,
             wear: Wear { grime: 2, art, art_seed: 0x51ab_c0de, ..Default::default() },
+            driveway: 0,
+            arch: 0,
         };
         o.level = scene.map.at(o.x, o.y).min_level().max(3);
         let mut objs = vec![o];
@@ -2495,7 +3344,7 @@ fn run_wear_sheet(a: &Args, out: &str) -> Result<(), Box<dyn std::error::Error>>
             let x = cx + i as i32 * 3 + r as i32 * 8;
             let y = cy - i as i32 * 3 + r as i32 * 8;
             let level = scene.map.at(x, y).min_level().max(3);
-            let (_, sy0) = scene.cam.project(x as f32, y as f32, level as i32 * render::iso::HEIGHT_UNIT);
+            let (_, sy0) = scene.cam.project(x as f32, y as f32, level as i32 * render::iso::height_unit());
             let (sx0, _) = scene.cam.project(x as f32, y as f32, 0);
             cells.push((sx0 as i32, sy0 as i32));
             lots.push(CityObj {
@@ -2513,6 +3362,8 @@ fn run_wear_sheet(a: &Args, out: &str) -> Result<(), Box<dyn std::error::Error>>
                 t: 0.0,
                 kit: 0,
                 wear: *w,
+                driveway: 0,
+                arch: 0,
             });
         }
     }
@@ -2727,6 +3578,12 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .map(|m| match m.kind {
                 // A train is put just before the station: the platform, the
                 // track and the train in one crop (B31b).
+                sim::rail::MoverKind::Train if std::env::var("SPIKE_TRAIN_ARC").is_ok() => {
+                    // B98: stage the train at an arc along the line (negative =
+                    // from the far end), to show a portal.
+                    let v: f32 = std::env::var("SPIKE_TRAIN_ARC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    if v < 0.0 { (m.route_len() + v).max(0.0) } else { v }
+                }
                 sim::rail::MoverKind::Train => {
                     let idx = s
                         .rail
@@ -2764,7 +3621,7 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
             s.transport_step(0.2);
         }
     }
-    for _ in 0..12 {
+    for _ in 0..(if std::env::var("SPIKE_TRAIN_ARC").is_ok() { 0 } else { 12 }) {
         s.transport_step(0.2);
     }
     stage_civic_env(a, &mut s, a.sim_days);
@@ -3034,6 +3891,28 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         a.date.as_deref(),
         a.water_anim,
     );
+    // B212: a parade or a marathon has closed roads: the sim keeps them clear
+    // (traffic goes round, the ones inside are cleared off), two minutes of
+    // traffic run with the closure, and the frame shows that traffic.
+    {
+        let closed = scene.event_closure();
+        if !closed.is_empty() {
+            let cleared = s.set_road_closures(&closed);
+            for _ in 0..1200 {
+                s.advance(0.1);
+            }
+            scene.set_traffic(sim_traffic(&s));
+            let (n, bad, pairs) = scene.event_figure_report();
+            println!(
+                "B212 closure: {} tiles, cleared {cleared}, vehicles inside after 120 s: {}, event figures {n}, on blocked ground {bad}, overlapping pairs {pairs}",
+                closed.len(),
+                s.vehicles_in_closure()
+            );
+        } else if std::env::var("CITYLIVE_SPEC").is_ok() || std::env::var("CITYLIVE_REGION").is_ok() {
+            let (n, bad, pairs) = scene.event_figure_report();
+            println!("B212 event figures {n}, on blocked ground {bad}, overlapping pairs {pairs}");
+        }
+    }
     if s.ending_view().is_some() {
         let look = scene.weather();
         skylight::apply_weather(&mut scene, &st, look);
@@ -3088,9 +3967,10 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 open: f.open,
                 lift: f.lift,
                 frame: 0,
+                gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
             })
             .collect();
-        scene.set_people(&figs, s.smooth_time() as f32);
+        scene.set_people(&figs, s.motion_smooth() as f32);
         if std::env::var("B75_COUNTS").is_ok() {
             b75_counts(&figs, &scene, &s);
         }
@@ -3228,14 +4108,81 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         };
         let objs = endfx::kinds::objects(&s);
         let mut wl = wildlife::Wildlife::new(a.seed ^ 0x77, &s.map);
+        wl.set_land_line(scene.sky_height() as i32);
+        // B214: minutes count (a murmuration lives in the hour around sunset).
         let hour = a
             .light
             .as_deref()
             .or(a.time.as_deref())
-            .and_then(|t| t.split(':').next().and_then(|h| h.parse::<f32>().ok()))
-            .unwrap_or_else(|| (s.time / 3600.0).rem_euclid(24.0) as f32);
-        for _ in 0..90 {
+            .and_then(|t| {
+                let mut p = t.split(':');
+                let h = p.next()?.parse::<f32>().ok()?;
+                let m = p.next().and_then(|m| m.parse::<f32>().ok()).unwrap_or(0.0);
+                Some(h + m / 60.0)
+            })
+            .unwrap_or_else(|| s.hod() as f32);
+        if let Some((lat, lon)) = a.place {
+            let month0 = a
+                .date
+                .as_deref()
+                .and_then(|d| d.split('-').nth(1).and_then(|m| m.parse::<u32>().ok()))
+                .map_or(0, |m| m.saturating_sub(1));
+            wl.set_region(lat, lon, month0);
+            eprintln!("wildlife: place {lat},{lon} month0 {month0} sun {:?} cast {:?}", wl.sun_hours(), wl.cast());
+        }
+        // WL_WARM=N: warm-up steps (default 90 = 3 s); WL_SKEIN=1 puts a
+        // passage skein overhead (when the month has one).
+        // One dry draw first, as the wallpaper's first frame would: the layer
+        // learns the camera and keeps its crossing flocks on visible rows.
+        {
+            let mut scratch = fb.clone();
+            wl.draw(&mut scratch, &vp, None);
+        }
+        let warm = std::env::var("WL_WARM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(90);
+        for _ in 0..warm {
             wl.update(1.0 / 30.0, &s.map, &objs, hour);
+        }
+        if std::env::var("WL_SKEIN").is_ok() {
+            wl.start_skein_overhead(std::env::var("WL_SKEIN").as_deref() != Ok("spring"));
+            wl.update(1.0 / 30.0, &s.map, &objs, hour);
+        }
+        if std::env::var("WL_DEBUG").is_ok() {
+            eprintln!("wildlife: flocks (murmuration, skein) {:?}", wl.flock_counts());
+            if let Some((x, y)) = wl.skein_screen(&vp) {
+                eprintln!("wildlife: skein leader on screen at {x},{y}");
+            }
+            for (sp, n, x, y) in wl.named_positions() {
+                eprintln!("  {sp:?} as {n} at {x:.1},{y:.1}");
+            }
+        }
+        // B214: WL_BENCH=N times N wallpaper ticks (update at 6 fps + draw,
+        // restoring the reported rects from the clean frame first, as the
+        // wallpaper does) on a copy of the frame, and reports the repainted area.
+        if let Some(n) = std::env::var("WL_BENCH").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let clean = fb.clone();
+            let mut work = fb.clone();
+            let (mut upd, mut drw, mut px) = (0.0f64, 0.0f64, 0i64);
+            let mut worst = 0.0f64;
+            for _ in 0..n {
+                for r in wl.dirty_rects().to_vec() {
+                    work.copy_rect_from(&clean, r);
+                }
+                let t = std::time::Instant::now();
+                wl.update(1.0 / 6.0, &s.map, &objs, hour);
+                let tu = t.elapsed().as_secs_f64() * 1000.0;
+                let t = std::time::Instant::now();
+                wl.draw(&mut work, &vp, Some(scene.depth()));
+                let td = t.elapsed().as_secs_f64() * 1000.0;
+                upd += tu;
+                drw += td;
+                worst = worst.max(tu + td);
+                px += wl.dirty_rects().iter().map(|r| r.area()).sum::<i64>();
+            }
+            let k = n.max(1) as f64;
+            eprintln!(
+                "wildlife bench {n} ticks: update {:.3} ms, draw {:.3} ms, worst tick {:.3} ms, repaint {:.0} kpx a tick, flocks {:?}",
+                upd / k, drw / k, worst, px as f64 / k / 1000.0, wl.flock_counts()
+            );
         }
         wl.draw(&mut fb, &vp, Some(scene.depth()));
         if std::env::var("WL_DEBUG").is_ok() {
@@ -3248,8 +4195,83 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
     if a.road_class {
         road_class_overlay(&mut fb, &s, &scene.cam);
     }
+    if let Ok(v) = std::env::var("B243_COLUMN") {
+        // x,y0,y1: one column of the final static layer and of the frame
+        // (B243 round 5 probe).
+        let n: Vec<i32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+        if n.len() == 3 {
+            eprint!("{}", scene.column_probe(n[0], n[1], n[2]));
+            for y in n[1]..n[2] {
+                eprintln!("  frame {y}: #{:06x}", fb.px()[y as usize * fb.w + n[0] as usize] & 0xFF_FFFF);
+            }
+        }
+    }
     let path = Path::new(&a.path);
     pngio::write_png_scaled(path, &fb, a.scale)?;
+    // B243 round 2: `B243_STRIP=dir:n:dt` runs n frames of the theme's
+    // movers the way the wallpaper does (sign clock, theme tick, repaint the
+    // damaged rectangles), writes each frame and reports the cost.
+    if let Ok(v) = std::env::var("B243_STRIP") {
+        let parts: Vec<&str> = v.split(':').collect();
+        let dir = parts.first().copied().unwrap_or("strip");
+        let n: usize = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(8);
+        let dt: f32 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0.25);
+        let t0: f32 = std::env::var("CITYLIVE_SIGN_CLOCK").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        std::fs::create_dir_all(dir)?;
+        let _ = scene.take_pending();
+        let (mut ms, mut rects, mut area) = (0.0f64, 0usize, 0i64);
+        // B243 stage 3: `B243_SIM_DT=s` also runs the sim `s` seconds per
+        // frame and hands its figures over (the sentries, the giant, the
+        // training field are sim figures).
+        let sim_dt: f64 = std::env::var("B243_SIM_DT").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        for k in 0..n {
+            scene.set_sign_clock(t0 + k as f32 * dt);
+            if sim_dt > 0.0 && k > 0 {
+                s.run_to(s.time + sim_dt);
+            }
+            // (the sim step is not counted: only handing over and painting)
+            let t = std::time::Instant::now();
+            if sim_dt > 0.0 {
+                let figs: Vec<render::people::Figure> = s
+                    .people_view()
+                    .into_iter()
+                    .map(|f| render::people::Figure {
+                        x: f.x,
+                        y: f.y,
+                        pose: f.pose.to_u8(),
+                        tone: f.tone,
+                        child: f.child,
+                        prop: f.prop.to_u8(),
+                        dir: f.dir,
+                        open: f.open,
+                        lift: f.lift,
+                        frame: 0,
+                        gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
+                    })
+                    .collect();
+                scene.set_people(&figs, s.smooth_time() as f32);
+            }
+            scene.theme_tick();
+            match scene.take_pending() {
+                Some(r) => {
+                    rects += r.len();
+                    for rr in &r {
+                        area += ((rr.x1 - rr.x0).max(0) * (rr.y1 - rr.y0).max(0)) as i64;
+                        scene.composite_rect(&mut fb, *rr);
+                    }
+                }
+                None => scene.composite(&mut fb),
+            }
+            ms += t.elapsed().as_secs_f64() * 1000.0;
+            pngio::write_png(&Path::new(dir).join(format!("strip-{k:02}.png")), &fb)?;
+        }
+        eprintln!(
+            "b243 movers: {:.3} ms/frame, {:.1} rects/frame, {:.2} % of the frame repainted",
+            ms / n as f64,
+            rects as f64 / n as f64,
+            area as f64 / n as f64 * 100.0 / (fb.w * fb.h) as f64
+        );
+    }
     // B43c review aids: SPIKE_SITE_FRAMES=N runs N frames the way the wallpaper
     // does (damage-limited composites) and reports the cost; SPIKE_SITE_LOOP=dir
     // also writes each frame there. SPIKE_SITE_DT sets the seconds per frame.
@@ -3284,7 +4306,7 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         for i in 0..n {
             t += dt;
             let t1 = std::time::Instant::now();
-            spec::apply(&mut scene, &st, a.date.as_deref(), spec_hour, &spec_zones, skylight::LAT, skylight::LON, (i as f64 * dt) as f32);
+            spec::apply(&mut scene, &st, a.date.as_deref(), spec_hour, &spec_zones, skylight::latlon().0, skylight::latlon().1, (i as f64 * dt) as f32);
             // `t as f32` at day 90 is 7.8e6 s, where an f32 step is 0.5 s: the
             // walk cycle would stand still. SPIKE_ANIM_T=1 feeds the people a
             // small clock instead (the numbers for crowds in motion).
@@ -3397,6 +4419,122 @@ fn run_png_sim(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         s.stats.max_decision_us,
         path.display()
     );
+    // B105 item 4: what the flood's water front is made of.
+    if std::env::var("SPIKE_FLOOD").is_ok() {
+        if let Some(v) = s.ending_view() {
+            eprintln!("  ending {:?} phase {:?} p {:.2} frac {:.2} aux {:?}", v.kind, v.phase, v.p, v.frac, v.aux);
+        }
+        if let Some(o) = s.map.ocean.as_ref() {
+            eprintln!("  sea level {} shore_p {:.1} side {}", o.level, o.shore_p, o.side);
+        }
+        let mut lv: Vec<u8> = s.lots.iter().filter(|l| l.finished()).map(|l| l.level).collect();
+        lv.sort();
+        eprintln!(
+            "  lot levels: min {:?} median {:?} max {:?}",
+            lv.first(),
+            lv.get(lv.len() / 2),
+            lv.last()
+        );
+        let mut surf: Vec<u8> = s.map.tiles.iter().map(|t| t.max_level()).collect();
+        surf.sort();
+        eprintln!("  tile levels: median {:?} p90 {:?}", surf.get(surf.len() / 2), surf.get(surf.len() * 9 / 10));
+        if let Some(o) = s.map.ocean.as_ref() {
+            let mut ds: Vec<f32> = s
+                .lots
+                .iter()
+                .filter(|l| l.finished())
+                .map(|l| {
+                    let p = (l.x as f32 + l.w as f32 * 0.5) - (l.y as f32 + l.h as f32 * 0.5);
+                    let d = (o.shore_p - p) / std::f32::consts::SQRT_2;
+                    if o.side >= 0 { d } else { -d }
+                })
+                .collect();
+            ds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            eprintln!(
+                "  lot inland dist: min {:.1} p10 {:.1} p30 {:.1} median {:.1} max {:.1}",
+                ds.first().copied().unwrap_or(0.0),
+                ds.get(ds.len() / 10).copied().unwrap_or(0.0),
+                ds.get(ds.len() * 3 / 10).copied().unwrap_or(0.0),
+                ds.get(ds.len() / 2).copied().unwrap_or(0.0),
+                ds.last().copied().unwrap_or(0.0)
+            );
+        }
+        let mut wet = 0;
+        let mut total = 0;
+        for l in s.lots.iter().filter(|l| l.finished()) {
+            let (cx, cy) = (l.x + l.w / 2, l.y + l.h / 2);
+            total += 1;
+            if s.map.at(cx, cy).is_water() {
+                wet += 1;
+            }
+        }
+        eprintln!(
+            "  lots under water: {wet} of {total} ({:.0} %)",
+            wet as f32 * 100.0 / total.max(1) as f32
+        );
+        let wet_tiles = s.map.tiles.iter().filter(|t| t.is_water()).count();
+        eprintln!("  water tiles now: {wet_tiles}");
+    }
+    // B105 item 3: where every car place is on screen, and how many bays it has.
+    // `SPIKE_PLACES=1` prints them, so a crop can be aimed at a real car park
+    // rather than guessed at ("parking always empty" is a claim about a place).
+    if std::env::var("SPIKE_PLACES").is_ok() {
+        eprintln!("  parked sprites: {}", scene.parked_count());
+        // B105 item 2: the lots that sit at a step, where a pad has to show.
+        let mut shown = 0;
+        for l in s.lots.iter().filter(|l| l.finished()) {
+            let mut drop: i32 = 0;
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (l.x + dx, l.y + dy);
+                let n = s.map.at(nx, ny).max_level() as i32;
+                drop = drop.max(n - l.level as i32);
+            }
+            if drop >= 2 && shown < 6 {
+                let (px, py) = scene.lot_screen(l.x, l.y, l.level);
+                eprintln!(
+                    "  stepped lot {:>2}x{:<2} at {:?} level {}: hill {} levels above -> screen ({px:.0},{py:.0})",
+                    l.w, l.h, (l.x, l.y), l.level, drop
+                );
+                shown += 1;
+            }
+        }
+        let roofs = s
+            .lots
+            .iter()
+            .filter(|l| {
+                l.finished()
+                    && matches!(
+                        l.kind,
+                        sim::LotKind::House
+                            | sim::LotKind::Townhouse
+                            | sim::LotKind::Apartment
+                            | sim::LotKind::Office
+                            | sim::LotKind::Store
+                            | sim::LotKind::Shop
+                            | sim::LotKind::Industry
+                    )
+            })
+            .count();
+        eprintln!(
+            "  solar roofs: {} of {} fit-able roofs ({:.0} %)",
+            s.tech().solar.len(),
+            roofs,
+            s.tech().solar.len() as f32 * 100.0 / roofs.max(1) as f32
+        );
+        for l in s.car_places() {
+            let (px, py) = scene.lot_screen(l.x, l.y, l.level);
+            eprintln!(
+                "  place {:<22} {:>3}x{:<3} at {:?} level {}: {} bays -> screen ({px:.0},{py:.0})",
+                format!("{:?}", l.kind),
+                l.w,
+                l.h,
+                (l.x, l.y),
+                l.level,
+                sim::carculture::parking_capacity(l),
+            );
+        }
+        eprintln!("  parking capacity: {} bays", s.parking_capacity());
+    }
     Ok(())
 }
 
@@ -3417,6 +4555,8 @@ fn run_kit_stages(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut panels: Vec<Framebuffer> = Vec::new();
     for (i, st) in stages.iter().enumerate() {
         let spec = BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: None,
             function: BuildingFunction::Tower,
             landmark_kind: None,
@@ -3429,6 +4569,8 @@ fn run_kit_stages(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seed: 0x9E37_79B9,
             variant: 1,
             biome: buildkit::BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         };
         let mut sp = buildkit::Sprite::new(1, 1);
         buildkit::draw(&spec, &Light::day(), &mut sp);
@@ -3521,6 +4663,8 @@ fn run_landmark_sheet(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     };
     for (_name, kind, w, h, st) in kinds {
         let spec = BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: None,
             function: BuildingFunction::Landmark,
             landmark_kind: Some(kind),
@@ -3533,6 +4677,8 @@ fn run_landmark_sheet(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seed: 0x9E37_79B9,
             variant: 2,
             biome: buildkit::BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         };
         panels.push(draw_one(&spec));
     }
@@ -3544,6 +4690,8 @@ fn run_landmark_sheet(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
         (buildkit::BuildingType::CivicHospital, 5, 4, 6),
     ] {
         let spec = BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: Some(bt),
             function: BuildingFunction::Civic,
             landmark_kind: None,
@@ -3556,6 +4704,8 @@ fn run_landmark_sheet(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
             seed: 0x9E37_79B9,
             variant: 1,
             biome: buildkit::BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         };
         panels.push(draw_one(&spec));
     }
@@ -3581,6 +4731,7 @@ fn run_landmark_sheet(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    render::worldscale::init_product();
     if let Ok(out) = std::env::var("LANDMARK_SHEET") {
         if let Err(e) = run_landmark_sheet(Path::new(&out)) {
             eprintln!("error: {e}");
@@ -3789,7 +4940,7 @@ fn overlap_report(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         hints.push(("suburb", (l.x + l.w / 2, l.y + l.h / 2)));
     }
     for (name, (x, y)) in &hints {
-        let z = s.map.at(*x, *y).min_level() as i32 * map::iso_consts::HEIGHT_UNIT;
+        let z = s.map.at(*x, *y).min_level() as i32 * map::iso_consts::height_unit();
         let (sx, sy) = cam.project_i(*x, *y, z);
         println!("  crop {name}: tile {x},{y} -> screen {sx},{sy}");
     }
@@ -3805,7 +4956,7 @@ fn overlap_report(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         {
             let cx = l.x + l.w / 2;
             let cy = l.y + l.h / 2;
-            let z = s.map.at(cx, cy).min_level() as i32 * map::iso_consts::HEIGHT_UNIT;
+            let z = s.map.at(cx, cy).min_level() as i32 * map::iso_consts::height_unit();
             let (sx, sy) = scene.cam.project_i(cx, cy, z);
             if sx < 240 || sx > a.w as i32 - 240 || sy < 200 || sy > a.h as i32 - 160 {
                 continue;
@@ -3840,7 +4991,7 @@ fn overlap_report(a: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 if inside {
                     continue;
                 }
-                let z = s.map.at(bx, by).min_level() as i32 * map::iso_consts::HEIGHT_UNIT;
+                let z = s.map.at(bx, by).min_level() as i32 * map::iso_consts::height_unit();
                 let (px_, py_) = scene.cam.project(b.x, b.y, z);
                 sx += px_;
                 sy += py_;

@@ -1,18 +1,28 @@
-//! GNOME Wayland desktop wallpaper presentation backend for CityLive Iso.
+//! GNOME Wayland wallpaper for CityLive Iso: a thin reader of the main pipeline
+//! (B245, D175/D188).
 //!
-//! Renders an xdg-toplevel window via smithay-client-toolkit (wl_shm) with app-id
-//! `org.citylive.Iso` and title `citylive-iso-wallpaper`, sized to the monitor union,
-//! designed to be reparented into GNOME Shell's background group by the companion extension.
+//! Mutter has no layer-shell, so the wallpaper is one borderless xdg-toplevel
+//! per monitor (app-id `org.citylive.Iso`, title
+//! `citylive-iso-wallpaper:<idx>:<name>:<x>:<y>:<w>x<h>`) that the companion
+//! shell extension moves into the background group. Before B245 this crate drew
+//! the city itself with a reduced loop (no sky, weather, day/night, clouds or
+//! water). Now it writes the monitors to the heads file, runs the full pipeline
+//! as a child (`citylive-iso --export-shm <dir> --headless <dir>/heads`) and
+//! copies each head's shared-memory frame into its window: the damaged
+//! rectangles only, each frame pixel a `scale × monitor scale` block, then
+//! `damage_buffer` for just those rectangles.
+//!
+//! A window gets its first buffer only when its first frame exists, so GNOME's
+//! own background stays on screen while the city is founded.
 
-pub mod procstat;
-pub mod slice;
-
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use bytemuck;
-use render::{Color, Framebuffer, Scene, SceneConfig, SceneMode};
+use present::headless::{self, HeadSpec};
+use present::reader::{self, CostMeter, HeadFrame, PipelineChild};
+use render::Rect;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_output, delegate_registry, delegate_shm, delegate_xdg_shell,
@@ -56,84 +66,34 @@ pub fn setup_signal_handlers() {
     }
 }
 
-pub fn default_save_path() -> PathBuf {
-    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        if !data_home.trim().is_empty() {
-            return PathBuf::from(data_home).join("citylive-iso").join("city.sav");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("citylive-iso")
-            .join("city.sav");
-    }
-    PathBuf::from("city.sav")
-}
-
-pub fn layout_save_path(base: &Path, fb_w: usize, fb_h: usize) -> PathBuf {
-    let filename = format!(
-        "{}.{}x{}",
-        base.file_name().unwrap_or_default().to_string_lossy(),
-        fb_w,
-        fb_h
-    );
-    base.with_file_name(filename)
-}
-
 #[derive(Clone, Debug)]
-pub struct WallpaperGnomeConfig {
-    pub seed: u64,
-    pub mode: SceneMode,
-    pub pace: sim::Pace,
-    pub speed: f64,
-    pub sim_days: f64,
-    pub save_path: PathBuf,
-    pub fps: u32,
-    pub rain: bool,
-    pub cars: usize,
-    pub peds: usize,
-    pub buildings: usize,
+pub struct ReaderGnomeConfig {
+    /// Exit cleanly after this many seconds (0 = run until stopped).
     pub seconds: f64,
+    /// Print the reader's and the pipeline's cost every 10 s and at exit.
     pub stats: bool,
+    /// Options forwarded to the pipeline (`--save`, `--fps`, `--time`, ...).
+    pub pipeline_args: Vec<OsString>,
+    /// Frames and heads file (default `$XDG_RUNTIME_DIR/citylive-iso/gnome`).
+    pub dir: Option<PathBuf>,
+    /// Do not start a pipeline; show the frames one already writes into `dir`.
+    pub no_spawn: bool,
 }
 
-impl Default for WallpaperGnomeConfig {
+impl Default for ReaderGnomeConfig {
     fn default() -> Self {
         Self {
-            seed: 7,
-            mode: SceneMode::Sim,
-            pace: sim::Pace::Month,
-            speed: 1.0,
-            sim_days: 0.0,
-            save_path: default_save_path(),
-            fps: 30,
-            rain: false,
-            cars: render::actors::DEFAULT_CARS,
-            peds: render::actors::DEFAULT_PEDS,
-            buildings: 150,
             seconds: 0.0,
             stats: false,
+            pipeline_args: Vec::new(),
+            dir: None,
+            no_spawn: false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RunStats {
-    pub total_ticks: u64,
-    pub committed_frames: u64,
-    pub elapsed_secs: f64,
-    pub avg_fps: f64,
-    pub cpu_pct_one_core: f64,
-    pub cpu_seconds: f64,
-    pub rss_peak_kb: u64,
-    pub avg_sim_ms: f64,
-    pub avg_comp_ms: f64,
-    pub avg_present_ms: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One wl_output as the compositor describes it (logical pixels).
+#[derive(Clone, Debug)]
 pub struct Monitor {
     pub wl_output: wl_output::WlOutput,
     pub name: String,
@@ -144,160 +104,42 @@ pub struct Monitor {
     pub scale_factor: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnionLayout {
-    pub min_x: i32,
-    pub min_y: i32,
-    pub union_w: u32,
-    pub union_h: u32,
-    pub scale: u32,
-    pub fb_w: usize,
-    pub fb_h: usize,
+/// The heads file entries for these monitors, in the order the windows are
+/// numbered (sorted by position, as the extension's title index expects).
+pub fn heads_for(monitors: &[(String, i32, i32, u32, u32, i32)]) -> Vec<HeadSpec> {
+    monitors
+        .iter()
+        .map(|(n, x, y, w, h, s)| HeadSpec::new(n, *x, *y, *w, *h, (*s).max(1) as u32))
+        .collect()
 }
 
-struct FrameTotals {
-    frames: u64,
-    sim: Duration,
-    comp: Duration,
-    present: Duration,
+/// The window title the extension parses (`findMonitorForWindow`).
+pub fn window_title(idx: usize, name: &str, x: i32, y: i32, w: u32, h: u32) -> String {
+    format!("citylive-iso-wallpaper:{idx}:{name}:{x}:{y}:{w}x{h}")
 }
 
-struct StatsCollector {
-    enabled: bool,
-    started: Instant,
-    last_report: Instant,
-    last_report_ticks: u64,
-    cpu_ticks_start: u64,
-    last_cpu_ticks: u64,
-    since_report: FrameTotals,
-    total: FrameTotals,
-    total_ticks: u64,
-}
-
-impl StatsCollector {
-    fn new(enabled: bool) -> Self {
-        let now = Instant::now();
-        let cpu0 = procstat::process_cpu_ticks().unwrap_or(0);
-        Self {
-            enabled,
-            started: now,
-            last_report: now,
-            last_report_ticks: 0,
-            cpu_ticks_start: cpu0,
-            last_cpu_ticks: cpu0,
-            since_report: FrameTotals {
-                frames: 0,
-                sim: Duration::ZERO,
-                comp: Duration::ZERO,
-                present: Duration::ZERO,
-            },
-            total: FrameTotals {
-                frames: 0,
-                sim: Duration::ZERO,
-                comp: Duration::ZERO,
-                present: Duration::ZERO,
-            },
-            total_ticks: 0,
-        }
-    }
-
-    fn record_tick(&mut self) {
-        self.total_ticks += 1;
-    }
-
-    fn record_commit(&mut self, sim: Duration, comp: Duration, present: Duration) {
-        self.since_report.frames += 1;
-        self.since_report.sim += sim;
-        self.since_report.comp += comp;
-        self.since_report.present += present;
-
-        self.total.frames += 1;
-        self.total.sim += sim;
-        self.total.comp += comp;
-        self.total.present += present;
-    }
-
-    fn maybe_report(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        let now = Instant::now();
-        let span = now.duration_since(self.last_report).as_secs_f64();
-        if span >= 10.0 {
-            let elapsed = now.duration_since(self.started).as_secs_f64();
-            let n = self.since_report.frames.max(1) as f64;
-            let current_cpu = procstat::process_cpu_ticks().unwrap_or(self.last_cpu_ticks);
-            let ticks_delta = current_cpu.saturating_sub(self.last_cpu_ticks);
-            let cpu_pct = (ticks_delta as f64 / procstat::USER_HZ) / span.max(1e-9) * 100.0;
-            self.last_cpu_ticks = current_cpu;
-
-            let rss = procstat::rss_kb().unwrap_or(0);
-
-            println!(
-                "[{:>5.1}s] last frames={} (committed={}) fps={:.1} sim={:.3} ms comp={:.3} ms present={:.3} ms cpu={:.1}% rss={} kB",
-                elapsed,
-                self.total_ticks - self.last_report_ticks,
-                self.since_report.frames,
-                self.since_report.frames as f64 / span.max(1e-9),
-                self.since_report.sim.as_secs_f64() * 1000.0 / n,
-                self.since_report.comp.as_secs_f64() * 1000.0 / n,
-                self.since_report.present.as_secs_f64() * 1000.0 / n,
-                cpu_pct,
-                rss
-            );
-
-            self.last_report = now;
-            self.last_report_ticks = self.total_ticks;
-            self.since_report = FrameTotals {
-                frames: 0,
-                sim: Duration::ZERO,
-                comp: Duration::ZERO,
-                present: Duration::ZERO,
-            };
-        }
-    }
-
-    fn finish(&self) -> RunStats {
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let cpu_now = procstat::process_cpu_ticks().unwrap_or(self.cpu_ticks_start);
-        let total_ticks = cpu_now.saturating_sub(self.cpu_ticks_start);
-        let cpu_s = total_ticks as f64 / procstat::USER_HZ;
-        let cpu_pct = cpu_s / elapsed.max(1e-9) * 100.0;
-        let n = self.total.frames.max(1) as f64;
-
-        RunStats {
-            total_ticks: self.total_ticks,
-            committed_frames: self.total.frames,
-            elapsed_secs: elapsed,
-            avg_fps: self.total.frames as f64 / elapsed.max(1e-9),
-            cpu_pct_one_core: cpu_pct,
-            cpu_seconds: cpu_s,
-            rss_peak_kb: procstat::rss_peak_kb().unwrap_or(0),
-            avg_sim_ms: self.total.sim.as_secs_f64() * 1000.0 / n,
-            avg_comp_ms: self.total.comp.as_secs_f64() * 1000.0 / n,
-            avg_present_ms: self.total.present.as_secs_f64() * 1000.0 / n,
-        }
-    }
-}
+/// Most `damage_buffer` calls per commit; more are merged per band.
+const MAX_DAMAGE_CALLS: usize = 256;
 
 pub struct HeadWindow {
-    pub output_name: String,
     pub wl_output: wl_output::WlOutput,
-    pub x: i32,
-    pub y: i32,
+    pub name: String,
     pub width: u32,
     pub height: u32,
     pub scale_factor: i32,
     pub window: Window,
-    pub buffers: [Buffer; 2],
-    pub buf_idx: usize,
+    pub buffer: Option<Buffer>,
     pub configured: bool,
-    pub frame_pending: bool,
-    pub frame_requested_at: Option<Instant>,
+    /// Has the buffer ever been filled from a whole frame?
+    pub filled: bool,
+    /// Frame rectangles (head pixels) still to be copied into the buffer, or
+    /// `None` = all of it. They pile up while the compositor holds the buffer.
+    pub pending: Option<Vec<Rect>>,
+    pub dirty: bool,
+    pub frame: HeadFrame,
 }
 
-pub struct WallpaperGnomeState {
-    pub config: WallpaperGnomeConfig,
+pub struct ReaderGnomeState {
     pub registry_state: RegistryState,
     pub output_state: OutputState,
     pub compositor_state: CompositorState,
@@ -306,570 +148,199 @@ pub struct WallpaperGnomeState {
     pub shm: Shm,
     pub slot_pool: SlotPool,
     pub monitors: Vec<Monitor>,
-    pub head_windows: Vec<HeadWindow>,
-    pub current_union: Option<UnionLayout>,
-    pub sim: Option<sim::Sim>,
-    pub scene: Scene,
-    pub current_fb: Framebuffer,
-    pub prev_px: Vec<Color>,
-    pub frame_seq: u64,
-    pub needs_composite: bool,
-    pub initial_frames: u32,
-    pub last_sim_step: Instant,
-    pub last_save_time: Instant,
+    pub heads: Vec<HeadWindow>,
     pub qh: QueueHandle<Self>,
-    stats_collector: StatsCollector,
+    pub dir: PathBuf,
+    /// The layout the windows were built for (name, x, y, w, h, scale).
+    pub built_for: Vec<(String, i32, i32, u32, u32, i32)>,
+    pub geometry_dirty: bool,
+    /// Diagnostics: commits that copied the whole head / only damage, and
+    /// turns the compositor still held the buffer.
+    pub full_commits: u64,
+    pub damage_commits: u64,
+    pub busy: u64,
 }
 
-impl WallpaperGnomeState {
-    pub fn new(
-        config: WallpaperGnomeConfig,
-        registry_state: RegistryState,
-        output_state: OutputState,
-        compositor_state: CompositorState,
-        xdg_shell: XdgShell,
-        xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
-        shm: Shm,
-        qh: QueueHandle<Self>,
-    ) -> Self {
-        let slot_pool =
-            SlotPool::new(3840 * 1080 * 4 * 2, &shm).expect("Failed to create SHM slot pool");
-
-        let stats_enabled = config.stats;
-        let scene_cfg = SceneConfig {
-            width: 960,
-            height: 540,
-            seed: config.seed,
-            mode: config.mode,
-            cars: config.cars,
-            peds: config.peds,
-            buildings: config.buildings,
-            rain: config.rain,
-        };
-        let scene = Scene::new(scene_cfg);
-        let current_fb = Framebuffer::new(960, 540);
-        let now = Instant::now();
-
-        Self {
-            config,
-            registry_state,
-            output_state,
-            compositor_state,
-            xdg_shell,
-            xdg_output_manager,
-            shm,
-            slot_pool,
-            monitors: Vec::new(),
-            head_windows: Vec::new(),
-            current_union: None,
-            sim: None,
-            scene,
-            current_fb,
-            prev_px: Vec::new(),
-            frame_seq: 1,
-            needs_composite: true,
-            initial_frames: 10,
-            last_sim_step: now,
-            last_save_time: now,
-            qh,
-            stats_collector: StatsCollector::new(stats_enabled),
-        }
-    }
-
+impl ReaderGnomeState {
     pub fn register_output(&mut self, output: wl_output::WlOutput) {
         if self.monitors.iter().any(|m| m.wl_output == output) {
             return;
         }
-
         if let Some(mgr) = &self.xdg_output_manager {
             mgr.get_xdg_output(&output, &self.qh, output.clone());
         }
-
-        let name = self
-            .output_state
-            .info(&output)
-            .and_then(|i| i.name)
+        let info = self.output_state.info(&output);
+        let name = info
+            .as_ref()
+            .and_then(|i| i.name.clone())
             .unwrap_or_else(|| "unknown".to_string());
-        let scale_factor = self
-            .output_state
-            .info(&output)
-            .map(|i| i.scale_factor.max(1))
-            .unwrap_or(1);
-        let logical_pos = self
-            .output_state
-            .info(&output)
+        let scale_factor = info.as_ref().map(|i| i.scale_factor.max(1)).unwrap_or(1);
+        let pos = info
+            .as_ref()
             .and_then(|i| i.logical_position)
-            .or_else(|| self.output_state.info(&output).map(|i| i.location))
+            .or_else(|| info.as_ref().map(|i| i.location))
             .unwrap_or((0, 0));
-        let logical_size = self
-            .output_state
-            .info(&output)
+        let size = info
+            .as_ref()
             .and_then(|i| i.logical_size)
             .map(|s| (s.0 as u32, s.1 as u32))
             .unwrap_or((1920, 1080));
-
         self.monitors.push(Monitor {
             wl_output: output,
             name,
-            x: logical_pos.0,
-            y: logical_pos.1,
-            width: logical_size.0,
-            height: logical_size.1,
+            x: pos.0,
+            y: pos.1,
+            width: size.0,
+            height: size.1,
             scale_factor,
         });
+        self.geometry_dirty = true;
     }
 
-    pub fn check_geometry_change(&mut self) {
-        if self.monitors.is_empty() {
-            return;
+    fn layout_key(&self) -> Vec<(String, i32, i32, u32, u32, i32)> {
+        let mut v: Vec<_> = self
+            .monitors
+            .iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.name.clone(), m.x, m.y, m.width, m.height, m.scale_factor))
+            .collect();
+        v.sort_by_key(|m| (m.1, m.2));
+        v
+    }
+
+    /// When the monitors changed: rewrite the heads file and rebuild one
+    /// window per monitor.
+    pub fn apply_geometry(&mut self) -> std::io::Result<()> {
+        if !self.geometry_dirty {
+            return Ok(());
         }
-
-        self.monitors.sort_by_key(|m| (m.x, m.y));
-
-        let min_x = self.monitors.iter().map(|m| m.x).min().unwrap_or(0);
-        let min_y = self.monitors.iter().map(|m| m.y).min().unwrap_or(0);
-        let max_x = self
-            .monitors
-            .iter()
-            .map(|m| m.x + m.width as i32)
-            .max()
-            .unwrap_or(1920);
-        let max_y = self
-            .monitors
-            .iter()
-            .map(|m| m.y + m.height as i32)
-            .max()
-            .unwrap_or(1080);
-        let tallest_h = self
-            .monitors
-            .iter()
-            .map(|m| m.height as i32)
-            .max()
-            .unwrap_or(1080);
-
-        let union_w = (max_x - min_x).max(1) as u32;
-        let union_h = (max_y - min_y).max(1) as u32;
-
-        let (scale, _, _) = map::pick_scale(union_w as i32, tallest_h);
-        let fb_w = (union_w as usize + scale as usize - 1) / scale as usize;
-        let fb_h = (union_h as usize + scale as usize - 1) / scale as usize;
-
-        let new_layout = UnionLayout {
-            min_x,
-            min_y,
-            union_w,
-            union_h,
-            scale,
-            fb_w,
-            fb_h,
-        };
-
-        if self.current_union != Some(new_layout) {
-            if let (Some(old_sim), Some(old_layout)) = (&self.sim, self.current_union) {
-                let old_path =
-                    layout_save_path(&self.config.save_path, old_layout.fb_w, old_layout.fb_h);
-                let _ = old_sim.save(&old_path);
-            }
-
+        self.geometry_dirty = false;
+        let key = self.layout_key();
+        if key.is_empty() || key == self.built_for {
+            return Ok(());
+        }
+        println!("GNOME monitors: {} head(s)", key.len());
+        for (i, m) in key.iter().enumerate() {
             println!(
-                "GNOME union: {}x{} at ({},{}), scale {}x -> internal FB {}x{} across {} monitor(s)",
-                union_w,
-                union_h,
-                min_x,
-                min_y,
-                scale,
-                fb_w,
-                fb_h,
-                self.monitors.len()
+                "  monitor [{i}] '{}': pos ({},{}), size {}x{}, scale {}",
+                m.0, m.1, m.2, m.3, m.4, m.5
             );
-            for (idx, m) in self.monitors.iter().enumerate() {
-                println!(
-                    "  monitor [{}] '{}': pos ({},{}), size {}x{}, scale {}",
-                    idx, m.name, m.x, m.y, m.width, m.height, m.scale_factor
-                );
-            }
-
-            self.current_union = Some(new_layout);
-            self.setup_scene_and_sim(fb_w, fb_h);
-
-            // Recreate per-monitor xdg-toplevel windows
-            self.head_windows.clear();
-
-            for (idx, m) in self.monitors.iter().enumerate() {
-                let surface = self.compositor_state.create_surface(&self.qh);
-                let window = self
-                    .xdg_shell
-                    .create_window(surface, WindowDecorations::None, &self.qh);
-                window.set_app_id("org.citylive.Iso");
-                let title = format!(
-                    "citylive-iso-wallpaper:{}:{}:{}:{}:{}x{}",
-                    idx, m.name, m.x, m.y, m.width, m.height
-                );
-                window.set_title(&title);
-                window.set_min_size(Some((m.width, m.height)));
-                window.set_max_size(Some((m.width, m.height)));
-                window.commit();
-
-                let stride = (m.width as i32 * m.scale_factor) * 4;
-                let buf_w = m.width as i32 * m.scale_factor;
-                let buf_h = m.height as i32 * m.scale_factor;
-
-                let b0 = self
-                    .slot_pool
-                    .create_buffer(buf_w, buf_h, stride, wl_shm::Format::Argb8888)
-                    .ok()
-                    .map(|(b, _)| b);
-                let b1 = self
-                    .slot_pool
-                    .create_buffer(buf_w, buf_h, stride, wl_shm::Format::Argb8888)
-                    .ok()
-                    .map(|(b, _)| b);
-
-                if let (Some(b0), Some(b1)) = (b0, b1) {
-                    println!(
-                        "Created xdg-toplevel window [{}] for monitor '{}': title='{}' size={}x{}",
-                        idx, m.name, title, m.width, m.height
-                    );
-                    self.head_windows.push(HeadWindow {
-                        output_name: m.name.clone(),
-                        wl_output: m.wl_output.clone(),
-                        x: m.x,
-                        y: m.y,
-                        width: m.width,
-                        height: m.height,
-                        scale_factor: m.scale_factor,
-                        window,
-                        buffers: [b0, b1],
-                        buf_idx: 0,
-                        configured: false,
-                        frame_pending: false,
-                        frame_requested_at: None,
-                    });
-                } else {
-                    eprintln!("Failed to allocate double buffers for monitor '{}'", m.name);
-                }
-            }
         }
-    }
-
-    fn setup_scene_and_sim(&mut self, fb_w: usize, fb_h: usize) {
-        let vp = map::world_for_viewport(fb_w as i32, fb_h as i32);
-        let (fx, fy) = map::screen_to_tile(&vp, fb_w as f32 * 0.5, fb_h as f32 * 0.5);
-        let layout_path = layout_save_path(&self.config.save_path, fb_w, fb_h);
-
-        match self.config.mode {
-            SceneMode::Sim => {
-                let s = if layout_path.exists() {
-                    match sim::Sim::load(&layout_path) {
-                        Ok(mut loaded_sim) => {
-                            if loaded_sim.map.w == vp.w && loaded_sim.map.h == vp.h {
-                                println!(
-                                    "Loaded layout-matched city save from {}",
-                                    layout_path.display()
-                                );
-                                if let Ok(meta) = std::fs::metadata(&layout_path) {
-                                    if let Ok(mtime) = meta.modified() {
-                                        let elapsed_real = SystemTime::now()
-                                            .duration_since(mtime)
-                                            .unwrap_or(Duration::ZERO)
-                                            .as_secs_f64();
-                                        if elapsed_real > 0.0 {
-                                            let catch_up_sim =
-                                                elapsed_real * loaded_sim.pace.scale();
-                                            println!(
-                                                "Catching up {:.1} sim-days of offline time ({:.1} real seconds)",
-                                                catch_up_sim / 86400.0,
-                                                elapsed_real
-                                            );
-                                            loaded_sim.run_to(loaded_sim.time + catch_up_sim);
-                                        }
-                                    }
-                                }
-                                if self.config.sim_days > 0.0
-                                    && loaded_sim.days() < self.config.sim_days
-                                {
-                                    loaded_sim.run_to(self.config.sim_days * 86400.0);
-                                }
-                                loaded_sim.save(&self.config.save_path).ok();
-                                loaded_sim
-                            } else {
-                                println!(
-                                    "Layout save map {}x{} differs from viewport {}x{}. Starting fresh for this layout.",
-                                    loaded_sim.map.w, loaded_sim.map.h, vp.w, vp.h
-                                );
-                                let mut new_sim =
-                                    sim::Sim::new(self.config.seed, self.config.pace, vp.w, vp.h);
-                                new_sim.set_focus(fx, fy);
-                                new_sim.found_again();
-                                if self.config.sim_days > 0.0 {
-                                    new_sim.run_to(self.config.sim_days * 86400.0);
-                                }
-                                new_sim.save(&layout_path).ok();
-                                new_sim.save(&self.config.save_path).ok();
-                                new_sim
-                            }
-                        }
-                        Err(_) => {
-                            let mut new_sim =
-                                sim::Sim::new(self.config.seed, self.config.pace, vp.w, vp.h);
-                            new_sim.set_focus(fx, fy);
-                            new_sim.found_again();
-                            if self.config.sim_days > 0.0 {
-                                new_sim.run_to(self.config.sim_days * 86400.0);
-                            }
-                            new_sim.save(&layout_path).ok();
-                            new_sim.save(&self.config.save_path).ok();
-                            new_sim
-                        }
-                    }
-                } else if self.config.save_path.exists() {
-                    match sim::Sim::load(&self.config.save_path) {
-                        Ok(mut loaded_sim) => {
-                            if loaded_sim.map.w == vp.w && loaded_sim.map.h == vp.h {
-                                println!(
-                                    "Loaded base city save matching {}x{} from {}",
-                                    fb_w,
-                                    fb_h,
-                                    self.config.save_path.display()
-                                );
-                                if let Ok(meta) = std::fs::metadata(&self.config.save_path) {
-                                    if let Ok(mtime) = meta.modified() {
-                                        let elapsed_real = SystemTime::now()
-                                            .duration_since(mtime)
-                                            .unwrap_or(Duration::ZERO)
-                                            .as_secs_f64();
-                                        if elapsed_real > 0.0 {
-                                            let catch_up_sim =
-                                                elapsed_real * loaded_sim.pace.scale();
-                                            loaded_sim.run_to(loaded_sim.time + catch_up_sim);
-                                        }
-                                    }
-                                }
-                                if self.config.sim_days > 0.0
-                                    && loaded_sim.days() < self.config.sim_days
-                                {
-                                    loaded_sim.run_to(self.config.sim_days * 86400.0);
-                                }
-                                loaded_sim.save(&layout_path).ok();
-                                loaded_sim
-                            } else {
-                                let mut new_sim =
-                                    sim::Sim::new(self.config.seed, self.config.pace, vp.w, vp.h);
-                                new_sim.set_focus(fx, fy);
-                                new_sim.found_again();
-                                if self.config.sim_days > 0.0 {
-                                    new_sim.run_to(self.config.sim_days * 86400.0);
-                                }
-                                new_sim.save(&layout_path).ok();
-                                new_sim.save(&self.config.save_path).ok();
-                                new_sim
-                            }
-                        }
-                        Err(_) => {
-                            let mut new_sim =
-                                sim::Sim::new(self.config.seed, self.config.pace, vp.w, vp.h);
-                            new_sim.set_focus(fx, fy);
-                            new_sim.found_again();
-                            if self.config.sim_days > 0.0 {
-                                new_sim.run_to(self.config.sim_days * 86400.0);
-                            }
-                            new_sim.save(&layout_path).ok();
-                            new_sim.save(&self.config.save_path).ok();
-                            new_sim
-                        }
-                    }
-                } else {
-                    println!(
-                        "No existing save found. Starting fresh world for layout {}x{} (map {}x{})",
-                        fb_w, fb_h, vp.w, vp.h
-                    );
-                    let mut new_sim =
-                        sim::Sim::new(self.config.seed, self.config.pace, vp.w, vp.h);
-                    new_sim.set_focus(fx, fy);
-                    new_sim.found_again();
-                    if self.config.sim_days > 0.0 {
-                        new_sim.run_to(self.config.sim_days * 86400.0);
-                    }
-                    new_sim.save(&layout_path).ok();
-                    new_sim.save(&self.config.save_path).ok();
-                    new_sim
-                };
-
-                let mut scene = Scene::from_map(
-                    s.map.clone(),
-                    SceneConfig {
-                        width: fb_w,
-                        height: fb_h,
-                        seed: s.seed,
-                        mode: SceneMode::Sim,
-                        cars: 0,
-                        peds: 0,
-                        buildings: 0,
-                        rain: self.config.rain,
-                    },
-                );
-                scene.set_city(endfx::kinds::objects(&s));
-                scene.flush_dirty();
-
-                self.sim = Some(s);
-                self.scene = scene;
-            }
-            SceneMode::Empty => {
-                let mut scene = Scene::new(SceneConfig {
-                    width: fb_w,
-                    height: fb_h,
-                    seed: self.config.seed,
-                    mode: SceneMode::Empty,
-                    cars: 0,
-                    peds: 0,
-                    buildings: 0,
-                    rain: self.config.rain,
-                });
-                scene.rebuild_static();
-                self.sim = None;
-                self.scene = scene;
-            }
-            SceneMode::Test => {
-                let mut scene = Scene::new(SceneConfig {
-                    width: fb_w,
-                    height: fb_h,
-                    seed: self.config.seed,
-                    mode: SceneMode::Test,
-                    cars: self.config.cars,
-                    peds: self.config.peds,
-                    buildings: self.config.buildings,
-                    rain: self.config.rain,
-                });
-                scene.rebuild_static();
-                self.sim = None;
-                self.scene = scene;
-            }
-        }
-
-        self.current_fb = Framebuffer::new(fb_w, fb_h);
-        self.prev_px.clear();
-        self.frame_seq += 1;
-        self.needs_composite = true;
-        self.initial_frames = 10;
-    }
-
-    pub fn render_and_present(&mut self) {
-        let Some(layout) = self.current_union else {
-            return;
-        };
-        if self.head_windows.is_empty() {
-            return;
-        }
-
-        let now = Instant::now();
-        for head in &mut self.head_windows {
-            if head.frame_pending {
-                if let Some(t) = head.frame_requested_at {
-                    if now.duration_since(t) >= Duration::from_millis(100) {
-                        head.frame_pending = false;
-                        head.frame_requested_at = None;
-                        head.buffers[head.buf_idx].deactivate().ok();
-                    }
-                }
-            }
-        }
-
-        let all_configured = self.head_windows.iter().all(|h| h.configured);
-        let any_pending = self.head_windows.iter().any(|h| h.frame_pending);
-
-        if !all_configured || any_pending {
-            return;
-        }
-
-        self.stats_collector.record_tick();
-
-        let t0 = Instant::now();
-        if self.scene.has_dirty() {
-            self.scene.flush_dirty();
-        }
-        let t1 = Instant::now();
-
-        self.scene.composite(&mut self.current_fb);
-        let t2 = Instant::now();
-        self.needs_composite = false;
-
-        let fb_px = self.current_fb.px();
-        let changed = self.prev_px.len() != fb_px.len() || self.prev_px != fb_px;
-        if changed {
-            self.frame_seq += 1;
-            if self.prev_px.len() != fb_px.len() {
-                self.prev_px.resize(fb_px.len(), 0);
-            }
-            self.prev_px.copy_from_slice(fb_px);
-        }
-
-        let t_pres0 = Instant::now();
-        for head in &mut self.head_windows {
-            let idx = head.buf_idx;
-            let (buf, canvas) = if let Some(c) = head.buffers[idx].canvas(&mut self.slot_pool) {
-                head.buf_idx = idx ^ 1;
-                (&head.buffers[idx], c)
-            } else {
-                head.buffers[idx].deactivate().ok();
-                if let Some(c) = head.buffers[idx].canvas(&mut self.slot_pool) {
-                    head.buf_idx = idx ^ 1;
-                    (&head.buffers[idx], c)
-                } else if let Some(c) = head.buffers[idx ^ 1].canvas(&mut self.slot_pool) {
-                    head.buf_idx = idx;
-                    (&head.buffers[idx ^ 1], c)
-                } else {
-                    continue;
-                }
+        let specs = heads_for(&key);
+        headless::write_atomic(&self.dir.join("heads"), &specs)?;
+        self.heads.clear();
+        for (idx, (m, spec)) in key.iter().zip(specs).enumerate() {
+            let Some(out) = self
+                .monitors
+                .iter()
+                .find(|mm| mm.name == m.0 && mm.x == m.1 && mm.y == m.2)
+                .map(|mm| mm.wl_output.clone())
+            else {
+                continue;
             };
+            let surface = self.compositor_state.create_surface(&self.qh);
+            let window = self.xdg_shell.create_window(surface, WindowDecorations::None, &self.qh);
+            window.set_app_id("org.citylive.Iso");
+            let title = window_title(idx, &m.0, m.1, m.2, m.3, m.4);
+            window.set_title(&title);
+            window.set_min_size(Some((m.3, m.4)));
+            window.set_max_size(Some((m.3, m.4)));
+            window.wl_surface().set_buffer_scale(m.5.max(1));
+            window.commit();
+            println!("  window [{idx}] '{title}'");
+            self.heads.push(HeadWindow {
+                wl_output: out,
+                name: m.0.clone(),
+                width: m.3,
+                height: m.4,
+                scale_factor: m.5.max(1),
+                window,
+                buffer: None,
+                configured: false,
+                filled: false,
+                pending: None,
+                dirty: false,
+                frame: HeadFrame::new(&self.dir, spec),
+            });
+        }
+        self.built_for = key;
+        Ok(())
+    }
 
-            let dst_px: &mut [u32] = bytemuck::cast_slice_mut(canvas);
-
-            slice::slice_into_output(
-                self.current_fb.px(),
-                layout.fb_w,
-                layout.fb_h,
-                layout.scale,
-                layout.min_x,
-                layout.min_y,
-                head.x,
-                head.y,
-                head.width,
-                head.height,
-                head.scale_factor,
-                dst_px,
-            );
-
-            match buf.attach_to(head.window.wl_surface()) {
-                Ok(()) => {
-                    head.window.wl_surface().damage_buffer(
-                        0,
-                        0,
-                        (head.width as i32) * head.scale_factor,
-                        (head.height as i32) * head.scale_factor,
-                    );
-                    head.window
-                        .wl_surface()
-                        .frame(&self.qh, head.window.wl_surface().clone());
-                    head.frame_pending = true;
-                    head.frame_requested_at = Some(Instant::now());
-                    head.window.commit();
+    /// Take each head's newest frame and put its damage on screen. Returns the
+    /// device pixels copied.
+    pub fn present(&mut self) -> u64 {
+        let mut copied = 0u64;
+        for head in &mut self.heads {
+            if let Some((_, rects)) = head.frame.poll() {
+                match (rects, head.pending.as_mut()) {
+                    (Some(r), Some(p)) if p.len() + r.len() <= 4096 => p.extend_from_slice(r),
+                    // A whole frame, a buffer never filled, or too much piled up.
+                    _ => head.pending = None,
                 }
-                Err(e) => {
-                    eprintln!("GNOME buffer attach failed for {}: {:?}", head.output_name, e);
+                head.dirty = true;
+            }
+            if !head.dirty || !head.configured {
+                continue;
+            }
+            let sf = head.scale_factor.max(1);
+            let (bw, bh) = (head.width as i32 * sf, head.height as i32 * sf);
+            if head
+                .buffer
+                .as_ref()
+                .is_none_or(|b| b.height() != bh || b.stride() != bw * 4)
+            {
+                match self.slot_pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888) {
+                    Ok((b, _)) => {
+                        head.buffer = Some(b);
+                        head.filled = false;
+                        head.pending = None;
+                    }
+                    Err(e) => {
+                        eprintln!("gnome: cannot allocate a {bw}x{bh} buffer for '{}': {e:?}", head.name);
+                        continue;
+                    }
                 }
             }
+            let Some(buf) = head.buffer.as_ref() else { continue };
+            // The compositor still holds the buffer: keep the damage for later.
+            let Some(canvas) = buf.canvas(&mut self.slot_pool) else {
+                self.busy += 1;
+                continue;
+            };
+            let dst: &mut [u32] = bytemuck::cast_slice_mut(canvas);
+            let Some(frame) = head.frame.frame() else { continue };
+            let k = frame.scale.max(1) as usize * sf as usize;
+            let mut out = Vec::new();
+            let rects = if head.filled { head.pending.as_deref() } else { None };
+            reader::blit(frame, k, dst, bw as usize, bh as usize, bw as usize, rects, &mut out);
+            let surf = head.window.wl_surface();
+            if buf.attach_to(surf).is_err() {
+                continue;
+            }
+            if rects.is_none() {
+                self.full_commits += 1;
+                surf.damage_buffer(0, 0, bw, bh);
+            } else {
+                self.damage_commits += 1;
+            }
+            copied += reader::area(&out);
+            if rects.is_some() {
+                reader::limit_rects(&mut out, MAX_DAMAGE_CALLS);
+                for r in &out {
+                    surf.damage_buffer(r.x0, r.y0, (r.x1 - r.x0).max(1), (r.y1 - r.y0).max(1));
+                }
+            }
+            head.window.commit();
+            head.filled = true;
+            head.pending = Some(Vec::new());
+            head.dirty = false;
         }
-        let t_pres1 = Instant::now();
-
-        self.stats_collector.record_commit(
-            t1 - t0,
-            t2 - t1,
-            t_pres1 - t_pres0,
-        );
+        copied
     }
 }
 
-impl WindowHandler for WallpaperGnomeState {
+impl WindowHandler for ReaderGnomeState {
     fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _window: &Window) {
         TERMINATING.store(true, Ordering::Relaxed);
     }
@@ -882,16 +353,20 @@ impl WindowHandler for WallpaperGnomeState {
         _configure: WindowConfigure,
         _serial: u32,
     ) {
-        for head in &mut self.head_windows {
-            if &head.window == window {
+        if let Some(head) = self.heads.iter_mut().find(|h| &h.window == window) {
+            if !head.configured {
                 head.configured = true;
-                break;
+                // Draw it as soon as a frame exists (the first one may have
+                // arrived before the configure).
+                head.dirty = head.frame.frame().is_some();
+                head.pending = None;
+                head.filled = false;
             }
         }
     }
 }
 
-impl CompositorHandler for WallpaperGnomeState {
+impl CompositorHandler for ReaderGnomeState {
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
@@ -910,22 +385,7 @@ impl CompositorHandler for WallpaperGnomeState {
     ) {
     }
 
-    fn frame(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        surface: &wl_surface::WlSurface,
-        _time: u32,
-    ) {
-        for head in &mut self.head_windows {
-            if head.window.wl_surface() == surface {
-                head.frame_pending = false;
-                head.frame_requested_at = None;
-                head.buffers[head.buf_idx].deactivate().ok();
-                break;
-            }
-        }
-    }
+    fn frame(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface, _time: u32) {}
 
     fn surface_enter(
         &mut self,
@@ -946,38 +406,24 @@ impl CompositorHandler for WallpaperGnomeState {
     }
 }
 
-impl OutputHandler for WallpaperGnomeState {
+impl OutputHandler for ReaderGnomeState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
 
-    fn new_output(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
-    ) {
+    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.register_output(output);
     }
 
-    fn update_output(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
-    ) {
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         if let Some(info) = self.output_state.info(&output) {
             if let Some(m) = self.monitors.iter_mut().find(|m| m.wl_output == output) {
                 if let Some(name) = info.name {
                     m.name = name;
                 }
-                if let Some(pos) = info.logical_position {
-                    m.x = pos.0;
-                    m.y = pos.1;
-                } else {
-                    m.x = info.location.0;
-                    m.y = info.location.1;
-                }
+                let pos = info.logical_position.unwrap_or(info.location);
+                m.x = pos.0;
+                m.y = pos.1;
                 if let Some(size) = info.logical_size {
                     if size.0 > 0 && size.1 > 0 {
                         m.width = size.0 as u32;
@@ -987,30 +433,23 @@ impl OutputHandler for WallpaperGnomeState {
                 m.scale_factor = info.scale_factor.max(1);
             }
         }
-        if self.xdg_output_manager.is_none() {
-            self.check_geometry_change();
-        }
+        self.geometry_dirty = true;
     }
 
-    fn output_destroyed(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
-    ) {
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.monitors.retain(|m| m.wl_output != output);
-        self.head_windows.retain(|h| h.wl_output != output);
-        self.check_geometry_change();
+        self.heads.retain(|h| h.wl_output != output);
+        self.geometry_dirty = true;
     }
 }
 
-impl ShmHandler for WallpaperGnomeState {
+impl ShmHandler for ReaderGnomeState {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
     }
 }
 
-impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for WallpaperGnomeState {
+impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for ReaderGnomeState {
     fn event(
         _state: &mut Self,
         _proxy: &zxdg_output_manager_v1::ZxdgOutputManagerV1,
@@ -1022,7 +461,7 @@ impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for WallpaperGnom
     }
 }
 
-impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for WallpaperGnomeState {
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for ReaderGnomeState {
     fn event(
         state: &mut Self,
         _proxy: &zxdg_output_v1::ZxdgOutputV1,
@@ -1043,94 +482,98 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for WallpaperGn
                         m.height = height as u32;
                     }
                 }
-                zxdg_output_v1::Event::Name { name } => {
-                    m.name = name;
-                }
-                zxdg_output_v1::Event::Done => {
-                    state.check_geometry_change();
-                }
+                zxdg_output_v1::Event::Name { name } => m.name = name,
+                zxdg_output_v1::Event::Done => state.geometry_dirty = true,
                 _ => {}
             }
         }
     }
 }
 
-delegate_compositor!(WallpaperGnomeState);
-delegate_output!(WallpaperGnomeState);
-delegate_shm!(WallpaperGnomeState);
-delegate_xdg_shell!(WallpaperGnomeState);
-delegate_xdg_window!(WallpaperGnomeState);
-delegate_registry!(WallpaperGnomeState);
+delegate_compositor!(ReaderGnomeState);
+delegate_output!(ReaderGnomeState);
+delegate_shm!(ReaderGnomeState);
+delegate_xdg_shell!(ReaderGnomeState);
+delegate_xdg_window!(ReaderGnomeState);
+delegate_registry!(ReaderGnomeState);
 
-impl ProvidesRegistryState for WallpaperGnomeState {
+impl ProvidesRegistryState for ReaderGnomeState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
     registry_handlers![OutputState];
 }
 
-pub fn run(config: WallpaperGnomeConfig) -> Result<RunStats, Box<dyn std::error::Error>> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunStats {
+    pub frames: u64,
+    pub elapsed_secs: f64,
+}
+
+fn dir_of(config: &ReaderGnomeConfig) -> PathBuf {
+    config.dir.clone().unwrap_or_else(|| reader::runtime_dir("gnome"))
+}
+
+pub fn run(config: ReaderGnomeConfig) -> Result<RunStats, Box<dyn std::error::Error>> {
     setup_signal_handlers();
 
     let conn = Connection::connect_to_env()?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
+    let mut event_loop: EventLoop<ReaderGnomeState> = EventLoop::try_new()?;
+    WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle())?;
 
-    let mut event_loop: EventLoop<WallpaperGnomeState> = EventLoop::try_new()?;
-    let loop_handle = event_loop.handle();
-    WaylandSource::new(conn.clone(), event_queue).insert(loop_handle)?;
-
-    let compositor_state =
-        CompositorState::bind(&globals, &qh).map_err(|e| format!("Compositor bind error: {e}"))?;
-    let xdg_shell =
-        XdgShell::bind(&globals, &qh).map_err(|e| format!("XdgShell bind error: {e}"))?;
+    let compositor_state = CompositorState::bind(&globals, &qh).map_err(|e| format!("Compositor bind error: {e}"))?;
+    let xdg_shell = XdgShell::bind(&globals, &qh).map_err(|e| format!("XdgShell bind error: {e}"))?;
     let xdg_output_manager = globals
         .bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ())
         .ok();
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("Shm bind error: {e}"))?;
+    let slot_pool = SlotPool::new(1920 * 1080 * 4, &shm).map_err(|e| format!("SHM pool error: {e}"))?;
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
+    let initial: Vec<wl_output::WlOutput> = output_state.outputs().collect();
 
-    let initial_outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
-
-    let mut state = WallpaperGnomeState::new(
-        config.clone(),
+    let dir = dir_of(&config);
+    std::fs::create_dir_all(&dir)?;
+    let mut state = ReaderGnomeState {
         registry_state,
         output_state,
         compositor_state,
         xdg_shell,
         xdg_output_manager,
         shm,
+        slot_pool,
+        monitors: Vec::new(),
+        heads: Vec::new(),
         qh,
-    );
-
-    for output in initial_outputs {
-        state.register_output(output);
-    }
-
-    event_loop
-        .dispatch(Some(Duration::from_millis(50)), &mut state)
-        .ok();
-    state.check_geometry_change();
-
-    let frame_interval = if config.fps == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_secs_f64(1.0 / config.fps as f64)
+        dir: dir.clone(),
+        built_for: Vec::new(),
+        geometry_dirty: false,
+        full_commits: 0,
+        damage_commits: 0,
+        busy: 0,
     };
+    for o in initial {
+        state.register_output(o);
+    }
+    // Let the xdg-output names and logical sizes arrive before the first
+    // heads file is written.
+    let settle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < settle {
+        event_loop.dispatch(Some(Duration::from_millis(50)), &mut state).ok();
+    }
+    state.geometry_dirty = true;
+    state.apply_geometry()?;
+    conn.flush().ok();
 
+    let mut child = (!config.no_spawn).then(|| {
+        PipelineChild::new(reader::pipeline_exe(), PipelineChild::args_for(&dir, &config.pipeline_args))
+    });
+    let mut meter = CostMeter::new(config.stats, "gnome");
     let started = Instant::now();
-    let mut next_frame_time = Instant::now();
-
-    println!(
-        "GNOME wallpaper starting: scene={:?} seed={} pace={} speed={}x fps_cap={} duration={:.1}s",
-        config.mode,
-        config.seed,
-        config.pace.name(),
-        config.speed,
-        config.fps,
-        config.seconds
-    );
+    let mut frames = 0u64;
+    let mut first = true;
 
     loop {
         if TERMINATING.load(Ordering::Relaxed) {
@@ -1139,126 +582,73 @@ pub fn run(config: WallpaperGnomeConfig) -> Result<RunStats, Box<dyn std::error:
         if config.seconds > 0.0 && started.elapsed().as_secs_f64() >= config.seconds {
             break;
         }
-
-        // Periodic 5-minute save
-        if state.last_save_time.elapsed() >= Duration::from_secs(300) {
-            if let Some(sim) = &state.sim {
-                let _ = sim.save(&config.save_path);
-                if let Some(layout) = state.current_union {
-                    let lp = layout_save_path(&config.save_path, layout.fb_w, layout.fb_h);
-                    let _ = sim.save(&lp);
-                }
-                log::info!("Saved city state to {}", config.save_path.display());
-            }
-            state.last_save_time = Instant::now();
+        if let Some(c) = child.as_mut() {
+            c.tick();
         }
-
-        // Simulation clock advance
-        let now = Instant::now();
-        let real_dt = now.duration_since(state.last_sim_step).as_secs_f64();
-        state.last_sim_step = now;
-
-        if let Some(sim) = &mut state.sim {
-            let sim_dt = real_dt * config.speed;
-            sim.advance(sim_dt);
-            let changes = sim.take_changes();
-            if !changes.is_empty() {
-                for (tx, ty) in changes {
-                    state.scene.set_tile(tx, ty, sim.map.at(tx, ty));
-                }
-                state.scene.set_city(endfx::kinds::objects(sim));
-                state.needs_composite = true;
+        if let Err(e) = state.apply_geometry() {
+            eprintln!("gnome: cannot write the heads file: {e}");
+        }
+        let px = state.present();
+        if px > 0 {
+            frames += 1;
+            meter.shown(px);
+            if first {
+                first = false;
+                println!("GNOME reader: first frame after {:.2} s", started.elapsed().as_secs_f64());
             }
         }
-
-        if state.scene.rain_on() || !state.scene.life.is_empty() {
-            state.scene.step(real_dt as f32);
-            state.needs_composite = true;
-        }
-
-        if state.scene.has_dirty() {
-            state.needs_composite = true;
-        }
-
-        if state.initial_frames > 0 {
-            state.initial_frames -= 1;
-            state.needs_composite = true;
-        }
-
-        let should_render = state.needs_composite && now >= next_frame_time;
-
-        if should_render {
-            state.render_and_present();
-            conn.flush().ok();
-
-            if config.fps > 0 {
-                next_frame_time = now + frame_interval;
-            } else {
-                next_frame_time = now;
-            }
-        }
-
-        // Idle-cost sleep
-        let timeout = if state.needs_composite {
-            next_frame_time.saturating_duration_since(Instant::now())
-        } else if config.mode == SceneMode::Sim && state.sim.is_some() {
-            let sim = state.sim.as_ref().unwrap();
-            let step_offset = sim.time % sim::PLANNING_STEP;
-            let remaining_step = (sim::PLANNING_STEP - step_offset).max(0.1);
-            let real_secs = remaining_step / (sim.pace.scale() * config.speed.max(0.001));
-            Duration::from_secs_f64(real_secs.clamp(0.016, 0.5))
-        } else if config.mode == SceneMode::Empty {
-            Duration::from_millis(500)
-        } else {
-            next_frame_time.saturating_duration_since(Instant::now())
-        };
-
-        if let Err(e) = event_loop.dispatch(Some(timeout), &mut state) {
-            eprintln!("event loop error: {:?}", e);
+        conn.flush().ok();
+        meter.tick(child.as_ref().and_then(|c| c.pid()));
+        if let Err(e) = event_loop.dispatch(Some(Duration::from_millis(15)), &mut state) {
+            eprintln!("event loop error: {e:?}");
             break;
         }
-
-        state.stats_collector.maybe_report();
     }
 
-    // Save on exit
-    if let Some(sim) = &state.sim {
-        let _ = sim.save(&config.save_path);
-        if let Some(layout) = state.current_union {
-            let lp = layout_save_path(&config.save_path, layout.fb_w, layout.fb_h);
-            let _ = sim.save(&lp);
-            println!(
-                "Saved city state on exit to {} (and {})",
-                config.save_path.display(),
-                lp.display()
-            );
-        } else {
-            println!("Saved city state on exit to {}", config.save_path.display());
-        }
-    }
-
-    let stats = state.stats_collector.finish();
+    meter.finish(child.as_ref().and_then(|c| c.pid()));
     if config.stats {
         println!(
-            "RESULT mode=gnome scene={:?} seed={} pace={} speed={}x fps_cap={} rain={} frames={} (committed={}) seconds={:.2} fps_avg={:.2} cpu_pct_one_core={:.2} cpu_seconds={:.2} rss_peak_kb={} sim_ms={:.3} composite_ms={:.3} present_ms={:.3}",
-            config.mode,
-            config.seed,
-            config.pace.name(),
-            config.speed,
-            config.fps,
-            config.rain,
-            stats.total_ticks,
-            stats.committed_frames,
-            stats.elapsed_secs,
-            stats.avg_fps,
-            stats.cpu_pct_one_core,
-            stats.cpu_seconds,
-            stats.rss_peak_kb,
-            stats.avg_sim_ms,
-            stats.avg_comp_ms,
-            stats.avg_present_ms
+            "gnome reader: {} whole-head commits, {} damage-only commits, {} turns waiting for the compositor's buffer",
+            state.full_commits, state.damage_commits, state.busy
         );
     }
+    if let Some(mut c) = child.take() {
+        c.stop(Duration::from_secs(15));
+    }
+    Ok(RunStats {
+        frames,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
+}
 
-    Ok(stats)
+/// The directory a reader with `config` uses (for tools and tests).
+pub fn frames_dir(config: &ReaderGnomeConfig) -> PathBuf {
+    dir_of(config)
+}
+
+/// The frame file the pipeline writes for the window titled for `name`.
+pub fn frame_path(dir: &Path, name: &str) -> PathBuf {
+    reader::frame_path(dir, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_is_what_the_extension_parses() {
+        let t = window_title(1, "DP-2", 2560, -120, 1920, 1080);
+        assert_eq!(t, "citylive-iso-wallpaper:1:DP-2:2560:-120:1920x1080");
+        // extension.js: /^citylive-iso-wallpaper:(\d+):([^:]+):(-?\d+):(-?\d+):(\d+)x(\d+)/
+        let rest = t.strip_prefix("citylive-iso-wallpaper:").unwrap();
+        let f: Vec<&str> = rest.split(':').collect();
+        assert_eq!(f, vec!["1", "DP-2", "2560", "-120", "1920x1080"]);
+    }
+
+    #[test]
+    fn heads_carry_the_monitor_scale() {
+        let h = heads_for(&[("eDP-1".into(), 0, 0, 1280, 800, 2), ("HDMI-1".into(), 1280, 0, 1920, 1080, 1)]);
+        assert_eq!(h[0], HeadSpec::new("eDP-1", 0, 0, 1280, 800, 2));
+        assert_eq!(h[1].scale, 1);
+    }
 }

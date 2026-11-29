@@ -61,6 +61,15 @@ impl CityTray {
             .map(|s| s.feed.clone())
             .unwrap_or_default()
     }
+
+    /// B147: the live dispatches, newest first (the tray's "city now" section).
+    fn bulletins(&self) -> Vec<sim::story::TrayItem> {
+        self.display
+            .as_ref()
+            .and_then(|d| d.read().ok())
+            .map(|s| s.bulletins.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Tray for CityTray {
@@ -83,6 +92,10 @@ impl Tray for CityTray {
             } else {
                 description = format!("{description} — {line}");
             }
+        }
+        // B147: the newest dispatch, so the tray's tooltip is the city's pulse.
+        if let Some(b) = self.bulletins().into_iter().next() {
+            description = format!("{description}\n{}", b.text);
         }
         ksni::ToolTip {
             title: city,
@@ -166,15 +179,56 @@ impl Tray for CityTray {
                 .into(),
             );
         }
-        for l in self.feed() {
+        // B147: the live dispatches. A dispatch with a place on the map is a
+        // menu item that marks that place on the wallpaper when clicked; one
+        // without (the weather) is text to read.
+        let bulletins = self.bulletins();
+        if !bulletins.is_empty() {
             menu.push(
                 StandardItem {
-                    label: l,
+                    label: "City now".into(),
                     enabled: false,
                     ..Default::default()
                 }
                 .into(),
             );
+            for b in bulletins {
+                let item = match b.at {
+                    Some((x, y)) => StandardItem {
+                        label: b.text.clone(),
+                        icon_name: if b.urgent { "dialog-warning" } else { "edit-find" }.into(),
+                        activate: Box::new(send(&self.tx, TrayAction::JumpTo { x, y })),
+                        ..Default::default()
+                    },
+                    None => StandardItem {
+                        label: b.text.clone(),
+                        enabled: false,
+                        ..Default::default()
+                    },
+                };
+                menu.push(item.into());
+            }
+        }
+        let feed = self.feed();
+        if !feed.is_empty() {
+            menu.push(
+                StandardItem {
+                    label: "Recent".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            for l in feed {
+                menu.push(
+                    StandardItem {
+                        label: l,
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
         }
         if !menu.is_empty() {
             menu.push(MenuItem::Separator);

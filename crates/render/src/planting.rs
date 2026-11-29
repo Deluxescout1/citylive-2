@@ -166,6 +166,23 @@ pub fn build_claims(map: &TileMap, city: &[CityObj], fixtures: &Fixtures) -> Vec
     cells
 }
 
+/// Does `(x, y)` lie on the 1-tile driveway approach outside a house lot?
+fn on_driveway_approach(city: &[CityObj], x: i32, y: i32) -> bool {
+    city.iter().any(|o| {
+        o.kind == ObjKind::House
+            && o.driveway != 0
+            && map::driveways::mouth_tile_and_dir(
+                o.x,
+                o.y,
+                o.w,
+                o.h,
+                o.front,
+                map::driveways::DrivewaySpec::decode(o.driveway),
+            )
+            .is_some_and(|(m, f)| (m.0 + f.0, m.1 + f.1) == (x, y))
+    })
+}
+
 /// Is this tile open ground a derived tree could stand on? Not a street, a
 /// pavement, a lot, the rail bed, the airfield, water, a field or a steep bank.
 fn plantable(map: &TileMap, claims: &[u8], x: i32, y: i32) -> bool {
@@ -250,7 +267,7 @@ pub fn derive_trees(map: &TileMap, city: &[CityObj], claims: &[u8]) -> Vec<Optio
                 2 => (l.x - 1, l.y + along),
                 _ => (l.x + l.w, l.y + along),
             };
-            if !plantable(map, claims, x, y) {
+            if !plantable(map, claims, x, y) || on_driveway_approach(city, x, y) {
                 continue;
             }
             // Not the gap two houses share: no *other* walled lot's ring may
@@ -285,7 +302,7 @@ pub fn derive_trees(map: &TileMap, city: &[CityObj], claims: &[u8]) -> Vec<Optio
     // to a street, every `STREET_PITCH` tiles, gaps at junctions and drives.
     for y in 0..map.h {
         for x in 0..map.w {
-            if !plantable(map, claims, x, y) {
+            if !plantable(map, claims, x, y) || on_driveway_approach(city, x, y) {
                 continue;
             }
             // Exactly one street beside it: a corner or a junction gets no tree.

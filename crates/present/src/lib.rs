@@ -7,10 +7,15 @@
 pub mod procstat;
 pub mod sampler;
 pub mod load;
+mod pacing;
 #[cfg(target_os = "linux")]
 pub mod plasma;
 #[cfg(target_os = "linux")]
 pub mod shm;
+#[cfg(target_os = "linux")]
+pub mod headless;
+#[cfg(target_os = "linux")]
+pub mod reader;
 pub mod slice;
 pub mod plat;
 pub mod wincore;
@@ -71,6 +76,109 @@ extern "C" fn sig_handler(_: libc::c_int) {
     TERMINATING.store(true, Ordering::Relaxed);
 }
 
+/// B176: `CITYLIVE_VERIFY_SHM=1` proves the shared-memory handoff end to end.
+#[cfg(target_os = "linux")]
+fn shm_verify_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CITYLIVE_VERIFY_SHM").is_ok())
+}
+
+/// B176: after a publish, check what a reader would show against what the frame
+/// is. Two comparisons, every 30th publish of a head (every publish feeds the
+/// reader, so its incremental copies are exercised the way the Plasma item's
+/// are):
+///
+/// * **buffer**: the head's shared buffer against the composited frame's crop
+///   with the weather overlay painted over a copy. A difference is a pixel the
+///   writer left behind (an overlay painted outside the rectangles it saves and
+///   restores, a damage rectangle the copy missed).
+/// * **reader**: an in-process `FrameReader` - the same rules as
+///   `plasma/frames/cityframe.cpp`: whole head when behind, otherwise only this
+///   publish's rectangle table - against the buffer. A difference is a pixel the
+///   buffer changed that the table did not name, which the Plasma item keeps on
+///   screen until its next whole-head copy (and a whole-head copy is what a busy
+///   GUI thread - a hovering cursor - triggers, by making the item skip a
+///   publish).
+///
+/// `CITYLIVE_VERIFY_SHM_SKIP=n` makes the reader skip every n-th publish (it
+/// then takes the following one whole), like a busy plasmashell.
+#[cfg(target_os = "linux")]
+fn shm_verify(
+    name: &str,
+    w: &shm::ShmWriter,
+    src: &[u32],
+    fb_w: usize,
+    crop: &slice::HeadCrop,
+    fx: Option<&weather_fx::Fx>,
+) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static READERS: std::sync::OnceLock<Mutex<HashMap<String, (shm::FrameReader, u64)>>> = std::sync::OnceLock::new();
+    let skip: u64 = std::env::var("CITYLIVE_VERIFY_SHM_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let Ok(mut g) = READERS.get_or_init(|| Mutex::new(HashMap::new())).lock() else { return };
+    if !g.contains_key(name) {
+        match shm::FrameReader::open(w.path()) {
+            Ok(r) => {
+                g.insert(name.to_string(), (r, 0));
+            }
+            Err(e) => {
+                eprintln!("verify shm {name}: cannot open a reader: {e}");
+                return;
+            }
+        }
+    }
+    let Some((reader, n)) = g.get_mut(name) else { return };
+    *n += 1;
+    let polled = if skip > 0 && *n % skip == 0 { false } else { reader.poll() };
+    if *n % 30 != 0 {
+        return;
+    }
+    let (hw, hh) = (crop.w, crop.h);
+    let buf = w.buffer();
+    let mut want: Vec<u32> = Vec::with_capacity(hw * hh);
+    for y in 0..hh {
+        let s = (crop.y + y) * fb_w + crop.x;
+        want.extend_from_slice(&src[s..s + hw]);
+    }
+    if let Some(fx) = fx {
+        if fx.is_active() {
+            let mut surf = shm::PaintSurface::over(&mut want, hw, hh);
+            fx.draw_overlay(&mut surf, crop.x as i32, crop.y as i32);
+        }
+    }
+    let diff = |a: &[u32], b: &[u32]| -> (usize, Option<(usize, usize)>, (usize, usize, usize, usize)) {
+        let mut n = 0usize;
+        let mut first = None;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for (i, (p, q)) in a.iter().zip(b.iter()).enumerate() {
+            if p != q {
+                n += 1;
+                let (x, y) = (i % hw, i / hw);
+                first.get_or_insert((x, y));
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+        (n, first, (x0, y0, x1, y1))
+    };
+    let (nb, fb_first, fb_box) = diff(buf, &want);
+    let (nr, rd_first, rd_box) = if polled && reader.frame.px.len() == buf.len() {
+        diff(&reader.frame.px, buf)
+    } else {
+        (0, None, (0, 0, 0, 0))
+    };
+    eprintln!(
+        "verify shm {name} seq {}: buffer vs frame {nb} px{} | reader vs buffer {nr} px{} (reader copied {} px, polled {polled}, rejected {})",
+        w.seq(),
+        if nb > 0 { format!(" first {fb_first:?} box {fb_box:?}") } else { String::new() },
+        if nr > 0 { format!(" first {rd_first:?} box {rd_box:?}") } else { String::new() },
+        reader.copied_px(),
+        reader.rejected,
+    );
+}
+
 /// B67: with `CITYLIVE_MOTION_TRACE` set, report any stage that held the loop
 /// for more than 5 ms (`STALL <stage> <ms>` on stderr), so a hitch can be traced
 /// to the work that caused it.
@@ -86,6 +194,66 @@ pub fn stall(stage: &str, since: Instant) {
             eprintln!("STALL {stage} {ms:.1} (+{:.1}s)", t.elapsed().as_secs_f64());
         }
     }
+}
+
+
+/// B261: the steps of the frame being worked, for `--stats`' slow-frame line.
+/// One `Vec` push per timed step while stats are on; a relaxed load otherwise.
+static STEPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static STEPS: std::cell::RefCell<Vec<(&'static str, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STEP_INFO: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// B261: a fact about the frame (how big its flush or damage was), printed with a slow frame.
+fn step_info(f: impl FnOnce() -> String) {
+    if STEPS_ON.load(Ordering::Relaxed) {
+        STEP_INFO.with(|s| s.borrow_mut().push(f()));
+    }
+}
+
+fn step_note(name: &'static str, d: Duration) {
+    if STEPS_ON.load(Ordering::Relaxed) {
+        STEPS.with(|s| s.borrow_mut().push((name, d.as_secs_f32() * 1e3)));
+    }
+}
+
+/// Time `$body` as step `$name` (the value of the block passes through).
+macro_rules! timed_step {
+    ($name:expr, $body:expr) => {{
+        if STEPS_ON.load(Ordering::Relaxed) {
+            let t = Instant::now();
+            let r = $body;
+            step_note($name, t.elapsed());
+            r
+        } else {
+            $body
+        }
+    }};
+}
+
+/// B261: one line naming the steps of a frame that worked longer than `limit_ms`
+/// (steps over 1 ms, in the order they ran, summed by name), and clear the list.
+fn take_slow_frame(work: Duration, cpu_ms: f64, at_s: f64, limit_ms: f64) -> Option<(f64, String)> {
+    let steps = STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let info = STEP_INFO.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let ms = work.as_secs_f64() * 1e3;
+    if ms <= limit_ms {
+        return None;
+    }
+    let mut sum: Vec<(&'static str, f32)> = Vec::new();
+    for (n, v) in steps {
+        match sum.iter_mut().find(|(k, _)| *k == n) {
+            Some(e) => e.1 += v,
+            None => sum.push((n, v)),
+        }
+    }
+    let parts: Vec<String> = sum
+        .iter()
+        .filter(|(_, v)| *v >= 1.0)
+        .map(|(n, v)| format!("{n} {v:.1}"))
+        .collect();
+    Some((ms, format!("+{at_s:.1}s {ms:.1} ms (thread cpu {cpu_ms:.1}): {} [{}]", parts.join(", "), info.join("; "))))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -123,6 +291,13 @@ pub fn declare_frame(sim: &mut sim::Sim, fb_w: usize, fb_h: usize, sky_frac: f32
     sim.set_horizon(sky_h as i32, HORIZON_BELT_PX);
 }
 
+/// B239: an ending in progress (warning to morph) is no moment to restart for
+/// an update.
+pub fn update_unquiet(p: sim::ending::Phase) -> bool {
+    use sim::ending::Phase;
+    matches!(p, Phase::Warning | Phase::Spectacle | Phase::Aftermath | Phase::Morph)
+}
+
 /// Helper to convert sim residents into render figures (B43/D65).
 pub fn figures(s: &sim::Sim) -> Vec<render::people::Figure> {
     s.people_view()
@@ -138,6 +313,7 @@ pub fn figures(s: &sim::Sim) -> Vec<render::people::Figure> {
             open: f.open,
             lift: f.lift,
             frame: 0,
+            gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
         })
         .collect()
 }
@@ -146,32 +322,45 @@ pub fn figures(s: &sim::Sim) -> Vec<render::people::Figure> {
 /// queue, a dealership's stock), as traffic bodies the scene draws.
 pub fn parked_bodies(s: &sim::Sim) -> Vec<render::traffic::Body> {
     use sim::traffic::VehicleKind;
+    let t = s.motion_time() as f32;
     s.car_views()
         .into_iter()
-        .map(|c| render::traffic::Body {
-            x: c.x,
-            y: c.y,
-            dir: c.dir,
-            kind: match c.kind {
-                VehicleKind::Cart => render::traffic::Kind::Cart,
-                VehicleKind::Car => render::traffic::Kind::Car,
-                VehicleKind::Van => render::traffic::Kind::Van,
-                VehicleKind::Taxi => render::traffic::Kind::Taxi,
-                VehicleKind::Bus => render::traffic::Kind::Bus,
-                VehicleKind::Truck => render::traffic::Kind::Truck,
-                VehicleKind::Ev => render::traffic::Kind::Ev,
-                VehicleKind::Emergency => render::traffic::Kind::Emergency,
-                VehicleKind::Bike => render::traffic::Kind::Bike,
-            },
-            variant: c.variant,
-            style: render::traffic::Style::from_u8(c.style),
-            // A parked car keeps its lights off except the brake lights of a
-            // queue — the light model does the rest (D74).
-            lights: false,
-            blink: 0.0,
-            lift: c.lift,
-            brake: c.braking,
-            signal: 0,
+        .map(|c| {
+            // B153a round 2: during hail a quarter of the parked cars carry a
+            // blinking alarm — a hash of the bay, so the same car stays hot.
+            let alarm = s.traffic.alarm
+                && map::rng::hash2(
+                    ((c.x * 100.0) + c.y) as i32,
+                    c.variant as i32,
+                    0x153A_0001,
+                ) < 0.25;
+            render::traffic::Body {
+                x: c.x,
+                y: c.y,
+                dir: c.dir,
+                kind: match c.kind {
+                    VehicleKind::Cart => render::traffic::Kind::Cart,
+                    VehicleKind::Car => render::traffic::Kind::Car,
+                    VehicleKind::Van => render::traffic::Kind::Van,
+                    VehicleKind::Taxi => render::traffic::Kind::Taxi,
+                    VehicleKind::Bus => render::traffic::Kind::Bus,
+                    VehicleKind::Truck => render::traffic::Kind::Truck,
+                    VehicleKind::Ev => render::traffic::Kind::Ev,
+                    VehicleKind::Emergency => render::traffic::Kind::Emergency,
+                    VehicleKind::Bike => render::traffic::Kind::Bike,
+                },
+                variant: c.variant,
+                style: render::traffic::Style::from_u8(c.style),
+                // A parked car keeps its lights off except the brake lights of a
+                // queue — the light model does the rest (D74).
+                lights: false,
+                blink: if alarm { t % 2.0 } else { 0.0 },
+                lift: c.lift,
+                brake: c.braking,
+                signal: if alarm { 3 } else { 0 },
+                wreck: 0,
+                motion: render::traffic::Motion::default(),
+            }
         })
         .collect()
 }
@@ -225,45 +414,283 @@ fn water_profile(water_px: &[(i32, i32, i32, i32)], w: usize) -> Vec<i32> {
 /// current palette's `window_glow`; without one the old clock rule is the
 /// fallback (first build, tools).
 pub fn kit_light(s: &sim::Sim, glow: Option<f32>) -> buildkit::Light {
-    let hour = (s.time / 3600.0).rem_euclid(24.0) as f32;
+    let hour = s.hod() as f32;
     let glow = glow.unwrap_or(if (6.5..19.5).contains(&hour) { 0.0 } else { 1.0 });
     buildkit::light_for([1.0, 1.0, 1.0], glow, hour)
+}
+
+/// B104: the buildings' light *and* which wall the low sun is on, from the
+/// sky's own palette (the sun's side and how warm it is). The sprite cache is
+/// keyed on both, so a morning bake and an evening one never share sprites.
+pub fn kit_light_with(s: &sim::Sim, glow: Option<f32>, pal: &sky::Palette) -> buildkit::Light {
+    let hour = s.hod() as f32;
+    let glow = glow.unwrap_or(if (6.5..19.5).contains(&hour) { 0.0 } else { 1.0 });
+    let mut l = buildkit::light_for_at(
+        [1.0, 1.0, 1.0],
+        glow,
+        hour,
+        // B205: the wall the real sun lights (−1/+1), or 0 = neither.
+        pal.wall_face,
+        pal.wall_warm,
+    );
+    // B205: the glass face that mirrors the low sun (none once it is night).
+    if l.night < 0.999 {
+        l.flare_side = pal.glass_face;
+        l.flare = pal.glass_flare;
+    }
+    l
 }
 
 /// Set the city with its buildkit building sprites in one rebuild (B32b/B34).
 /// Used when the world is first built.
 pub fn set_city_with_kit(scene: &mut render::Scene, s: &sim::Sim) {
     let mut cache = buildkit::KitCache::with_style(buildkit::BiomeStyle::of(s.map.biome));
+    cache.set_theme(s.theme);
     let mut objs = endfx::kinds::objects(s);
-    cache.attach(&mut objs, &kit_light(s, None));
+    let light = kit_light(s, None);
+    cache.attach(&mut objs, &light);
+    let look = theme_pieces(&mut cache, scene, s, &mut objs, &light);
     // B73r2: the nightlife's gate is the sim's own town (D80).
     scene.set_town_stats(s.population(), s.era().index());
     scene.set_city_with_sprites(cache.into_sprites(), objs);
+    scene.set_theme(look);
 }
 
-/// B50: a finished world is archived, never deleted: its save (with the final
-/// feed and the chronicle's last line inside) goes to
-/// `<save dir>/worlds/<NNN>-<city-name>.sav`. B51's chronicle and the world
-/// gallery read these.
-pub fn archive_world(sim: &sim::Sim, save_path: &Path) -> std::io::Result<PathBuf> {
-    let dir = save_path.parent().map(|p| p.to_path_buf()).unwrap_or_default().join("worlds");
-    std::fs::create_dir_all(&dir)?;
-    let n = std::fs::read_dir(&dir)?
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "sav"))
-        .count()
-        + 1;
-    let name: String = sim
-        .city_name
+/// B243: a themed world's set pieces, appended to the city (on the ground
+/// the sim reserved for them), and the look the scene animates. Set the look on the scene *after* the city.
+fn theme_pieces(
+    kit: &mut buildkit::KitCache,
+    scene: &render::Scene,
+    s: &sim::Sim,
+    objs: &mut Vec<render::CityObj>,
+    light: &buildkit::Light,
+) -> render::theme::ThemeLook {
+    let _ = scene;
+    // Round 2 (D212): the pieces stand on the ground the sim reserved for
+    // them (they never move); the kit draws them by stage.
+    let plan = buildkit::setpiece::from_city(&s.map, objs, s.theme);
+    if !s.theme.is_themed() {
+        return render::theme::ThemeLook::default();
+    }
+    objs.extend(kit.set_pieces(&plan, light));
+    buildkit::setpiece::look(&plan, s.theme)
+}
+
+fn city_slug(city_name: &str) -> String {
+    let name: String = city_name
         .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect::<String>()
         .trim_matches('-')
         .to_string();
-    let path = dir.join(format!("{n:03}-{}.sav", if name.is_empty() { "world" } else { &name }));
+    if name.is_empty() { "world".to_string() } else { name }
+}
+
+/// Find the latest existing `worlds/NNN-<slug>.sav` for a city whose pre-ending
+/// archive was already written before a restart (B200).
+pub fn find_existing_archive(save_path: &Path, city_name: &str) -> Option<PathBuf> {
+    let dir = worlds_dir(save_path);
+    let suffix = format!("-{}.sav", city_slug(city_name));
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(prefix) = fname.strip_suffix(&suffix) {
+            if let Ok(num) = prefix.parse::<u32>() {
+                if best.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best = Some((num, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// B50/B200: archive the world as it was lived to `<save dir>/worlds/<NNN>-<city-name>.sav`
+/// (written when the ending begins, before warning, spectacle or morph change anything).
+/// B51's chronicle and the world gallery read these.
+pub fn archive_world(sim: &sim::Sim, save_path: &Path) -> std::io::Result<PathBuf> {
+    let dir = worlds_dir(save_path);
+    std::fs::create_dir_all(&dir)?;
+    let n = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "sav"))
+        .count()
+        + 1;
+    let path = dir.join(format!("{n:03}-{}.sav", city_slug(&sim.city_name)));
     sim.save(&path)?;
     Ok(path)
+}
+
+/// B200: advance `sim` by `(real_dt, sim_dt)` via `advance_live_resumed`, archiving
+/// `worlds/NNN-name.sav` at the moment the ending begins (before warning, spectacle or
+/// morph change anything). Returns the archived path if archived on this step.
+pub fn step_and_archive(
+    sim: &mut sim::Sim,
+    save_path: &Path,
+    real_dt: f64,
+    sim_dt: f64,
+) -> Option<PathBuf> {
+    let mut archived = None;
+    let is_live_step = real_dt.is_finite() && real_dt < sim::ending::RESUME_GAP_SECS;
+    if !sim.ending.archived && is_live_step {
+        let phase = sim.ending_phase().0;
+        if phase == sim::ending::Phase::Living {
+            let rem = sim.secs_until_ending();
+            if real_dt >= rem {
+                let pre_real = (rem - 1e-6).max(0.0);
+                let pre_sim = if real_dt > 0.0 {
+                    sim_dt * (pre_real / real_dt)
+                } else {
+                    0.0
+                };
+                if pre_real > 0.0 || pre_sim > 0.0 {
+                    sim.advance_live_resumed(pre_real, pre_sim);
+                }
+                if sim.ending_phase().0 == sim::ending::Phase::Living {
+                    match archive_world(sim, save_path) {
+                        Ok(p) => {
+                            println!("world archived (pre-ending): {}", p.display());
+                            sim.ending.archived = true;
+                            archived = Some(p);
+                        }
+                        Err(e) => eprintln!("world archive failed ({e})"),
+                    }
+                }
+                let rest_real = (real_dt - pre_real).max(0.0);
+                let rest_sim = (sim_dt - pre_sim).max(0.0);
+                sim.advance_live_resumed(rest_real, rest_sim);
+                return archived;
+            }
+        } else if phase == sim::ending::Phase::Warning && !sim.ending.site_set {
+            match archive_world(sim, save_path) {
+                Ok(p) => {
+                    println!("world archived (pre-ending): {}", p.display());
+                    sim.ending.archived = true;
+                    archived = Some(p);
+                }
+                Err(e) => eprintln!("world archive failed ({e})"),
+            }
+        }
+    }
+    sim.advance_live_resumed(real_dt, sim_dt);
+    archived
+}
+
+/// B106 item 2: a saved city gives back its *city*, not its settings. The
+/// pace the user has chosen (the settings file, `--pace`) wins over the pace the
+/// save happened to be written at, and the offline catch-up runs at the chosen
+/// pace. (The old code caught up at the saved pace and only a later settings
+/// change fixed it, so the first minutes after a start ran at the wrong speed.)
+pub fn restore_saved_city(sim: &mut sim::Sim, chosen: sim::Pace, save_file: &Path) {
+    sim.set_pace(chosen);
+    if let Ok(mtime) = std::fs::metadata(save_file).and_then(|m| m.modified()) {
+        let elapsed_real = SystemTime::now()
+            .duration_since(mtime)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64();
+        catch_up_offline(sim, elapsed_real);
+    }
+    if sim.migrated_past_due() {
+        sim.push_ending_at_least_days(7.0);
+    }
+}
+
+/// Catch a loaded city up for `elapsed_real` seconds away, at its own pace
+/// (the ending's spectacle is never skipped: see `Sim::catch_up_to`).
+pub fn catch_up_offline(sim: &mut sim::Sim, elapsed_real: f64) {
+    if elapsed_real > 0.0 {
+        let catch_up_sim = elapsed_real * sim.pace.scale();
+        println!(
+            "Catching up {:.1} sim-days of offline time ({:.1} real seconds)",
+            catch_up_sim / 86400.0,
+            elapsed_real
+        );
+        sim.catch_up_to(sim.time + catch_up_sim);
+    }
+}
+
+/// What became of a finished world's saves (B106 item 1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retired {
+    /// Archived under `worlds/`; the live saves are gone.
+    Archived(PathBuf),
+    /// The archive could not be written; the live save was moved aside to
+    /// this file (so nothing is lost and nothing reloads the finished world).
+    Parked(PathBuf),
+    /// Neither worked; the live saves were removed so the next world can start.
+    Dropped,
+}
+
+/// B106 item 1: archive a finished world and take its live saves out of the
+/// way, whatever happens. The old code kept the live save when the archive
+/// could not be written; the next founding then loaded that very save, found
+/// the ending done, rebirthed, failed to archive again, and so on, rebuilding
+/// the whole scene each time. A failure is logged once and survived: the live
+/// save is moved aside (never loaded again), and the next world starts.
+pub fn retire_finished_world(sim: &sim::Sim, save_path: &Path) -> Retired {
+    retire_finished_world_with(sim, save_path, None)
+}
+
+/// B106/B200: retire a finished world at rebirth, keeping its pre-ending archive
+/// `archived_sav` intact if it was already written when the ending began.
+pub fn retire_finished_world_with(
+    sim: &sim::Sim,
+    save_path: &Path,
+    archived_sav: Option<&Path>,
+) -> Retired {
+    let layout = world_save_path(save_path, sim.map.w, sim.map.h);
+    let existing = archived_sav
+        .filter(|p| p.is_file())
+        .map(|p| p.to_path_buf())
+        .or_else(|| {
+            if sim.ending.archived {
+                find_existing_archive(save_path, &sim.city_name)
+            } else {
+                None
+            }
+        });
+    let archived = match existing {
+        Some(p) => Ok(p),
+        None => archive_world(sim, save_path),
+    };
+    match archived {
+        Ok(p) => {
+            println!("world archived: {}", p.display());
+            match archive_chronicle(sim, &p, save_path) {
+                Ok(d) => println!("chronicle written: {}", d.display()),
+                Err(e) => eprintln!("chronicle not written ({e})"),
+            }
+            // The archive is the move: the live saves are now its copies.
+            let _ = std::fs::remove_file(save_path);
+            let _ = std::fs::remove_file(&layout);
+            Retired::Archived(p)
+        }
+        Err(e) => {
+            eprintln!("world archive failed ({e}); moving the live save aside and moving on");
+            let parked = save_path.with_file_name(format!(
+                "{}.unarchived",
+                save_path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let src = if layout.is_file() { Some(layout.clone()) } else if save_path.is_file() { Some(save_path.to_path_buf()) } else { None };
+            let moved = src.map(|p| std::fs::rename(p, &parked).is_ok()).unwrap_or(false);
+            let _ = std::fs::remove_file(save_path);
+            let _ = std::fs::remove_file(&layout);
+            if moved {
+                eprintln!("the finished world's save is kept at {}", parked.display());
+                Retired::Parked(parked)
+            } else {
+                eprintln!("the finished world's save could not be kept; starting the next world anyway");
+                Retired::Dropped
+            }
+        }
+    }
 }
 
 /// B51: the folder the finished worlds go to, beside the live save.
@@ -348,6 +775,7 @@ pub mod idle;
 pub mod live;
 mod spec_wire;
 pub mod layout;
+pub mod placecal;
 
 /// The save file for a world of `world_w x world_h` tiles (B34).
 ///
@@ -362,6 +790,24 @@ pub fn world_save_path(base: &Path, world_w: i32, world_h: i32) -> PathBuf {
         world_h
     );
     base.with_file_name(filename)
+}
+
+/// D174/B190: should the wallpaper keep the old (100 %) view? Yes when a
+/// world saved at the old view's size exists and is newer than any world saved
+/// at the 90 % size.
+pub fn keep_old_view(base: &Path, old_wh: (i32, i32), new_wh: (i32, i32)) -> bool {
+    if old_wh == new_wh {
+        return false;
+    }
+    let mtime = |p: PathBuf| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+    match (
+        mtime(world_save_path(base, old_wh.0, old_wh.1)),
+        mtime(world_save_path(base, new_wh.0, new_wh.1)),
+    ) {
+        (Some(_), None) => true,
+        (Some(o), Some(n)) => o > n,
+        _ => false,
+    }
 }
 
 /// Find a pre-B34 save keyed by *framebuffer* size whose world matches
@@ -461,6 +907,9 @@ pub struct WallpaperConfig {
     /// dir `$XDG_RUNTIME_DIR/citylive-iso/shm`). `Some` wins over
     /// `export_frames`: no PPM is written then.
     pub export_shm: Option<PathBuf>,
+    /// B245: run without a compositor; the heads come from this file (written
+    /// by the GNOME/X11 reader) and the frames go to `export_shm` only.
+    pub headless_heads: Option<PathBuf>,
     pub mode: SceneMode,
     pub pace: sim::Pace,
     pub speed: f64,
@@ -538,17 +987,6 @@ fn tech_look(sim: &sim::Sim) -> render::tech::TechLook {
     }
 }
 
-/// B49: the delivery drones over the city, five of them, by day.
-fn drone_positions(sim: &sim::Sim) -> Vec<(f32, f32)> {
-    if !sim.drones_active() {
-        return Vec::new();
-    }
-    let now = sim.smooth_time();
-    (0..5)
-        .filter_map(|i| sim.drone_at(i, 5, now))
-        .collect()
-}
-
 /// B41: the sim's street furniture in the renderer's form.
 fn street_look(sim: &sim::Sim) -> render::street::StreetLook {
     let sw = sim.streetworks();
@@ -574,6 +1012,7 @@ impl Default for WallpaperConfig {
             export_frames: None,
             export_strips: true,
             export_shm: None,
+            headless_heads: None,
             mode: SceneMode::Sim,
             pace: sim::Pace::Month,
             speed: 1.0,
@@ -623,6 +1062,21 @@ pub fn day_parts(date: Option<&str>) -> (i32, u8, u8, u8) {
 }
 
 /// The local zone's offset from UTC now, in ms (DST included).
+/// B197: the longitude to use for a resolved place: the Greenwich built-in
+/// default means "unknown", so the PC's own time zone stands in for it.
+pub fn place_lon(r: &locate::Resolved) -> f64 {
+    if r.source == locate::Source::Default && r.lon == locate::DEFAULT_LON {
+        plat::zone_lon()
+    } else {
+        r.lon
+    }
+}
+
+fn place_text(r: &locate::Resolved) -> String {
+    let d = r.describe();
+    if place_lon(r) != r.lon { format!("{d}; longitude from the PC time zone") } else { d }
+}
+
 fn local_utc_offset_ms() -> i64 {
     plat::local_time().utc_offset_ms
 }
@@ -662,22 +1116,30 @@ fn personal_look(style: world::DateStyle) -> render::holiday::HolidayLook {
 
 /// The holiday look for a date/time pair (B36/B37), from `world::calendar`.
 pub fn holiday_look(time: Option<&str>, date: Option<&str>) -> render::holiday::HolidayLook {
+    holiday_look_in(None, time, date)
+}
+
+/// B211: the holiday look in a country: its real holidays and customs
+/// (`world::pubhol`); with no region the old list.
+pub fn holiday_look_in(region: Option<&world::Region>, time: Option<&str>, date: Option<&str>) -> render::holiday::HolidayLook {
     use world::calendar;
     let (y, m, d, _) = day_parts(date);
     let hour = time
         .and_then(|t| t.split(':').next().and_then(|h| h.parse::<u8>().ok()))
         .unwrap_or(12);
     let day = world::model::Date::new(y, m, d, hour);
+    let region = region.filter(|r| !r.is_empty());
     // B76 r2: the whole dressing (wreaths, garlands, the plaza tree) runs with
     // the light season, 1 December to 6 January, not only the public holiday's
     // own window. `calendar::flag` (the JS parity port) is untouched; this is
     // the wallpaper's dressing rule.
-    let in_season = calendar::holiday_lights(m, d) > 0.0;
-    let decorated = calendar::decorated(&day).or(if in_season {
-        Some(calendar::Holiday::Xmas)
-    } else {
-        None
-    });
+    let christmas_country = region.map_or(true, |r| world::pubhol::holidays_for(r, &world::model::Date::new(y, 12, 20, 12)).contains(&calendar::Holiday::Xmas));
+    let in_season = christmas_country && calendar::holiday_lights(m, d) > 0.0;
+    let decorated = match region {
+        Some(r) => world::pubhol::decorated_for(r, &day),
+        None => calendar::decorated(&day),
+    }
+    .or(if in_season { Some(calendar::Holiday::Xmas) } else { None });
     let Some(h) = decorated else {
         return render::holiday::HolidayLook::default();
     };
@@ -731,7 +1193,20 @@ pub enum TrayAction {
     OpenChronicle,
     /// B51: open the folder of finished worlds.
     OpenWorlds,
+    /// B147: mark a dispatch's incident on the wallpaper (the tray's click).
+    JumpTo { x: i32, y: i32 },
     Quit,
+}
+
+/// B147: how long a clicked dispatch's mark stays on the wallpaper.
+pub const SPOT_SECS: f32 = 12.0;
+
+/// B147: draw the tray's dispatch marker — the shared amber ring (`render::mark`)
+/// on the ground, so a click reads as "here" on a wallpaper that shows the whole
+/// map (D142: there is no smaller view to pan to). Returns the rectangle it
+/// covered (the caller restores those pixels next frame).
+fn draw_dispatch_mark(fb: &mut Framebuffer, at: (f32, f32), age: f32) -> Rect {
+    render::mark::dispatch_mark(fb, at, age, SPOT_SECS)
 }
 
 /// A seed that is different every run: the clock in nanoseconds mixed with the
@@ -787,13 +1262,39 @@ pub struct UnionLayout {
     pub focus: (i32, i32),
 }
 
+/// One head's Wayland objects: its output, its layer surface and its shm
+/// buffer. One shm buffer is enough (B26c item 4): the wallpaper only commits
+/// when a pixel changed and `frame_pending` already stops us drawing into a
+/// buffer the compositor still owns.
+#[cfg(target_os = "linux")]
+pub struct WlHead {
+    pub wl_output: wl_output::WlOutput,
+    pub layer: LayerSurface,
+    pub buffers: Option<Vec<Buffer>>,
+}
+
+/// The Wayland globals of the layer-shell backend. `None` when the pipeline
+/// runs headless (B245, `run_headless`): no compositor connection at all.
+#[cfg(target_os = "linux")]
+pub struct WlParts {
+    pub registry_state: RegistryState,
+    pub output_state: OutputState,
+    pub compositor_state: CompositorState,
+    pub layer_shell: LayerShell,
+    pub xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    pub shm: Shm,
+    pub slot_pool: SlotPool,
+    pub qh: QueueHandle<WallpaperState>,
+}
+
 /// Per-output state tracking display geometry, layer surface, and SHM double buffers.
 pub struct Head {
+    /// The head's Wayland objects (layer-shell backend). `None` for a headless
+    /// head (B245: the GNOME and X11 readers name the monitors in a heads file
+    /// and the pipeline only exports their frames to shared memory).
     #[cfg(target_os = "linux")]
-    pub wl_output: wl_output::WlOutput,
+    pub wl: Option<WlHead>,
     pub name: String,
-    #[cfg(target_os = "linux")]
-    pub layer: LayerSurface,
     /// Windows: this monitor's window and pixel buffer (a window-less
     /// `Surface::headless` while the self-test runs).
     #[cfg(windows)]
@@ -806,8 +1307,6 @@ pub struct Head {
     /// a pixel changed and `frame_pending` already stops us drawing into a
     /// buffer the compositor still owns. Two buffers per head was 38 MB of RSS
     /// on the owner's three outputs for no gain.
-    #[cfg(target_os = "linux")]
-    pub buffers: Option<Vec<Buffer>>,
     pub frame_pending: bool,
     pub frame_requested_at: Option<Instant>,
     pub last_drawn_seq: u64,
@@ -982,6 +1481,14 @@ struct StatsCollector {
     /// the budget is stated in (a mean hides the frames that miss).
     win_comp: Vec<f32>,
     all_comp: Vec<f32>,
+    /// B261: the slow-frame lines of this window (named steps), and how many were over.
+    slow_lines: Vec<String>,
+    slow_count: u32,
+    /// B261: exact counts for the window: frames over 33.3 ms of work, and full frames by cause.
+    over33: u32,
+    /// B269: the light fade's frames among them: over 25, over 33.3 ms.
+    fade_over: (u32, u32),
+    full_causes: Vec<(String, u32)>,
 }
 
 /// The `q`-quantile (0..1) of `v` (sorted in place), or 0.
@@ -1029,6 +1536,11 @@ impl StatsCollector {
             total_export: 0,
             win_comp: Vec::new(),
             all_comp: Vec::new(),
+            slow_lines: Vec::new(),
+            slow_count: 0,
+            over33: 0,
+            fade_over: (0, 0),
+            full_causes: Vec::new(),
         }
     }
 
@@ -1045,12 +1557,35 @@ impl StatsCollector {
         self.total_export += bytes;
     }
 
+    /// B261: keep the first dozen slow frames of the window (the count is exact).
+    fn record_slow(&mut self, ms: f64, line: String) {
+        self.slow_count += 1;
+        if ms > 33.34 {
+            self.over33 += 1;
+        }
+        if line.contains("light fade at 0") {
+            self.fade_over.0 += 1;
+            self.fade_over.1 += (ms > 33.34) as u32;
+        }
+        if self.slow_lines.len() < 12 {
+            self.slow_lines.push(line);
+        }
+    }
+
+    fn record_full(&mut self, why: &str) {
+        match self.full_causes.iter_mut().find(|(k, _)| k == why) {
+            Some(e) => e.1 += 1,
+            None => self.full_causes.push((why.to_string(), 1)),
+        }
+    }
+
     fn record_tick(&mut self) {
         self.total_ticks += 1;
     }
 
     /// B84 r2: what one frame's damage cost (rectangles, pixels, worst rectangle).
     fn record_damage(&mut self, rects: u64, area: u64, worst: Duration, worst_rect: render::Rect) {
+        step_info(|| format!("damage {rects} rects {} kpx, worst rect {:.1} ms {}x{} at {},{}", area / 1000, worst.as_secs_f64() * 1e3, worst_rect.width(), worst_rect.height(), worst_rect.x0, worst_rect.y0));
         if worst > self.since_report.comp_max {
             self.since_report.comp_max_rect = worst_rect;
         }
@@ -1142,6 +1677,21 @@ impl StatsCollector {
                 );
             }
 
+            println!("         frames over 33.3 ms of work: {}; over 25 ms: {}", self.over33, self.slow_count);
+            for (k, n) in self.full_causes.drain(..) {
+                println!("         full frames: {n} by {k}");
+            }
+            if self.fade_over.0 > 0 {
+                println!("         light-fade frames over 33.3 ms: {}; over 25 ms: {}", self.fade_over.1, self.fade_over.0);
+                self.fade_over = (0, 0);
+            }
+            self.over33 = 0;
+            if self.slow_count > 0 {
+                for l in self.slow_lines.drain(..) {
+                    println!("           {l}");
+                }
+                self.slow_count = 0;
+            }
             self.last_report = now;
             self.since_export = 0;
             self.last_report_ticks = self.total_ticks;
@@ -1181,22 +1731,64 @@ impl StatsCollector {
     }
 }
 
+/// B269: what a sky pass was computed for (one instant's light).
+struct SkyDue {
+    st: sky::SkyState,
+    pal: sky::Palette,
+    ls: render::light::LightState,
+    tint: [f32; 3],
+    ms: i64,
+    city_glow: sky::glow::CityGlow,
+}
+
+/// B269: a sky pass under way, a step a frame (see `sky_job_step`).
+struct SkyJob {
+    due: SkyDue,
+    size: (usize, usize),
+    stage: SkyStage,
+}
+
+enum SkyStage {
+    Painting(std::thread::JoinHandle<(render::Framebuffer, sky::draw::NightSky)>),
+    Kit(render::Framebuffer),
+    Publish(render::Framebuffer),
+}
+
+/// B269: hand freed heap pages back to the system. A light's sprites are thousands of blocks below the mmap
+/// threshold, baked among others on a thread's own heap: freeing them leaves holes that glibc keeps.
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let _ = std::thread::Builder::new().name("citylive-trim".into()).spawn(|| unsafe {
+            // No `mallinfo2` here: the release packages link against glibc 2.31, which lacks it.
+            let t = Instant::now();
+            libc::malloc_trim(0);
+            println!("heap: trimmed in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        });
+    }
+}
+
+/// B269: the buildings' sprites for another light, baked beside the frames; the old ones stay on until all are there.
+struct KitJob {
+    light: buildkit::Light,
+    stage: KitStage,
+    started: Instant,
+    sprites: usize,
+}
+
+enum KitStage {
+    /// The sprites still to come (the baker stops when this end is dropped).
+    Baking(std::sync::mpsc::Receiver<buildkit::Baked>),
+    /// All are in the cache: which sprite does each lot wear?
+    Plan,
+    Swap(Vec<render::CityObj>),
+}
+
 pub struct WallpaperState {
     pub config: WallpaperConfig,
+    /// The layer-shell backend's Wayland globals; `None` headless (B245).
     #[cfg(target_os = "linux")]
-    pub registry_state: RegistryState,
-    #[cfg(target_os = "linux")]
-    pub output_state: OutputState,
-    #[cfg(target_os = "linux")]
-    pub compositor_state: CompositorState,
-    #[cfg(target_os = "linux")]
-    pub layer_shell: LayerShell,
-    #[cfg(target_os = "linux")]
-    pub xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
-    #[cfg(target_os = "linux")]
-    pub shm: Shm,
-    #[cfg(target_os = "linux")]
-    pub slot_pool: SlotPool,
+    pub wl: Option<WlParts>,
     pub heads: Vec<Head>,
     pub current_union: Option<UnionLayout>,
     /// When the set of outputs last changed, and the fingerprint that changed
@@ -1219,25 +1811,49 @@ pub struct WallpaperState {
     pub wx_book: weather_fx::look::WeatherBook,
     pub wx_last: world::Weather,
     pub wx_fx: Option<weather_fx::Fx>,
+    /// B207 r3: the overlay's flash count last seen (a new strike on the
+    /// tallest roof is told to the feed once).
+    strikes_seen: u32,
     /// B85: the per-column landing y for the rain (from the static layer's depth
     /// plane), recomputed when the city changes and handed to the overlay.
     pub wx_ground: Vec<i32>,
     /// B85 r2: the per-column water surface y for the ring ripples.
     pub wx_water: Vec<i32>,
+    /// B189: 4x4 surface classification and streetlamp screen coordinates.
+    pub wx_surfaces: (Vec<u8>, usize, usize),
+    pub wx_lamps: Vec<(i32, i32)>,
     pub wx_next_tick: Instant,
     pub wx_next_fetch: Instant,
     /// The fetch thread drops the newest snapshot here (B27: 15-minute cadence,
     /// never on the render thread).
     pub wx_shared: std::sync::Arc<std::sync::Mutex<Option<world::Weather>>>,
+    /// B207 r2: the 30-day temperature anomaly (Open-Meteo `past_days`), fetched
+    /// every six hours off the render thread; the thread drops it here.
+    pub recent_next: Instant,
+    pub recent_shared: std::sync::Arc<std::sync::Mutex<Option<Option<f32>>>>,
     /// B96: the location detection. The thread drops its answer in
     /// `loc_shared`; `loc_busy` keeps it to one run at a time.
     pub loc_next: Instant,
     pub loc_shared: std::sync::Arc<std::sync::Mutex<Option<locate::Resolved>>>,
     pub loc_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// B97: the update check (a minute after start, then every six hours; never
-    /// while a full-screen app hides the wallpaper). One run at a time.
-    pub upd_next: Instant,
-    pub upd_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// B242: the gas station price boards. The cached (or bundled) figure for
+    /// the current country is installed at once, off a plain cache read; the
+    /// weekly refresh runs on its own thread and lands in `fuel_shared`, and
+    /// only the render thread installs it (one static-layer rebuild).
+    pub fuel_next: Instant,
+    pub fuel_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub fuel_shared: std::sync::Arc<std::sync::Mutex<Option<fuelprice::Sign>>>,
+    /// The country whose figure is on the boards now, so a move or a first run
+    /// installs the new place's figure without waiting for the refresh.
+    pub fuel_country: Option<String>,
+    /// B211: the real calendar of the city's country and region, and its zone.
+    pub cal: placecal::PlaceCalendar,
+    /// B211: the day the clock-change line was told for, so it is told once.
+    pub dst_told: Option<(i32, u8, u8)>,
+    /// B97/B239: the updater (a check a minute after start, then every six
+    /// hours, never while a full-screen app hides the wallpaper; a verified
+    /// update stops the loop at the next quiet moment to install).
+    pub upd: update::agent::Agent,
     /// B53: the Bills gameday. The tracker, the latest feed reading and what the
     /// city shows now. The fetch thread drops readings into `sports_shared`.
     pub game_tracker: world::GamedayTracker,
@@ -1254,6 +1870,12 @@ pub struct WallpaperState {
     pub spec_last_rain: Option<Instant>,
     pub spec_told: Vec<(u8, i64)>,
     pub spec_sunrise: (i64, f32),
+    /// B212: the day's local sunset hour on the civil clock (dusk shows follow it).
+    pub spec_sunset: Option<f32>,
+    /// B212 stage 2: the road tiles the parade or the marathon has closed, and
+    /// the city's population as of the start of the day (gates the marathon).
+    pub spec_closed: Vec<(i32, i32)>,
+    pub spec_pop: u32,
     pub spec_next: Instant,
     /// B61d: `CITYLIVE_SPEC` / `CITYLIVE_SPEC_T` — events forced on for a bench
     /// run (empty = follow the calendar). Read once at startup.
@@ -1296,6 +1918,19 @@ pub struct WallpaperState {
     pub prev_hash: u64,
     pub frame_seq: u64,
     pub needs_composite: bool,
+    /// B269: the threads that draw a frame's damage.
+    draw_pool: render::par::Pool,
+    /// B269: the rain's landing profiles are older than the city.
+    rain_ground_stale: bool,
+    flush_hold: pacing::FlushHold,
+    rain_ground_gen: (u32, bool),
+    /// B269: a sky being redrawn over several frames.
+    sky_job: Option<SkyJob>,
+    /// B269: the light the buildings' sprites should come to, the job on the way there, and the light they wear.
+    kit_due: Option<buildkit::Light>,
+    kit_job: Option<KitJob>,
+    kit_light: Option<buildkit::Light>,
+    kit_retire: bool,
     /// Process start, for the wall-clock drift of the clouds and the sky.
     pub started_at: Instant,
     /// When the sky was last redrawn just for the cloud drift.
@@ -1308,6 +1943,8 @@ pub struct WallpaperState {
     /// Per-frame scratch (D71): the sim's figure list and its render form,
     /// reused every frame so smooth animation allocates nothing.
     sim_figs: Vec<sim::people::Figure>,
+    /// B280: the people's displacements, eased from frame to frame.
+    glide: sim::glide::Glide,
     /// B77: the week's own vehicles (the bin lorry, the market's vans, the night
     /// bus…), rebuilt each frame into the same buffer.
     sched_vehicles: Vec<sim::traffic::Vehicle>,
@@ -1315,12 +1952,16 @@ pub struct WallpaperState {
     /// the sky band, the next world to found once this one has ended, and the
     /// config values to put back after founding it.
     end_tr: endfx::Tracker,
-    /// B52: what the civic layer has been told.
-    civic_tr: endfx::civic::Tracker,
+    /// B104g: the live layers the sim feeds the scene every tick — the civic
+    /// tracker, the window plan's clock and the settlers' wiring. Shared with
+    /// the spike's dusk bench (`endfx::live`), so the bench measures the
+    /// wallpaper's own work instead of a copy of it that can drift.
+    live_layers: endfx::live::Layers,
     sun_px: Option<(f32, f32)>,
     end_wx_key: u32,
     last_feed_line: String,
     rebirth: Option<sim::ending::Rebirth>,
+    archived_sav: Option<PathBuf>,
     rebirth_restore: Option<(bool, Option<map::Biome>)>,
     figs: Vec<render::people::Figure>,
     /// Did the wildlife layer draw anything last frame? (It is the one layer
@@ -1333,6 +1974,8 @@ pub struct WallpaperState {
     /// the 6 fps tick.
     pub wildlife: Option<wildlife::Wildlife>,
     pub wl_objs: Vec<render::CityObj>,
+    /// B251 stage 4: seconds until the wildlife's threats are re-sampled.
+    wl_threat_t: f32,
     pub wl_next: Instant,
     /// B42: the pixels the last wildlife draw painted; re-composited from the
     /// scene before the next one.
@@ -1355,14 +1998,15 @@ pub struct WallpaperState {
     pub sky_floor: i32,
     /// The water animation phase in old frames (B21 item 3, D71: fractional).
     pub water_frame: f32,
-    /// B101: the load governor (thins water, clouds and far movers when frames
+    /// B101: the load governor (thins water and clouds, never movers, when frames
     /// keep missing their deadline) and the time each thinned class has not
     /// yet been stepped for.
     pub load: load::Governor,
     water_dt: f32,
     cloud_dt: f32,
-    mover_dt: f32,
     pub last_sim_step: Instant,
+    /// B269: the motion clock's time since the last animation step, and what it still owes.
+    motion: pacing::Motion,
     pub last_save_time: Instant,
     /// B37: the settings file's modification time when it was last read, the
     /// parsed settings, and when they were last polled.
@@ -1386,8 +2030,11 @@ pub struct WallpaperState {
     pub tray_display: Option<TrayDisplay>,
     /// When the tray's city display was last refreshed.
     pub last_tray_refresh: Instant,
-    #[cfg(target_os = "linux")]
-    pub qh: QueueHandle<Self>,
+    /// B147: the dispatch the tray's last click marked — the tile and when the
+    /// mark went up. The mark lives for `SPOT_SECS` and then fades.
+    pub spot: Option<(i32, i32, Instant)>,
+    /// B147: the pixels the mark covered last frame (restored before the next).
+    spot_dirty: Vec<render::Rect>,
     /// Windows: nothing is on screen (a full-screen app or game is in front,
     /// the session is locked or asleep): no composite, no animation, no
     /// present - zero work until it is shown again (B95).
@@ -1400,16 +2047,38 @@ pub struct WallpaperState {
     /// Sky sampling (B17 item 1): about once a minute, and only a re-bake when
     /// the tint actually moved.
     last_sky: Instant,
+    /// B207: slow average of (air temperature - climate normal), °C, the "recent
+    /// weather" the phenology engine shifts blossom and leaf dates by. `None`
+    /// until the first live reading.
+    season_anomaly: Option<f32>,
+    /// B207 r2: the fetched 30-day anomaly; wins over `season_anomaly` when present.
+    season_recent: Option<f32>,
     /// B67: the cover and storm the sky was last drawn for.
     sky_cloud: f32,
     sky_storm: f32,
     last_tint: [f32; 3],
+    /// B260: the light-and-weather line last printed (`air_log`), so the log
+    /// says what the picture was lit with without a line a minute.
+    last_air_log: Option<(Instant, String)>,
     last_glow: f32,
-    /// B72: the hour and the population the window plan was last built for.
-    win_hour: f64,
-    win_people: usize,
-    /// B99: the buildkit light bucket the city's sprites were last attached for.
-    kit_bucket: u8,
+    last_city_glow: f32,
+    /// B197: the scene has not had its sky drawn yet (a new scene starts with the
+    /// default day gradient): the tint gate below must not skip the first pass.
+    sky_stale: bool,
+    /// B197: where the place came from, for the self-test report.
+    pub place_source: String,
+    /// B117: where downtown's lit part sits on the sky band, and the lamp stage
+    /// shares: (minute, lot count, band width, centre, spread, shares).
+    glow_geo: Option<((i64, usize, usize), f32, f32, [f32; 3])>,
+    /// B99: the buildkit light the city's sprites were last attached for — the
+    /// bucket and (B104) which wall the low sun is on.
+    kit_bucket: (u8, u8),
+    /// B104: the sun's side and warmth the last sky pass handed the buildings,
+    /// so a sim change mid-twilight re-attaches them *with* the wall light.
+    wall_side: f32,
+    wall_warm: f32,
+    /// B205: the glass flare baked with the city (side, amount).
+    wall_flare: (f32, f32),
     /// B60: the shadow crossfade's clock.
     last_shadow: Instant,
 }
@@ -1417,21 +2086,14 @@ pub struct WallpaperState {
 impl WallpaperState {
     pub fn new(
         config: WallpaperConfig,
-        #[cfg(target_os = "linux")] registry_state: RegistryState,
-        #[cfg(target_os = "linux")] output_state: OutputState,
-        #[cfg(target_os = "linux")] compositor_state: CompositorState,
-        #[cfg(target_os = "linux")] layer_shell: LayerShell,
-        #[cfg(target_os = "linux")] xdg_output_manager: Option<
-            zxdg_output_manager_v1::ZxdgOutputManagerV1,
-        >,
-        #[cfg(target_os = "linux")] shm: Shm,
-        #[cfg(target_os = "linux")] qh: QueueHandle<Self>,
+        #[cfg(target_os = "linux")] wl: Option<WlParts>,
     ) -> Self {
-        #[cfg(target_os = "linux")]
-        let slot_pool =
-            SlotPool::new(1920 * 1080 * 4 * 4, &shm).expect("Failed to create SHM slot pool");
 
         let stats_enabled = config.stats;
+        STEPS_ON.store(stats_enabled, Ordering::Relaxed);
+        if stats_enabled {
+            render::steps::set_sink(step_note);
+        }
         let scene_cfg = SceneConfig {
             width: 960,
             height: 540,
@@ -1456,19 +2118,7 @@ impl WallpaperState {
         Self {
             config,
             #[cfg(target_os = "linux")]
-            registry_state,
-            #[cfg(target_os = "linux")]
-            output_state,
-            #[cfg(target_os = "linux")]
-            compositor_state,
-            #[cfg(target_os = "linux")]
-            layer_shell,
-            #[cfg(target_os = "linux")]
-            xdg_output_manager,
-            #[cfg(target_os = "linux")]
-            shm,
-            #[cfg(target_os = "linux")]
-            slot_pool,
+            wl,
             heads: Vec::new(),
             current_union: None,
             layout_settle: None,
@@ -1482,21 +2132,34 @@ impl WallpaperState {
             wx_book: weather_fx::look::WeatherBook::default(),
             wx_last: weather_fx::look::preset("clear").unwrap_or_default(),
             wx_fx: None,
+            strikes_seen: 0,
             wx_ground: Vec::new(),
             wx_water: Vec::new(),
+            wx_surfaces: (Vec::new(), 0, 0),
+            wx_lamps: Vec::new(),
             wx_next_tick: Instant::now(),
             wx_next_fetch: Instant::now() + Duration::from_secs(20),
             wx_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            recent_next: Instant::now() + Duration::from_secs(30),
+            recent_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
             loc_next: Instant::now() + Duration::from_secs(3),
             loc_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
             loc_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            upd_next: Instant::now() + Duration::from_secs(60),
-            upd_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fuel_next: Instant::now(),
+            fuel_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fuel_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            fuel_country: None,
+            cal: placecal::PlaceCalendar::default(),
+            dst_told: None,
+            upd: update::agent::Agent::new(),
             game_tracker: world::GamedayTracker::new(),
             spec_sky: None,
             spec_last_rain: None,
             spec_told: Vec::new(),
             spec_sunrise: (i64::MIN, 6.0),
+            spec_sunset: None,
+            spec_closed: Vec::new(),
+            spec_pop: 0,
             spec_next: Instant::now(),
             spec_forced: std::env::var("CITYLIVE_SPEC").ok().map(|v| {
                 v.split(',')
@@ -1527,18 +2190,29 @@ impl WallpaperState {
             prev_hash: 0,
             frame_seq: 1,
             needs_composite: true,
+            rain_ground_stale: false,
+            flush_hold: Default::default(),
+            rain_ground_gen: (0, false),
+            draw_pool: render::par::Pool::new(render::par::Pool::default_threads()),
+            sky_job: None,
+            kit_due: None,
+            kit_job: None,
+            kit_light: None,
+            kit_retire: false,
             started_at: Instant::now(),
             last_sky_drift: Instant::now(),
             last_anim: Instant::now(),
             anim_quiet: 0,
             sim_figs: Vec::new(),
+            glide: Default::default(),
             sched_vehicles: Vec::new(),
             end_tr: endfx::Tracker::default(),
-            civic_tr: endfx::civic::Tracker::default(),
+            live_layers: endfx::live::Layers::new(),
             sun_px: None,
             end_wx_key: 0,
             last_feed_line: String::new(),
             rebirth: None,
+            archived_sav: None,
             rebirth_restore: None,
             figs: Vec::new(),
             wl_live: false,
@@ -1546,6 +2220,7 @@ impl WallpaperState {
             settlers_live: false,
             wildlife: None,
             wl_objs: Vec::new(),
+            wl_threat_t: 0.0,
             wl_next: Instant::now(),
             wl_dirty: Vec::new(),
             wx_dirty: Vec::new(),
@@ -1557,11 +2232,14 @@ impl WallpaperState {
             live_sky_state: None,
             sky_floor: 0,
             water_frame: 0.0,
-            load: load::Governor::default(),
+            load: match std::env::var("CITYLIVE_LOAD_PIN").ok().and_then(|v| v.parse::<u8>().ok()) {
+                Some(l) => load::Governor::pinned_at(l),
+                None => load::Governor::default(),
+            },
             water_dt: 0.0,
             cloud_dt: 0.0,
-            mover_dt: 0.0,
             last_sim_step: now,
+            motion: pacing::Motion::default(),
             last_save_time: now,
             settings_mtime: None,
             settings: config::Config::default(),
@@ -1574,8 +2252,8 @@ impl WallpaperState {
             tray_rx,
             tray_display,
             last_tray_refresh: Instant::now() - Duration::from_secs(60),
-            #[cfg(target_os = "linux")]
-            qh,
+            spot: None,
+            spot_dirty: Vec::new(),
             hidden: false,
             stats_collector: StatsCollector::new(stats_enabled),
             timing: Timing {
@@ -1586,38 +2264,59 @@ impl WallpaperState {
                 ..Timing::default()
             },
             last_sky: Instant::now() - Duration::from_secs(3600),
+            season_anomaly: None,
+            season_recent: None,
             sky_cloud: 0.0,
             sky_storm: 0.0,
             last_shadow: Instant::now(),
             last_tint: [1.0, 1.0, 1.0],
+            last_air_log: None,
             last_glow: 0.0,
-            win_hour: -99.0,
-            win_people: usize::MAX,
-            kit_bucket: u8::MAX,
+            last_city_glow: 0.0,
+            sky_stale: true,
+            place_source: "config/default".into(),
+            glow_geo: None,
+            kit_bucket: (u8::MAX, u8::MAX),
+            wall_side: 0.0,
+            wall_warm: 0.0,
+            wall_flare: (0.0, 0.0),
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn create_head_for_output(&mut self, output: wl_output::WlOutput) {
-        if self.heads.iter().any(|h| h.wl_output == output) {
+        if self
+            .heads
+            .iter()
+            .any(|h| h.wl.as_ref().is_some_and(|w| w.wl_output == output))
+        {
             return;
         }
+        let Some(wl) = self.wl.as_ref() else { return };
         // B17 item 3: a streaming/headless output gets no layer surface at all.
-        let known = self
+        let known = wl
             .output_state
             .info(&output)
             .and_then(|i| i.name)
             .unwrap_or_default();
+        let any_real = wl.output_state.outputs().any(|o| {
+            wl.output_state
+                .info(&o)
+                .and_then(|i| i.name)
+                .map(|n| !n.is_empty() && !layout::is_virtual(&n))
+                .unwrap_or(false)
+        });
         if !known.is_empty()
             && !layout::included(&known, &self.config.include_outputs, &self.config.ignore_outputs)
+            && (any_real || self.config.ignore_outputs.iter().any(|n| n == &known))
         {
             println!("ignoring output '{known}' (virtual/headless)");
             return;
         }
 
-        let surface = self.compositor_state.create_surface(&self.qh);
-        let layer = self.layer_shell.create_layer_surface(
-            &self.qh,
+        let surface = wl.compositor_state.create_surface(&wl.qh);
+        let layer = wl.layer_shell.create_layer_surface(
+            &wl.qh,
             surface,
             self.config.layer,
             Some("citylive-iso"),
@@ -1628,52 +2327,81 @@ impl WallpaperState {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(0, 0);
 
-        if let Ok(region) = Region::new(&self.compositor_state) {
+        if let Ok(region) = Region::new(&wl.compositor_state) {
             layer.wl_surface().set_input_region(Some(region.wl_region()));
         }
 
         layer.commit();
 
-        if let Some(mgr) = &self.xdg_output_manager {
-            mgr.get_xdg_output(&output, &self.qh, output.clone());
+        if let Some(mgr) = &wl.xdg_output_manager {
+            mgr.get_xdg_output(&output, &wl.qh, output.clone());
         }
 
-        let name = self
-            .output_state
-            .info(&output)
-            .and_then(|i| i.name)
+        let info = wl.output_state.info(&output);
+        let name = info
+            .as_ref()
+            .and_then(|i| i.name.clone())
             .unwrap_or_else(|| "unknown".to_string());
-        let scale_factor = self
-            .output_state
-            .info(&output)
-            .map(|i| i.scale_factor.max(1))
-            .unwrap_or(1);
-        let logical_pos = self
-            .output_state
-            .info(&output)
+        let scale_factor = info.as_ref().map(|i| i.scale_factor.max(1)).unwrap_or(1);
+        let logical_pos = info
+            .as_ref()
             .and_then(|i| i.logical_position)
-            .or_else(|| self.output_state.info(&output).map(|i| i.location))
+            .or_else(|| info.as_ref().map(|i| i.location))
             .unwrap_or((0, 0));
-        let logical_size = self
-            .output_state
-            .info(&output)
+        let logical_size = info
+            .as_ref()
             .and_then(|i| i.logical_size)
             .map(|s| (s.0 as u32, s.1 as u32))
             .unwrap_or((0, 0));
 
         self.heads.push(Head {
-            wl_output: output,
+            wl: Some(WlHead {
+                wl_output: output,
+                layer,
+                buffers: None,
+            }),
             name,
-            layer,
             logical_pos,
             logical_size,
             scale_factor,
             configured: false,
-            buffers: None,
             frame_pending: false,
             frame_requested_at: None,
             last_drawn_seq: 0,
         });
+    }
+
+    /// B245: replace the heads with the ones a reader named (headless: no
+    /// surfaces, every head configured at once). Unchanged heads keep their
+    /// state; the geometry check runs only when something moved.
+    #[cfg(target_os = "linux")]
+    pub fn set_headless_heads(&mut self, specs: &[headless::HeadSpec]) {
+        let specs = &headless::live(specs, &self.config.include_outputs, &self.config.ignore_outputs);
+        let same = self.heads.len() == specs.len()
+            && self.heads.iter().zip(specs.iter()).all(|(h, s)| {
+                h.name == s.name
+                    && h.logical_pos == (s.x, s.y)
+                    && h.logical_size == (s.w, s.h)
+                    && h.scale_factor == s.scale as i32
+            });
+        if same {
+            return;
+        }
+        self.heads = headless::live(specs, &self.config.include_outputs, &self.config.ignore_outputs)
+            .into_iter()
+            .map(|s| Head {
+                wl: None,
+                name: s.name.clone(),
+                logical_pos: (s.x, s.y),
+                logical_size: (s.w, s.h),
+                scale_factor: s.scale.max(1) as i32,
+                configured: true,
+                frame_pending: false,
+                frame_requested_at: None,
+                last_drawn_seq: 0,
+            })
+            .collect();
+        self.check_geometry_change();
     }
 
     /// Repaint every head from the scene (Windows: after the heads were rebuilt
@@ -1725,6 +2453,39 @@ impl WallpaperState {
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
+    /// D174/B190: decide the view zoom for the world about to be built. Only
+    /// the product view zooms; a rebirth always takes the new view; otherwise
+    /// the newer of the two saves (old-view size vs 90 %-view size) wins.
+    fn choose_view_zoom(&mut self, specs: &[layout::OutputSpec]) {
+        map::iso_consts::set_view_zoom(None);
+        if !map::iso_consts::view_zoomed() || self.rebirth.is_some() {
+            return;
+        }
+        let world_at = |zoom: bool| -> Option<(i32, i32)> {
+            map::iso_consts::set_view_zoom(Some(zoom));
+            let l = layout::layout(
+                specs,
+                &self.config.include_outputs,
+                &self.config.ignore_outputs,
+                self.config.scale_override,
+            )?;
+            // The save is keyed by the world `setup_scene_and_sim` builds.
+            let vp = map::world_for_viewport(l.fb_w as i32, l.fb_h as i32);
+            Some((vp.w, vp.h))
+        };
+        let (old_w, new_w) = (world_at(false), world_at(true));
+        map::iso_consts::set_view_zoom(None);
+        let (Some(old_w), Some(new_w)) = (old_w, new_w) else { return };
+        if !keep_old_view(&self.config.save_path, old_w, new_w) {
+            return;
+        }
+        println!(
+            "view: the saved world is {}x{} (the old view); keeping 100 % until it ends (a new world is {}x{} at 90 %)",
+            old_w.0, old_w.1, new_w.0, new_w.1
+        );
+        map::iso_consts::set_view_zoom(Some(false));
+    }
+
     fn apply_layout(&mut self) {
         let configured_count = self
             .heads
@@ -1747,6 +2508,10 @@ impl WallpaperState {
                 size: h.logical_size,
             })
             .collect();
+        // D174/B190: the 90 % view, unless the city on disk was built for the
+        // old view (its map size is fixed by the save): that world keeps the
+        // old view until it ends, and the next one is founded at 90 %.
+        self.choose_view_zoom(&specs);
         let Some(l) = layout::layout(
             &specs,
             &self.config.include_outputs,
@@ -1799,22 +2564,25 @@ impl WallpaperState {
         }
 
         #[cfg(target_os = "linux")]
+        let Some(wl) = self.wl.as_mut() else { return };
+        #[cfg(target_os = "linux")]
         for head in &mut self.heads {
             if !head.configured || head.logical_size.0 == 0 || head.logical_size.1 == 0 {
                 continue;
             }
+            let Some(wh) = head.wl.as_mut() else { continue };
             let px_w = head.logical_size.0 * head.scale_factor as u32;
             let px_h = head.logical_size.1 * head.scale_factor as u32;
             let stride = px_w as i32 * 4;
 
-            let needs_alloc = match &head.buffers {
+            let needs_alloc = match &wh.buffers {
                 Some(b) => b.is_empty() || b[0].stride() != stride || b[0].height() != px_h as i32,
                 None => true,
             };
 
             if needs_alloc {
-                head.buffers = None;
-                let b0 = match self.slot_pool.create_buffer(
+                wh.buffers = None;
+                let b0 = match wl.slot_pool.create_buffer(
                     px_w as i32,
                     px_h as i32,
                     stride,
@@ -1830,10 +2598,57 @@ impl WallpaperState {
                     }
                 };
 
-                head.buffers = Some(vec![b0]);
-                head.layer.wl_surface().set_buffer_scale(head.scale_factor);
+                wh.buffers = Some(vec![b0]);
+                wh.layer.wl_surface().set_buffer_scale(head.scale_factor);
                 head.last_drawn_seq = 0;
             }
+        }
+    }
+
+    /// B260: one log line with what the picture is lit with: the weather the
+    /// wallpaper got (WMO code, cover, visibility, temperature), what the land
+    /// made of it (D68), the look the ground reads (fog, dust, cloud, rain),
+    /// the sun's height, the ambient light and the air the distance fades to.
+    /// Printed when the rounded values change, and at most every 10 minutes
+    /// otherwise, so a "why is it dark" can be answered from the log alone.
+    fn air_log(&mut self, st: &sky::SkyState, pal: &sky::palette::Palette, lit: &[f32; 3]) {
+        let raw = &self.wx_last;
+        let land = self.wx_book_translated();
+        let wx = self.scene.weather();
+        let air = sky::backdrop::ground_air(pal);
+        let vis = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{:.0}m", v));
+        let line = format!(
+            "light: wx code {} cloud {:.0}% vis {} {:.0}F -> land code {} cloud {:.0}% vis {} | look fog {:.2} dust {:.2} cloud {:.2} rain {:.2} | sun {:.1} deg | ambient {:.2},{:.2},{:.2} lit {:.2},{:.2},{:.2} | air #{:06x}",
+            raw.code,
+            raw.cloud,
+            vis(raw.visibility),
+            raw.temp,
+            land.code,
+            land.cloud,
+            vis(land.visibility),
+            wx.fog,
+            wx.dust,
+            wx.cloud,
+            wx.rain,
+            st.sun_alt,
+            pal.ambient_tint[0],
+            pal.ambient_tint[1],
+            pal.ambient_tint[2],
+            lit[0],
+            lit[1],
+            lit[2],
+            air & 0x00FF_FFFF,
+        );
+        // The values without the light (it moves every minute): print when the
+        // weather's look changes, or every 10 minutes.
+        let key = |l: &str| l.split(" | sun").next().unwrap_or("").to_string();
+        let due = match &self.last_air_log {
+            None => true,
+            Some((t, prev)) => key(prev) != key(&line) || t.elapsed() >= Duration::from_secs(600),
+        };
+        if due {
+            println!("{line}");
+            self.last_air_log = Some((Instant::now(), line));
         }
     }
 
@@ -1885,6 +2700,8 @@ impl WallpaperState {
         if let Some(sim) = &self.sim {
             endfx::weather(&mut look, sim);
         }
+        // B207: how long the pack has lain (the snowmen go up the day after).
+        self.scene.set_snow_age(self.wx_book.snow_age_h);
         let changed = self.scene.set_weather(look);
         // B67: the look arrives eased, so the clouds follow it every tick (a few
         // table lookups) instead of waiting for a bucket to turn over.
@@ -1911,7 +2728,13 @@ impl WallpaperState {
             // B67: dt 0 here. The overlay is eased and stepped by the frame loop
             // (`animate`); this 1 Hz call only has to make sure it exists and
             // has seen the latest snapshot.
-            Some(fx) => fx.update(0.0, &wx),
+            Some(fx) => {
+                fx.update(0.0, &wx);
+                // B207: a ground stroke goes to the tallest structure now and then.
+                if look.storm > 0.5 {
+                    fx.set_tall_target(self.scene.tallest_target());
+                }
+            }
             None => {
                 self.wx_fx = Some(weather_fx::look::overlay(
                     self.config.seed,
@@ -1925,6 +2748,12 @@ impl WallpaperState {
                     if !self.wx_water.is_empty() {
                         fx.set_water(Some(self.wx_water.clone()));
                     }
+                    if !self.wx_surfaces.0.is_empty() {
+                        fx.set_surfaces(Some(self.wx_surfaces.clone()));
+                    }
+                    if !self.wx_lamps.is_empty() {
+                        fx.set_lamps(&self.wx_lamps);
+                    }
                     fx.update(dt, &wx);
                 }
             }
@@ -1934,7 +2763,12 @@ impl WallpaperState {
 
     /// The last weather snapshot in this world's idiom (D68).
     fn wx_book_translated(&self) -> world::Weather {
-        weather_fx::look::for_biome(self.scene.biome(), &self.wx_last)
+        let w = weather_fx::look::for_biome(self.scene.biome(), &self.wx_last);
+        // B243 round 2: the megacity's rain and mist.
+        match &self.sim {
+            Some(s) if s.theme.is_themed() => weather_fx::look::for_theme(s.theme, &w, s.seed, (s.time / 3600.0).floor() as i64),
+            _ => w,
+        }
     }
 
     /// Is an overlay worth drawing this frame? Clear weather costs nothing.
@@ -1973,6 +2807,8 @@ impl WallpaperState {
     fn body_of(&self, v: &sim::traffic::Vehicle) -> render::traffic::Body {
         use sim::traffic::VehicleKind;
         let ((x, y), dir) = v.pose();
+        // B150: a unit parked on its scene is drawn angled to shield it.
+        let dir = self.sim.as_ref().map(|s| s.draw_heading(v)).unwrap_or(dir);
         let kind = match v.kind {
             VehicleKind::Cart => render::traffic::Kind::Cart,
             VehicleKind::Car => render::traffic::Kind::Car,
@@ -1989,13 +2825,31 @@ impl WallpaperState {
             y,
             dir: (dir.0, dir.1),
             kind,
-            variant: (v.started as u64 % 8) as u8,
+            variant: if v.started < 0.0 || v.style == sim::traffic::style::POLICE { v.variant } else { (v.started as u64 % 8) as u8 },
             style: render::traffic::Style::from_u8(v.style),
             lights: self.scene.glow() < 0.5 || v.kind == VehicleKind::Emergency,
-            blink: v.blink,
+            // B150: a unit driving home has its beacons off (negative blink).
+            blink: if v.em.dark && v.kind == VehicleKind::Emergency { -1.0 - v.blink } else { v.blink },
             lift: 0.0,
             brake: v.braking && self.scene.glow() > 0.2,
             signal: v.signal,
+            wreck: if v.wreck { ((v.started.to_bits() >> 8) as u32) | 1 } else { 0 },
+            // B210: the wheels turn by the road covered; the nose dips under
+            // braking, the tail squats pulling away, a bus kneels at its stop.
+            motion: render::traffic::Motion {
+                travelled: v.travelled,
+                vel: v.vel,
+                pitch: if v.wreck {
+                    0
+                } else if v.braking && v.vel > 0.05 {
+                    1
+                } else if !v.braking && v.vel > 0.02 && v.vel < v.kind.speed() * v.pace * 0.4 {
+                    -1
+                } else {
+                    0
+                },
+                kneel: self.sim.as_ref().is_some_and(|s| s.bus_kneels(v)),
+            },
         }
     }
 
@@ -2053,7 +2907,7 @@ impl WallpaperState {
         let Some(s) = &self.sim else {
             return Vec::new();
         };
-        let hod = (s.time / 3600.0).rem_euclid(24.0);
+        let hod = s.hod();
         let night = !(6.5..19.0).contains(&hod) || self.scene.glow() < 0.5;
         transitview::bodies(s, night)
     }
@@ -2319,7 +3173,8 @@ impl WallpaperState {
                     }
                 }
             }
-            bytes += self.shm_writers[i].1.publish_with(
+            bytes += self.shm_writers[i].1.publish_on(
+                Some(&self.draw_pool),
                 seq,
                 src,
                 layout.fb_w,
@@ -2329,7 +3184,11 @@ impl WallpaperState {
                 &head_overlay,
                 overlay,
             );
-            written += 1;        }
+            if shm_verify_on() {
+                shm_verify(&head.name, &self.shm_writers[i].1, src, layout.fb_w, &crop, self.wx_fx.as_ref());
+            }
+            written += 1;
+        }
         self.last_export_heads = written;
         self.last_export_bytes = bytes;
         self.stats_collector.record_export(bytes as u64);
@@ -2353,6 +3212,14 @@ impl WallpaperState {
     /// tint is only re-baked when it actually moved, so a minute of idle frames
     /// costs a handful of trigs and nothing else.
     fn refresh_sky(&mut self, force: bool) {
+        if let Some(job) = self.sky_job.take() {
+            return self.sky_job_step(job);
+        }
+        // B261 (measuring only): CITYLIVE_SKY_FORCE_S=n redraws the whole sky every n seconds, as
+        // the real light does every 25-50 s in the evening.
+        static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("CITYLIVE_SKY_FORCE_S").ok().and_then(|v| v.parse().ok()));
+        let force = force || every.is_some_and(|n| self.last_sky.elapsed() >= Duration::from_secs(n));
         if !force && self.last_sky.elapsed() < Duration::from_secs(55) {
             return;
         }
@@ -2361,24 +3228,62 @@ impl WallpaperState {
         // `set_season` dedupes on coarse buckets, so this is a no-op until the
         // season has moved far enough to be worth a re-rasterise.
         {
+            if self.cal.region.is_empty() {
+                self.cal = placecal::PlaceCalendar::resolve(&self.settings.holiday_region, self.config.lat, self.config.lon);
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            // B211: the city's own civil date (its zone), not UTC and not the PC's.
             let date = self
                 .config
                 .date_override
                 .as_deref()
                 .and_then(world::season::parse_date)
                 .unwrap_or_else(|| {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    world::season::date_from_ms(now_ms)
+                    self.cal.local(now_ms).map(|l| l.date).unwrap_or_else(|| world::season::date_from_ms(now_ms))
                 });
-            let sl = world::SeasonLook::at(&date, self.config.lat);
+            // B211: the real calendar's verdict on the day, and the clock change.
+            let rules = self.cal.rules(self.config.lat, &date);
+            if self.config.date_override.is_none() {
+                if let (Some(z), Some(sim)) = (self.cal.zone.as_deref(), self.sim.as_mut()) {
+                    if let Some(line) = world::civil::chronicle_line(z, now_ms) {
+                        let key = (date.year, date.month, date.day);
+                        if self.dst_told != Some(key) {
+                            self.dst_told = Some(key);
+                            sim.note_city_line(&line);
+                        }
+                    }
+                }
+            }
+            // B207: blossom and leaf dates come from the place's climate, nudged
+            // by how warm it has been lately (live weather only: a preset's
+            // temperature or a --date override says nothing about the year).
+            let live = self.config.date_override.is_none()
+                && self.config.weather.as_deref().map_or(true, |w| w == "live");
+            if live && self.wx_last.temp != 0.0 {
+                let c = (self.wx_last.temp - 32.0) / 1.8;
+                let normal = world::phenology::Climate::at(self.config.lat, self.config.lon)
+                    .temp(world::phenology::doy_of(&date));
+                let a = (c - normal).clamp(-12.0, 12.0);
+                self.season_anomaly = Some(match self.season_anomaly {
+                    None => a * 0.25,
+                    Some(prev) => prev + (a - prev) * (1.0 / (3.0 * 1440.0)),
+                });
+            }
+            let sl = world::SeasonLook::at_place(
+                &date,
+                self.config.lat,
+                self.config.lon,
+                if live { self.season_recent.or(self.season_anomaly).unwrap_or(0.0) } else { 0.0 },
+            );
             // B77/D84: the schools need the real date for their terms (a
             // Saturday and a Tuesday are different weeks, an August morning is
             // a holiday).
             if let Some(s) = &mut self.sim {
                 s.set_calendar_date(date.year, date.month, date.day);
+                s.set_day_rules(Some(rules));
                 // B79: the beach follows the calendar, not only the air.
                 s.set_sea_season((1.0 - sl.bareness).clamp(0.0, 1.0));
             }
@@ -2392,6 +3297,11 @@ impl WallpaperState {
                 field_stage: sl.field_stage,
                 green: sl.green,
                 turn: sl.turn,
+                blossom_early: sl.blossom_early,
+                blossom_late: sl.blossom_late,
+                autumn_late: sl.autumn_late,
+                bareness_late: sl.bareness_late,
+                petals: sl.petals,
             };
             // D68: the real date, expressed in this world's land — a jungle in
             // November is green, a tundra is already deep in snow and bare wood.
@@ -2403,10 +3313,16 @@ impl WallpaperState {
                     map::Biome::Temperate | map::Biome::Tundra | map::Biome::Alpine | map::Biome::Highlands | map::Biome::Steppe
                 );
                 w.set_farm(look.field_stage, cold && look.field_stage <= 0.06);
+                // B214: the species, their numbers and their season follow the
+                // user's place and the real month (deduped inside: a no-op
+                // until the place or the month changes).
+                w.set_region(self.config.lat, self.config.lon, (date.month as u32).saturating_sub(1));
             }
+            let t_se = Instant::now();
             if self.scene.set_season(look) {
                 self.needs_composite = true;
             }
+            step_note("rs.set_season", t_se.elapsed());
         }
         let ms = sky::clock_ms(
             self.config.time_override.as_deref(),
@@ -2417,20 +3333,22 @@ impl WallpaperState {
         // rain or snow). The book carries it into the ground's look.
         {
             let hour = sky::local_hour(ms, self.config.lon);
-            let f = self.wx_last.flags();
-            let wet = f.rain || f.drizzle || f.snow || f.thunder;
-            let frost = if (4.0..9.0).contains(&hour) && self.wx_last.temp <= 34.0 && !wet {
-                (1.0 - (hour - 4.0) / 6.0).clamp(0.3, 1.0)
-            } else {
-                0.0
-            };
+            let (frost, dew) = weather_fx::look::dawn_marks(hour, &self.wx_last);
             self.wx_book.set_frost(frost);
+            self.wx_book.set_dew(dew);
         }
         let mut st = sky::state(ms, self.config.lat, self.config.lon);
         // B57: the *real* cloud cover drives the sky, not the fair-weather
         // default `sky::state` carries (this is what the owner saw as "there are
         // almost none anytime I look": the palette was always told 15 %).
         st.cloud = self.scene.weather().cloud.clamp(0.0, 1.0);
+        // B104: the weather's own air joins the sky — a sky that is raining is
+        // closed and grey, and the air *after* rain is cleaner and its colour
+        // reaches further (`drought` 0 = it has just stopped).
+        st.rain = self.scene.weather().rain.clamp(0.0, 1.0);
+        st.dry = self.scene.weather().drought.clamp(0.0, 1.0);
+        // B205: fog gates the crepuscular rays.
+        st.fog = self.scene.weather().fog.clamp(0.0, 1.0);
         let pal = sky::palette::palette(&st);
         self.sun_px = if st.sun_alt > -0.833 && self.scene.sky_height() > 0 {
             Some(sky::draw::screen_pos_at(
@@ -2453,6 +3371,7 @@ impl WallpaperState {
         let t_skyline = Instant::now();
         self.sky_floor = sky::live::skyline(&self.scene, self.scene.sky_height() as i32);
         stall("skyline", t_skyline);
+        step_note("rs.skyline", t_skyline.elapsed());
         // B27/D66: the weather folds into the light — overcast dims it, snow
         // lifts it, and a desert sandstorm warms and dims it. The bare hour tint
         // is kept, so a weather change can be re-applied without the sky pass.
@@ -2476,34 +3395,163 @@ impl WallpaperState {
         // B58b item 7: which windows are lit depends on the hour, not only on
         // how dark the sky is.
         ls.hour = sky::local_hour(ms, self.config.lon);
+        self.air_log(&st, &pal, &lit);
+        let city_glow = self.city_glow(&st);
+        let redraw = force
+            || self.sky_stale
+            || !(0..3).all(|i| (tint[i] - self.last_tint[i]).abs() < 0.004)
+            || (pal.window_glow - self.last_glow).abs() >= 0.04
+            || (city_glow.strength - self.last_city_glow).abs() >= 0.02;
+        let due = SkyDue { st, pal, ls, tint, ms, city_glow };
+        if redraw && self.scene.async_shadow() && !self.sky_stale && self.scene.sky_height() > 0 && !render::b261_off("skyjob") {
+            // B269: the painting is 30-50 ms on the desktop and reads nothing the frame loop changes:
+            // it runs beside the next frames. Nothing on screen moves until it is done, so the light
+            // and the band still change together.
+            match self.start_sky_job(due) {
+                Ok(job) => {
+                    self.sky_job = Some(job);
+                    self.needs_composite = true;
+                    return;
+                }
+                Err(due) => return self.sky_whole(&due),
+            }
+        }
+        if redraw {
+            return self.sky_whole(&due);
+        }
+        self.sky_light(&due);
+    }
+
+    /// The whole sky pass in this frame: the start of a world, and the tools' way.
+    fn sky_whole(&mut self, due: &SkyDue) {
+        self.sky_light(due);
+        self.sky_kit(due, false);
+        if self.scene.sky_height() == 0 {
+            return;
+        }
+        let mut fb = render::Framebuffer::new(self.scene.width(), self.scene.sky_height());
+        let lp = sky::draw::light_pollution_for(&due.st, self.sim.as_ref().map(|s| s.population()));
+        let wind = (self.started_at.elapsed().as_secs_f32() * 0.9) as i32;
+        let t_dw = Instant::now();
+        sky::draw::draw_with_glow(&due.st, &due.pal, &mut fb, self.config.seed, self.scene.sky_height() as i32, wind, self.scene.horizon(), &mut self.night, lp, &due.city_glow);
+        stall("draw_sky", t_dw);
+        step_note("rs.draw_sky", t_dw.elapsed());
+        render::biome::dust_sky(&mut fb, self.scene.weather().dust);
+        self.sky_publish(due, fb);
+    }
+
+    /// B269: paint the band for `due` on a thread of its own (one every 25-50 s in the evening).
+    fn start_sky_job(&mut self, due: SkyDue) -> Result<SkyJob, SkyDue> {
+        let (w, h) = (self.scene.width(), self.scene.sky_height());
+        let (seed, horizon) = (self.config.seed, self.scene.horizon());
+        // Clouds drift with the wind: the offset is wall-clock based, so a
+        // redraw never jumps back (H20 review).
+        let wind = (self.started_at.elapsed().as_secs_f32() * 0.9) as i32;
+        // B45: the city's own glow (residents → era-scale ramp, dimmed in the
+        // small hours; an empty world is a dark site) washes the faint stars
+        // and the Milky Way band out as the city grows.
+        let lp = sky::draw::light_pollution_for(&due.st, self.sim.as_ref().map(|s| s.population()));
+        // D66: a sandstorm washes the sky the same way it washes the ground.
+        let dust = self.scene.weather().dust;
+        // The meteors read the night field every frame, so the painter has its own copy.
+        let mut night = self.night.clone();
+        let (st, pal, glow) = (due.st, due.pal, due.city_glow);
+        let spawned = std::thread::Builder::new().name("citylive-sky".into()).spawn(move || {
+            let mut fb = render::Framebuffer::new(w, h);
+            sky::draw::draw_with_glow(&st, &pal, &mut fb, seed, h as i32, wind, horizon, &mut night, lp, &glow);
+            render::biome::dust_sky(&mut fb, dust);
+            (fb, night)
+        });
+        match spawned {
+            Ok(painter) => Ok(SkyJob { due, size: (w, h), stage: SkyStage::Painting(painter) }),
+            Err(_) => Err(due),
+        }
+    }
+
+    /// B269: one step of the sky under way, one a frame: wait for the painting; the light; the
+    /// building sprites if the light crossed into another bucket; then the band itself.
+    fn sky_job_step(&mut self, job: SkyJob) {
+        let SkyJob { due, size, stage } = job;
+        if self.sky_stale || size != (self.scene.width(), self.scene.sky_height()) {
+            // Another world: its own pass is due now.
+            self.last_sky = Instant::now() - Duration::from_secs(120);
+            return;
+        }
+        let stage = match stage {
+            SkyStage::Painting(p) if !p.is_finished() => SkyStage::Painting(p),
+            SkyStage::Painting(p) => match p.join() {
+                Ok((fb, night)) => {
+                    self.night = night;
+                    // `set_sky` re-grades the new band, so the light's own re-grades of the old
+                    // one (10-15 ms each) have nothing to add.
+                    self.scene.hold_regrade();
+                    self.sky_light(&due);
+                    SkyStage::Kit(fb)
+                }
+                Err(_) => return self.sky_whole(&due),
+            },
+            SkyStage::Kit(fb) => {
+                if self.sky_kit(&due, true) {
+                    SkyStage::Publish(fb)
+                } else {
+                    return self.sky_publish(&due, fb);
+                }
+            }
+            SkyStage::Publish(fb) => return self.sky_publish(&due, fb),
+        };
+        self.sky_job = Some(SkyJob { due, size, stage });
+        self.needs_composite = true; // (keep stepping on a still picture)
+    }
+
+    /// The light of `due`, and everything that reads it.
+    fn sky_light(&mut self, due: &SkyDue) {
+        let SkyDue { st, pal, ls, ms, city_glow, .. } = due;
+        let (ls, ms) = (*ls, *ms);
+        let wx = self.scene.weather();
         let t_ls = Instant::now();
         self.scene.set_light_state(ls);
         stall("set_light_state", t_ls);
+        step_note("rs.set_light_state", t_ls.elapsed());
+        let t_pw = Instant::now();
         // B72 (D78): the windows follow the people — recompute the plan when the
         // hour has moved a minute (or the city's population changed) and hand it
         // over: the scene repaints only the panes that actually switch.
         self.push_window_plan(ls.hour as f64);
+        step_note("rs.window_plan", t_pw.elapsed());
         // B62: the same sky, as the spectacle schedules want it.
         {
             if wx.rain > 0.08 || wx.snow > 0.08 {
                 self.spec_last_rain = Some(Instant::now());
             }
             let since = self.spec_last_rain.map_or(9999.0, |t| t.elapsed().as_secs_f32() / 60.0);
-            let local = ms as f64 / 1000.0 + self.config.lon / 15.0 * 3600.0;
+            // B212: the calendar's day and hour are the place's civil clock
+            // (B211 zone with daylight saving), so midnight is the town's
+            // midnight; the solar hour only when no zone is known.
+            let (spec_day, spec_hour) = match self.cal.local(ms) {
+                Some(l) => (
+                    world::model::days_from_civil(l.date.year, i32::from(l.date.month), i32::from(l.date.day)),
+                    f32::from(l.date.hour) + f32::from(l.minute) / 60.0 + (ms.rem_euclid(60_000) as f32) / 3_600_000.0,
+                ),
+                None => {
+                    let local = ms as f64 / 1000.0 + self.config.lon / 15.0 * 3600.0;
+                    ((local / 86400.0).floor() as i64, ls.hour)
+                }
+            };
             self.spec_sky = Some(SpecSky {
                 now: world::spectacle::SkyNow {
                     sun_alt: st.sun_alt as f32,
                     sun_az: st.sun_az as f32,
                     cloud: wx.cloud,
                     wind_kmh: wx.wind_kmh,
-                    wind_from: wx.wind_dir,
+                    // B205 r2: in the view's frame (it faces the equator).
+                    wind_from: sky::view_az(wx.wind_dir as f64, self.config.lat) as f32,
                     precip: wx.rain > 0.05 || wx.snow > 0.05,
                     storm: wx.storm > 0.1,
                     since_rain_min: since,
                     lunar_eclipse: false,
                 },
-                hour: ls.hour,
-                day: (local / 86400.0).floor() as i64,
+                hour: spec_hour,
+                day: spec_day,
             });
         }
         // B60: the animals throw theirs from the same light.
@@ -2515,66 +3563,249 @@ impl WallpaperState {
         // idiom), drift from the real wind, colour from this hour's light. They
         // are drawn per frame, so this pass only has to keep the *field* in step;
         // it is a no-op until the weather moves into a new band.
-        self.sync_clouds(&st, &pal, &ls, wx.storm, wx.wind_dir, wx.wind_kmh);
-        if !force
-            && (0..3).all(|i| (tint[i] - self.last_tint[i]).abs() < 0.004)
-            && (pal.window_glow - self.last_glow).abs() < 0.04
-        {
-            return;
-        }
-        self.last_tint = tint;
+        // B153a: in a gale the trees answer the gusts, not the mean wind.
+        let tree_wind = if wx.gust_kmh >= 62.0 { wx.wind_kmh.max(wx.gust_kmh * 0.85) } else { wx.wind_kmh };
+        let view_wind = sky::view_az(wx.wind_dir as f64, self.config.lat) as f32;
+        let t_sc = Instant::now();
+        self.sync_clouds(st, pal, &ls, wx.storm, view_wind, tree_wind, city_glow);
+        step_note("rs.sync_clouds", t_sc.elapsed());
+    }
+
+    /// The bookkeeping of a redrawn sky, and the building sprites of its light bucket. True when they
+    /// were re-attached (a heavy frame of its own); `later` hands them to [`Self::kit_step`] instead.
+    fn sky_kit(&mut self, due: &SkyDue, later: bool) -> bool {
+        let SkyDue { pal, tint, city_glow, .. } = due;
+        self.last_tint = *tint;
         self.last_glow = pal.window_glow;
+        self.last_city_glow = city_glow.strength;
         // B99: the buildings' sprites are baked for a light bucket (day, dusk,
         // night); when the sky crosses into another one they are re-attached,
         // instead of waiting for the next sim change.
         if let Some(sim) = &self.sim {
-            let bucket = kit_light(sim, Some(pal.window_glow)).bucket;
-            if bucket != self.kit_bucket {
+            // B104: the bucket *and* the wall light, so a sunset's warm west
+            // walls are a different sprite set from the morning's.
+            let light = kit_light_with(sim, Some(pal.window_glow), pal);
+            self.wall_side = light.sun_side;
+            self.wall_warm = light.sun_warm;
+            self.wall_flare = (light.flare_side, light.flare);
+            let key = (light.bucket, light.wall_key());
+            if std::env::var_os("CITYLIVE_KIT_CHECK").is_some() {
+                eprintln!("B269_KIT key {key:?} side {} warm {:.3}, on {:?}", light.sun_side, light.sun_warm, self.kit_bucket);
+            }
+            if later && self.kit_later() {
+                self.kit_due = Some(light);
+                return false;
+            }
+            if key != self.kit_bucket {
+                self.kit_bucket = key;
+                step_info(|| "refresh_sky re-attached the kit sprites (light bucket changed)".to_string());
                 self.update_city();
+                return true;
             }
         }
-        if self.scene.sky_height() == 0 {
-            return;
+        false
+    }
+
+    /// B309 r4: has the wallpaper nothing left to paint: no dirty rectangles, no
+    /// kit sprites baking, no sky, retint or static rebuild job? With
+    /// `CITYLIVE_IDLE_FILE` set it writes "1" (idle) or "0" (busy) to that file
+    /// each time the answer changes, so the gate's light check can dump a fresh
+    /// start only once its paint has settled (a stage change shown a few seconds
+    /// late after a cold start is fine; comparing it mid-repaint was not).
+    fn note_idle(&self) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        static LAST: AtomicU8 = AtomicU8::new(2);
+        let Some(path) = FILE.get_or_init(|| std::env::var_os("CITYLIVE_IDLE_FILE").map(Into::into)) else { return };
+        let idle = !self.scene.has_dirty()
+            && self.kit_job.is_none()
+            && self.kit_due.is_none()
+            && self.sky_job.is_none()
+            && !self.scene.retint_pending()
+            && !self.scene.static_rebuild_pending();
+        if LAST.swap(idle as u8, Ordering::Relaxed) != idle as u8 {
+            let _ = std::fs::write(path, if idle { "1" } else { "0" });
         }
-        let mut fb = render::Framebuffer::new(self.scene.width(), self.scene.sky_height());
-        // D66: a sandstorm washes the sky the same way it washes the ground.
-        let dust = self.scene.weather().dust;
-        // Clouds drift with the wind: the offset is wall-clock based, so a
-        // redraw never jumps back (H20 review).
-        let wind = (self.started_at.elapsed().as_secs_f32() * 0.9) as i32;
+    }
+
+    /// B269: sprites for a new light are baked ahead (the wallpaper), or at once (tools, the first world).
+    fn kit_later(&self) -> bool {
+        self.kit_light.is_some() && self.scene.async_shadow() && !render::b261_off("kitjob")
+    }
+
+    /// B269: one step a frame towards the light the sky asked for. A whole town's sprites are 1-3 s of
+    /// baking (2.4 s in one frame on 2026-11-24): a thread bakes them, they are taken in a few a frame, and
+    /// only then do the lots change over, repainted under the flush's budget.
+    fn kit_step(&mut self) {
+        if let (Some(due), None) = (&self.kit_due, &self.sky_job) {
+            let key = (due.bucket, due.wall_key());
+            if key == self.kit_bucket {
+                self.kit_job = None; // (back where it was before the job was done)
+            } else if self.kit_job.as_ref().is_none_or(|j| (j.light.bucket, j.light.wall_key()) != key) {
+                self.kit_job = Some(KitJob { light: *due, stage: KitStage::Plan, started: Instant::now(), sprites: 0 });
+            }
+            self.kit_due = None;
+        }
+        let Some(mut job) = self.kit_job.take() else {
+            // The old light's sprites go once the repaint is over.
+            if self.kit_retire && !self.scene.has_dirty() {
+                self.kit_retire = false;
+                if let Some(on) = &self.kit_light {
+                    let t = Instant::now();
+                    let gone = self.scene.drop_kit(&self.kit.of_other_lights(on));
+                    self.kit.let_go(&gone);
+                    println!("kit sprites: {} of other lights let go, {} MB held", gone.len(), self.kit.bytes() >> 20);
+                    step_note("kit.retire", t.elapsed());
+                    if !render::b261_off("trim") {
+                        give_back();
+                    }
+                }
+            }
+            return;
+        };
+        let Some(sim) = &self.sim else { return };
+        self.needs_composite = true; // (keep stepping on a still picture)
+        let t = Instant::now();
+        job.stage = match job.stage {
+            KitStage::Plan => {
+                let mut objs = endfx::kinds::objects(sim);
+                let ruin = endfx::ruins(sim);
+                let (at, wanted) = self.kit.plan(&mut objs, &job.light, &ruin);
+                if wanted.is_empty() {
+                    for (o, k) in objs.iter_mut().zip(at) {
+                        o.kit = k.unwrap_or(0);
+                    }
+                    KitStage::Swap(objs)
+                } else if self.kit.full() {
+                    self.kit.attach_ruined(&mut objs, &job.light, &ruin);
+                    self.scene.put_kit(self.kit.take_fresh());
+                    KitStage::Swap(objs)
+                } else {
+                    job.sprites += wanted.len();
+                    // (a sync channel: at most a few dozen sprites wait beside the cache)
+                    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+                    let baker = move || {
+                        for w in wanted {
+                            if tx.send(w.bake()).is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    match std::thread::Builder::new().name("citylive-kit".into()).spawn(baker) {
+                        Ok(_) => KitStage::Baking(rx),
+                        Err(_) => {
+                            self.kit_bucket = (job.light.bucket, job.light.wall_key());
+                            return self.update_city();
+                        }
+                    }
+                }
+            }
+            KitStage::Baking(rx) => {
+                use std::sync::mpsc::TryRecvError;
+                let mut n = 0;
+                let ended = loop {
+                    if n >= 24 || t.elapsed() > Duration::from_millis(2) {
+                        break false;
+                    }
+                    match rx.try_recv() {
+                        Ok(b) => n += self.kit.absorb(b) as usize,
+                        Err(TryRecvError::Empty) => break false,
+                        Err(TryRecvError::Disconnected) => break true,
+                    }
+                };
+                self.scene.put_kit(self.kit.take_fresh());
+                if ended { KitStage::Plan } else { KitStage::Baking(rx) }
+            }
+            KitStage::Swap(objs) => {
+                if self.scene.swap_kit(&objs) {
+                    self.kit_bucket = (job.light.bucket, job.light.wall_key());
+                    println!("kit sprites: light {:?} is on: {} baked in {:.1} s, {} held, {} MB, {} lots shared one", self.kit_bucket, job.sprites, job.started.elapsed().as_secs_f64(), self.kit.sprite_count(), self.kit.bytes() >> 20, self.kit.reused);
+                    self.kit_light = Some(job.light);
+                    self.kit_retire = true;
+                    step_note("kit.swap", t.elapsed());
+                    if std::env::var("CITYLIVE_KIT_CHECK").is_ok() {
+                        self.kit_check(&objs);
+                    }
+                    return;
+                }
+                KitStage::Plan // (the city changed in between)
+            }
+        };
+        step_note("kit.step", t.elapsed());
+        self.kit_job = Some(job);
+    }
+
+    /// Tools (B269): `CITYLIVE_KIT_CHECK`: are the sprites swapped in those a fresh cache bakes at once?
+    fn kit_check(&self, objs: &[render::CityObj]) {
+        let (Some(sim), Some(light)) = (&self.sim, &self.kit_light) else { return };
+        let mut fresh = buildkit::KitCache::with_style(buildkit::BiomeStyle::of(sim.map.biome));
+        let mut at = endfx::kinds::objects(sim);
+        fresh.attach_ruined(&mut at, light, &endfx::ruins(sim));
+        let (mut lots, mut px, mut other) = (0, 0, 0);
+        for (a, b) in objs.iter().zip(&at) {
+            if a.kit == 0 || b.kit == 0 {
+                other += (a.kit != b.kit) as usize;
+                continue;
+            }
+            let (x, y) = (&self.scene.kit_sprites()[a.kit as usize - 1], fresh.sprite_of(b.kit as usize - 1).expect("baked"));
+            lots += 1;
+            if (x.w, x.h, x.ox, x.oy, &x.surf) != (y.w, y.h, y.ox, y.oy, &y.surf) {
+                other += 1;
+            } else {
+                px += (0..x.w * x.h).filter(|&i| x.px[i] != y.px[i]).count();
+            }
+        }
+        eprintln!("B269_KIT {lots} lots, {other} with another shape, {px} px differ from a fresh bake; light {:?}; fresh {} MB, reused {}", light, fresh.bytes() >> 20, fresh.reused);
+    }
+
+    /// Tools (B269): `CITYLIVE_TIME_JUMP=HH:MM,<s>[;HH:MM,<s>...]`: the sky's pinned clock is set then.
+    fn time_jump(&mut self) {
+        static AT: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
+        static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let at = AT.get_or_init(|| {
+            let v = std::env::var("CITYLIVE_TIME_JUMP").unwrap_or_default();
+            v.split(';').filter_map(|p| p.split_once(',').and_then(|(t, s)| Some((t.to_string(), s.parse().ok()?)))).collect()
+        });
+        let n = DONE.load(Ordering::Relaxed);
+        if at.get(n).is_some_and(|(_, s)| self.started_at.elapsed().as_secs() >= *s) {
+            DONE.store(n + 1, Ordering::Relaxed);
+            self.config.time_override = Some(at[n].0.clone());
+            self.last_sky = Instant::now() - Duration::from_secs(120);
+        }
+    }
+
+    /// Hand the painted band to the scene, with the air and the water that go with it.
+    fn sky_publish(&mut self, due: &SkyDue, fb: render::Framebuffer) {
+        let SkyDue { pal, tint, .. } = due;
         // B42: the far ground fades into the same air the backdrop hazes its
         // own distance towards, so the horizon has no seam at any hour.
+        let t_ha = Instant::now();
         self.scene
-            .set_horizon_air(sky::backdrop::air_colour(&pal));
-        // B45: the city's own glow (residents → era-scale ramp, dimmed in the
-        // small hours; an empty world is a dark site) washes the faint stars
-        // and the Milky Way band out as the city grows.
-        let light_pollution =
-            sky::draw::light_pollution_for(&st, self.sim.as_ref().map(|s| s.population()));
-        let t_dw = Instant::now();
-        sky::draw::draw_with_treatment(
-            &st,
-            &pal,
-            &mut fb,
-            self.config.seed,
-            self.scene.sky_height() as i32,
-            wind,
-            self.scene.horizon(),
-            &mut self.night,
-            light_pollution,
-        );
-        stall("draw_sky", t_dw);
-        render::biome::dust_sky(&mut fb, dust);
+            .set_horizon_air(sky::backdrop::ground_air(pal));
+        step_note("rs.set_horizon_air", t_ha.elapsed());
+        // B298 r2: the look grades the band with the land's grade for the light
+        // it was painted in (once per band, never per frame).
+        let mut fb = fb;
+        render::look::grade_band(fb.px_mut(), *tint);
         let t_ss = Instant::now();
         self.scene.set_sky(fb);
+        self.sky_stale = false;
         stall("set_sky", t_ss);
+        step_note("rs.set_sky", t_ss.elapsed());
+        let t_wt = Instant::now();
         // Water picks up the sky (B21 item 4): a pale blue sea by day, a warm
         // glint at sunset, a dark moonlit blue at night.
         self.scene.set_water_brightness(
 (0.2126 * tint[0] + 0.7152 * tint[1] + 0.0722 * tint[2]).clamp(0.0, 1.0),
 
         );
-        self.scene.set_water_tint(render::palette::mix(pal.horizon, pal.zenith, 0.25));
+        if let Some(fx) = self.wx_fx.as_mut() {
+            fx.set_light((0.2126 * tint[0] + 0.7152 * tint[1] + 0.0722 * tint[2]).clamp(0.0, 1.0));
+        }
+        // B104: the sea takes the sky's own low colour (warm at sunset, deep
+        // blue at the blue hour) instead of a fixed mix.
+        self.scene.set_water_tint(pal.water);
+        step_note("rs.water", t_wt.elapsed());
         self.needs_composite = true;
     }
 
@@ -2590,6 +3821,7 @@ impl WallpaperState {
         storm: f32,
         wind_dir: f32,
         wind_kmh: f32,
+        city_glow: &sky::glow::CityGlow,
     ) {
         let mut changed = self.scene.set_clouds(st.cloud, storm);
         self.scene.set_cloud_wind(wind_dir, wind_kmh);
@@ -2598,16 +3830,87 @@ impl WallpaperState {
             ls,
             st.cloud,
             storm,
-        ));
+        ).with_city_glow(city_glow.cloud_colour(), city_glow.cloud_k(), city_glow.centre, city_glow.spread));
         if changed {
             self.needs_composite = true;
         }
     }
 
+    /// B117 (D116): the city's light for this minute. Zero below a Metropolis
+    /// (4,000 residents) and by day; the lit downtown's place on the band and
+    /// the street-lamp stage shares are recomputed once a minute, not per frame.
+    fn city_glow(&mut self, st: &sky::SkyState) -> sky::glow::CityGlow {
+        let Some(sim) = &self.sim else {
+            return sky::glow::CityGlow::NONE;
+        };
+        let pop = sim.population();
+        if pop < sky::glow::METROPOLIS_POP || sky::glow::night_gate(st.sun_alt) <= 0.0 {
+            return sky::glow::CityGlow::NONE;
+        }
+        let w = self.scene.width().max(1);
+        let key = (st.ms.div_euclid(60_000), sim.lots.len(), w);
+        if self.glow_geo.as_ref().map(|g| g.0) != Some(key) {
+            // The lit weight of a building follows its height (towers and
+            // blocks are where the windows and the lamps are).
+            let (mut sw, mut sx, mut sxx) = (0.0f64, 0.0f64, 0.0f64);
+            for l in sim.lots.iter().filter(|l| l.finished()) {
+                use sim::LotKind::*;
+                if matches!(l.kind, Park | Cemetery | Barn | Farmhouse | LogCabin) {
+                    continue;
+                }
+                let wt = (l.storeys as f64).powf(1.4);
+                let x = self.scene.lot_screen(l.x, l.y, l.level).0 as f64;
+                sw += wt;
+                sx += wt * x;
+                sxx += wt * x * x;
+            }
+            let (centre, spread) = if sw > 0.0 {
+                let m = sx / sw;
+                let sd = (sxx / sw - m * m).max(0.0).sqrt();
+                (
+                    (m / w as f64).clamp(0.05, 0.95) as f32,
+                    (sd * 1.3 / w as f64).clamp(0.06, 0.25) as f32,
+                )
+            } else {
+                (0.5, 0.15)
+            };
+            // Lamp stage shares: each street lamp's own head, so a town
+            // mid-upgrade blends by how much of it is done.
+            let mut n = [0u32; 3];
+            for &(x, y) in sim.streetworks.lamps.iter() {
+                n[(sim.tech.lamp_level(x, y) as usize).min(2)] += 1;
+            }
+            let total: u32 = n.iter().sum();
+            let shares = if total == 0 {
+                let mut s = [0.0; 3];
+                s[(sim.tech.lamp_baseline() as usize).min(2)] = 1.0;
+                s
+            } else {
+                [
+                    n[0] as f32 / total as f32,
+                    n[1] as f32 / total as f32,
+                    n[2] as f32 / total as f32,
+                ]
+            };
+            self.glow_geo = Some((key, centre, spread, shares));
+        }
+        let (_, centre, spread, shares) = self.glow_geo.unwrap();
+        sky::glow::CityGlow::new(st, pop, shares, centre, spread)
+    }
+
     fn setup_scene_and_sim(&mut self, fb_w: usize, fb_h: usize) {
         // B50: the next world, founded where the last one ended: a new seed
         // and a new land, for this founding only.
-        if let Some(rb) = self.rebirth.take() {
+        if let Some(mut rb) = self.rebirth.take() {
+            // B178: founding must never kill the wallpaper. Generate the next
+            // world's map under catch_unwind; on a panic log it and try the next
+            // seed (up to 10), then fall back to a temperate world.
+            {
+                let vp = map::world_for_viewport(fb_w as i32, fb_h as i32);
+                let (seed, biome) = found_safely(rb.seed, rb.biome, vp.w, vp.h);
+                rb.seed = seed;
+                rb.biome = biome;
+            }
             println!(
                 "rebirth: {} Founding a new world, seed {}, land {}",
                 rb.ended,
@@ -2615,6 +3918,22 @@ impl WallpaperState {
                 rb.biome.name()
             );
             self.rebirth_restore = Some((self.config.seed_forced, self.config.biome));
+            // B106 item 7: the finished world's planes (colour, tinted copy,
+            // depth, frame: about 140 MB at 7040x1440) were still alive while
+            // the next world's were built, so every rebirth pushed the resident
+            // size 100+ MB past its steady value. Let them go first.
+            self.scene = Scene::new(SceneConfig {
+                width: 64,
+                height: 64,
+                seed: rb.seed,
+                mode: self.config.mode,
+                cars: 0,
+                peds: 0,
+                buildings: 0,
+                rain: false,
+            });
+            self.current_fb = Framebuffer::new(1, 1);
+            self.kit = buildkit::KitCache::new();
             self.config.seed = rb.seed;
             self.config.seed_forced = true;
             self.config.biome = Some(rb.biome);
@@ -2626,8 +3945,12 @@ impl WallpaperState {
             .current_union
             .map(|l| l.focus)
             .unwrap_or((fb_w as i32 / 2, fb_h as i32 / 2));
-        let scale = self.current_union.map(|l| l.scale).unwrap_or(1).max(1) as f32;
-        let (fx, fy) = map::screen_to_tile(&vp, focus.0 as f32 / scale, focus.1 as f32 / scale);
+        let scale = self.current_union.map(|l| l.scale).unwrap_or(1).max(1);
+        let (fx, fy) = map::screen_to_tile(
+            &vp,
+            map::iso_consts::screen_to_fb(focus.0, scale) as f32,
+            map::iso_consts::screen_to_fb(focus.1, scale) as f32,
+        );
         // B34: keyed by the world size in tiles; migrate a pre-B34 file first.
         let _ = migrate_layout_save(&self.config.save_path, vp.w, vp.h);
         let layout_path = world_save_path(&self.config.save_path, vp.w, vp.h);
@@ -2643,23 +3966,7 @@ impl WallpaperState {
                                     layout_path.display()
                                 );
                                 declare_frame(&mut loaded_sim, fb_w, fb_h, self.config.sky_frac);
-                                if let Ok(meta) = std::fs::metadata(&layout_path) {
-                                    if let Ok(mtime) = meta.modified() {
-                                        let elapsed_real = SystemTime::now()
-                                            .duration_since(mtime)
-                                            .unwrap_or(Duration::ZERO)
-                                            .as_secs_f64();
-                                        if elapsed_real > 0.0 {
-                                            let catch_up_sim = elapsed_real * loaded_sim.pace.scale();
-                                            println!(
-                                                "Catching up {:.1} sim-days of offline time ({:.1} real seconds)",
-                                                catch_up_sim / 86400.0,
-                                                elapsed_real
-                                            );
-                                            loaded_sim.catch_up_to(loaded_sim.time + catch_up_sim);
-                                        }
-                                    }
-                                }
+                                restore_saved_city(&mut loaded_sim, self.config.pace, &layout_path);
                                 // B61d: the `--sim-days` fast-forward is applied
                                 // once, below, for every way a world is made.
                                 loaded_sim.save(&self.config.save_path).ok();
@@ -2722,23 +4029,7 @@ impl WallpaperState {
                                     self.config.save_path.display()
                                 );
                                 declare_frame(&mut loaded_sim, fb_w, fb_h, self.config.sky_frac);
-                                if let Ok(meta) = std::fs::metadata(&self.config.save_path) {
-                                    if let Ok(mtime) = meta.modified() {
-                                        let elapsed_real = SystemTime::now()
-                                            .duration_since(mtime)
-                                            .unwrap_or(Duration::ZERO)
-                                            .as_secs_f64();
-                                        if elapsed_real > 0.0 {
-                                            let catch_up_sim = elapsed_real * loaded_sim.pace.scale();
-                                            println!(
-                                                "Catching up {:.1} sim-days of offline time ({:.1} real seconds)",
-                                                catch_up_sim / 86400.0,
-                                                elapsed_real
-                                            );
-                                            loaded_sim.catch_up_to(loaded_sim.time + catch_up_sim);
-                                        }
-                                    }
-                                }
+                                restore_saved_city(&mut loaded_sim, self.config.pace, &self.config.save_path);
                                 loaded_sim.save(&layout_path).ok();
                                 loaded_sim
                             } else {
@@ -2853,6 +4144,11 @@ impl WallpaperState {
                     // Once per run: a world founded later starts at day 0.
                     self.config.sim_days = 0.0;
                 }
+                self.archived_sav = if s.ending.archived {
+                    find_existing_archive(&self.config.save_path, &s.city_name)
+                } else {
+                    None
+                };
 
                 // B34: built deferred — the light, the fixtures and the city are
                 // set first, so the layer is rasterised **once** instead of the
@@ -2918,6 +4214,11 @@ impl WallpaperState {
                 // camera; now that the real one exists, put them in the frame.
                 let cam = (scene.cam.ox, scene.cam.oy);
                 s.set_viewport(cam.0, cam.1, fb_w as i32, fb_h as i32);
+                // B243: `CITYLIVE_THEME=fantasy|neon|none` dresses this world in a
+                // theme (testing; it is saved with the world like a rolled one).
+                if let Some(t) = std::env::var("CITYLIVE_THEME").ok().and_then(|v| map::Theme::parse(&v)) {
+                    s.set_theme(t);
+                }
                 // B42f: tell the city where the land line is, so it keeps the
                 // belt below it as countryside instead of building things the
                 // horizon would cut flat.
@@ -2930,6 +4231,7 @@ impl WallpaperState {
                 self.wl_next = Instant::now();
                 self.sim = Some(s);
                 self.scene = scene;
+                self.sky_stale = true;
                 // B31b: the railway, the station and the port are static, so
                 // they go into the baked layer before the first frame.
                 let fx = self.sim_fixtures();
@@ -2937,24 +4239,41 @@ impl WallpaperState {
                 // One rebuild for terrain + fixtures + sprites + city, with the
                 // sprite cache kept in the state for every later update (B34).
                 // D66: the buildings wear the land's vernacular.
+                (self.kit_due, self.kit_job, self.kit_light) = (None, None, None);
                 self.kit = buildkit::KitCache::with_style(match &self.sim {
                     Some(sim) => buildkit::BiomeStyle::of(sim.map.biome),
                     None => buildkit::BiomeStyle::Temperate,
                 });
+                // B243: the world's theme dresses its buildings.
+                self.kit.set_theme(self.sim.as_ref().map_or(map::Theme::None, |s| s.theme));
+                let mut look = render::theme::ThemeLook::default();
                 let objs = match &self.sim {
                     Some(sim) => {
                         let mut objs = endfx::kinds::objects(sim);
-                        self.kit.attach_ruined(&mut objs, &kit_light(sim, Some(self.last_glow)), &endfx::ruins(sim));
+                        let mut light = buildkit::light_for_at(
+                            [1.0, 1.0, 1.0],
+                            self.last_glow,
+                            sim.hod() as f32,
+                            self.wall_side,
+                            self.wall_warm,
+                        );
+                        if light.night < 0.999 {
+                            (light.flare_side, light.flare) = self.wall_flare;
+                        }
+                        self.kit.attach_ruined(&mut objs, &light, &endfx::ruins(sim));
+                        look = theme_pieces(&mut self.kit, &self.scene, sim, &mut objs, &light);
                         objs
                     }
                     None => Vec::new(),
                 };
                 let sprites = self.kit.sprites_from(0);
+                self.kit.take_fresh();
                 // B73r2: the nightlife is gated on the sim's own town (D80).
                 if let Some(sim) = &self.sim {
                     self.scene.set_town_stats(sim.population(), sim.era().index());
                 }
                 self.scene.set_city_with_sprites(sprites, objs);
+                self.scene.set_theme(look);
             }
             SceneMode::Empty => {
                 let scene = Scene::new(SceneConfig {
@@ -2970,6 +4289,7 @@ impl WallpaperState {
                 self.sim = None;
                 self.kit = buildkit::KitCache::new();
                 self.scene = scene;
+                self.sky_stale = true;
             }
             SceneMode::Test => {
                 let scene = Scene::new(SceneConfig {
@@ -2985,16 +4305,17 @@ impl WallpaperState {
                 self.sim = None;
                 self.kit = buildkit::KitCache::new();
                 self.scene = scene;
+                self.sky_stale = true;
             }
         }
 
         if let Some(sim) = &self.sim {
             println!(
-                "world founded: {} ({}), seed {}, ends in about {:.0} days",
+                "world founded: {} ({}), seed {}, ends in about {:.1} days",
                 sim.city_name,
                 sim.biome.name(),
                 sim.seed,
-                sim.ending.world_days
+                sim.real_days_left()
             );
         }
         if let Some((forced, biome)) = self.rebirth_restore.take() {
@@ -3021,26 +4342,61 @@ impl WallpaperState {
     pub fn update_city(&mut self) {
         let t_all = Instant::now();
         let (mut objs, light) = match &self.sim {
-            Some(sim) => (endfx::kinds::objects(sim), kit_light(sim, Some(self.last_glow))),
+            Some(sim) => (
+                endfx::kinds::objects(sim),
+                {
+                    let mut l = buildkit::light_for_at(
+                        [1.0, 1.0, 1.0],
+                        self.last_glow,
+                        sim.hod() as f32,
+                        self.wall_side,
+                        self.wall_warm,
+                    );
+                    if l.night < 0.999 {
+                        (l.flare_side, l.flare) = self.wall_flare;
+                    }
+                    l
+                },
+            ),
             None => return,
         };
         // B61f: the parts of this cost a different frame each time — a new
         // building's sprite is rasterised here, once, and that is the ~200 ms
         // hitch a growing town shows every few tens of seconds.
         stall("city.objects", t_all);
+        step_note("uc.objects", t_all.elapsed());
         self.wl_objs = objs.clone();
-        self.kit_bucket = light.bucket;
-        let before = self.kit.sprite_count();
+        let key = (light.bucket, light.wall_key());
+        let light = match &self.kit_light {
+            Some(on) if key != self.kit_bucket && (on.bucket, on.wall_key()) == self.kit_bucket && self.kit_later() => {
+                // The lots keep the light they wear until the new one's sprites are baked.
+                self.kit_due = Some(light);
+                *on
+            }
+            _ => light,
+        };
+        self.kit_bucket = (light.bucket, light.wall_key());
+        self.kit_light = Some(light);
+        let before = self.kit.builds;
         let t = Instant::now();
         // B50: a building the ending has done something to is drawn as such.
         let ruin = self.sim.as_ref().map(endfx::ruins).unwrap_or_default();
         self.kit.attach_ruined(&mut objs, &light, &ruin);
+        // B243: the theme's set pieces (re-planned: the town may have grown
+        // over one, which then stands somewhere else that is still open).
+        let look = match &self.sim {
+            Some(sim) => theme_pieces(&mut self.kit, &self.scene, sim, &mut objs, &light),
+            None => render::theme::ThemeLook::default(),
+        };
         stall("city.sprites", t);
-        if self.kit.sprite_count() > before {
+        step_note("uc.sprites", t.elapsed());
+        if self.kit.builds > before {
             let t = Instant::now();
-            let extra = self.kit.sprites_from(before);
-            self.scene.push_kit_sprites(extra);
+            let extra = self.kit.take_fresh();
+            self.scene.put_kit(extra);
+            self.scene.kit_changed();
             stall("city.push", t);
+            step_note("uc.push", t.elapsed());
         }
         let t = Instant::now();
         // B73r2: the nightlife's gate is the sim's own town (D80), set before the
@@ -3048,9 +4404,13 @@ impl WallpaperState {
         if let Some(sim) = &self.sim {
             self.scene.set_town_stats(sim.population(), sim.era().index());
         }
-        self.scene.set_city(objs);
+        timed_step!("uc.set_city", self.scene.set_city(objs));
+        self.scene.set_theme(look);
+        let t_layers = Instant::now();
         if let Some(sim) = &self.sim {
             self.scene.set_street(&street_look(sim));
+            // B123 stage 2: hydrants with the town era's water mains.
+            self.scene.set_hydrants(sim.has_hydrants());
             // B49: the technology installed by its crews, and the drones above.
             // B49b: the technology crews have their own list — they are drawn
             // through the depth plane (the van stands on the road, not on a
@@ -3059,8 +4419,54 @@ impl WallpaperState {
             self.scene.set_street_crews(sim.streetworks().crews());
             self.scene.set_tech_crews(sim.tech().crews());
             self.scene.set_turbines(sim.tech().turbines.clone());
-            self.scene.set_drones(drone_positions(sim));
+            self.scene.set_drones(endfx::kinds::drone_positions(sim));
         }
+        step_note("uc.layers", t_layers.elapsed());
+        self.rain_ground_stale |= self.rain_ground_gen != (self.scene.layer_gen(), self.wx_fx.is_some()) || self.wx_lamps != self.scene.lamp_heads();
+        stall("city.set", t);
+        stall("update_city", t_all);
+        step_note("update_city", t_all.elapsed());
+        self.flush_hold.after(t_all.elapsed());
+    }
+
+    /// Tools (B269): `CITYLIVE_TOUCH_CHECK`: two seconds before `CITYLIVE_TOUCH`'s change the whole static
+    /// layer is repainted; 30 s later, and once the change is spread out over its frames (nothing left to
+    /// flush for two seconds), it is repainted whole again and what comes out different is printed. 0 = the spread left
+    /// what one flush would have.
+    fn touch_check(&mut self) {
+        static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let at = *AT.get_or_init(|| {
+            std::env::var("CITYLIVE_TOUCH_CHECK").ok()?;
+            std::env::var("CITYLIVE_TOUCH").ok()?.split_once(',')?.1.parse().ok()
+        });
+        let Some(at) = at else { return };
+        static STATE: std::sync::Mutex<(u8, u32)> = std::sync::Mutex::new((0, 0));
+        let mut st = STATE.lock().expect("touch check");
+        let el = self.started_at.elapsed().as_secs_f64();
+        let full = [render::framebuffer::Rect::from_size(self.scene.width(), self.scene.height())];
+        let quiet = !self.scene.has_dirty() && self.scene.tint_fade() >= 1.0;
+        match st.0 {
+            0 if el > at as f64 - 2.0 && quiet => {
+                let d = self.scene.reflush_check(&full, false, false);
+                eprintln!("B269_TOUCH before: {} px, {} keys, {} tinted differ (a repaint of the layer as it stood)", d.0, d.1, d.2);
+                st.0 = 1;
+            }
+            1 if el > at as f64 + 30.0 => {
+                // (has_dirty: the change itself is still being spread)
+                st.1 = if quiet { st.1 + 1 } else { 0 };
+                if st.1 > 60 {
+                    let d = self.scene.reflush_check(&full, false, false);
+                    eprintln!("B269_TOUCH after the spread: {} px, {} keys, {} tinted differ from one flush, +{el:.1}s", d.0, d.1, d.2);
+                    st.0 = 2;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where the rain lands, from the static layer as it stands (B269: asked for once the city's change
+    /// is all painted, which may be a few frames later).
+    fn refresh_rain_ground(&mut self) {
         // B85: the drops splash where the ground and the roofs are, so re-derive
         // the landing profile from the static layer's depth plane whenever the
         // city changes; the water profile (for the ripples) comes with it.
@@ -3070,31 +4476,22 @@ impl WallpaperState {
             self.scene.height(),
         );
         self.wx_water = water_profile(self.scene.water_px(), self.scene.width());
+        self.wx_surfaces = self.scene.rain_surfaces();
+        self.wx_lamps = self.scene.lamp_heads();
         if let Some(fx) = self.wx_fx.as_mut() {
             fx.set_ground(Some(self.wx_ground.clone()));
             fx.set_water(Some(self.wx_water.clone()));
+            fx.set_surfaces(Some(self.wx_surfaces.clone()));
+            fx.set_lamps(&self.wx_lamps);
         }
-        stall("city.set", t);
-        stall("update_city", t_all);
     }
 
     /// B72 (D78): tell the scene which of every building's windows are lit.
     /// Radio silence unless the hour moved a minute or the residents changed.
     fn push_window_plan(&mut self, hour: f64) {
-        let Some(sim) = &self.sim else {
-            return;
-        };
-        let people = sim.people.list.len();
-        if (hour - self.win_hour).abs() < 1.0 / 60.0 && people == self.win_people {
-            return;
+        if let Some(sim) = &self.sim {
+            self.live_layers.windows(&mut self.scene, sim, hour);
         }
-        if !(0.0..24.0).contains(&hour) {
-            return;
-        }
-        self.win_hour = hour;
-        self.win_people = people;
-        let plan = endfx::kinds::window_plan(sim, hour as f32);
-        self.scene.set_window_plan(&plan);
     }
 
     /// B37: poll the settings file and apply what can be applied live. Returns
@@ -3126,7 +4523,10 @@ impl WallpaperState {
         }
         self.config.lat = lat;
         self.config.lon = lon;
+        self.cal = placecal::PlaceCalendar::resolve(&self.settings.holiday_region, lat, lon);
         self.wx_next_fetch = Instant::now();
+        self.recent_next = Instant::now();
+        self.season_recent = None;
         self.last_sky = Instant::now() - Duration::from_secs(120);
         self.needs_composite = true;
     }
@@ -3139,12 +4539,18 @@ impl WallpaperState {
             // B96: the user's own place, or the last detection (auto).
             let l = &c.location;
             let eff = locate::effective(l.auto, plan.lat, plan.lon, &l.name, &locate::cache_path());
-            self.set_place(eff.lat, eff.lon);
+            self.set_place(eff.lat, if l.auto { place_lon(&eff) } else { eff.lon });
+            self.place_source = place_text(&eff);
             if l != &old.location {
                 // Detect again now (auto) and refetch the weather for the new place.
                 self.loc_next = Instant::now();
+                // B242: and show what fuel costs there on the boards at once.
+                self.fuel_next = Instant::now();
             }
         }
+        // B211: the calendar's country and region (an override can change alone).
+        self.cal = placecal::PlaceCalendar::resolve(&c.holiday_region, self.config.lat, self.config.lon);
+        self.last_sky = Instant::now() - Duration::from_secs(120);
         // Cheap, per-frame knobs (the loop reads `state.config`, so these take
         // effect on the next frame — B38).
         self.config.fps = plan.fps;
@@ -3194,6 +4600,7 @@ impl WallpaperState {
             self.layout_settle = Some(Instant::now());
         }
         // The pace is a property of the running sim.
+        self.config.pace = c.pace();
         if let Some(sim) = &mut self.sim {
             sim.set_pace(c.pace());
         }
@@ -3242,7 +4649,8 @@ impl WallpaperState {
             return personal_look(sd.style);
         }
         if self.config.holidays {
-            let mut look = holiday_look(
+            let mut look = holiday_look_in(
+                Some(&self.cal.region),
                 self.config.time_override.as_deref(),
                 self.config.date_override.as_deref(),
             );
@@ -3443,17 +4851,13 @@ impl WallpaperState {
     fn civic_tick(&mut self) {
         static CIVIC_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let t0 = *CIVIC_START.get_or_init(Instant::now);
-        self.scene.set_civic_clock(t0.elapsed().as_secs_f32());
-        let Some(sim) = self.sim.as_ref() else { return };
-        if endfx::civic::due(sim, &self.civic_tr) {
-            let objs = endfx::kinds::objects(sim);
-            let rebuild = endfx::civic::sync(&mut self.scene, sim, &objs, &mut self.civic_tr);
-            if rebuild {
-                self.update_city();
-            }
-            self.needs_composite = true;
-        } else {
-            self.scene.civic_tick();
+        let clock = t0.elapsed().as_secs_f32();
+        let Self { scene, sim, live_layers, .. } = self;
+        let Some(sim) = sim.as_ref() else { return };
+        match live_layers.civic(scene, sim, clock) {
+            endfx::live::Civic::RebuildCity => self.update_city(),
+            endfx::live::Civic::Drawn => self.needs_composite = true,
+            endfx::live::Civic::Idle => {}
         }
     }
 
@@ -3463,7 +4867,24 @@ impl WallpaperState {
             self.wl_live = false;
             return;
         };
-        let hour = ((s.time / 3600.0).rem_euclid(24.0)) as f32;
+        let hour = (s.hod()) as f32;
+        wl.set_rails(&s.train_ground_tiles());
+        // B251 stage 4: the land animals keep away from people and fire
+        // (sampled once a second) and are drawn in the frame's light.
+        self.wl_threat_t -= dt;
+        if self.wl_threat_t <= 0.0 {
+            self.wl_threat_t = 1.0;
+            let walkers = s.walkers(s.smooth_time() as f32);
+            let stride = (walkers.len() / 32).max(1);
+            let mut pts: Vec<(f32, f32, u8)> = walkers.iter().step_by(stride).take(32).map(|&(x, y, _)| (x, y, 0)).collect();
+            pts.extend(s.wildfires().burning.keys().take(16).map(|&(x, y)| (x as f32 + 0.5, y as f32 + 0.5, 1)));
+            wl.set_threats(&pts);
+        }
+        wl.set_ambient(self.scene.ambient_tint());
+        let ls = self.scene.light_state();
+        wl.set_moon(ls.moon.alt, ls.moon_illum * (1.0 - ls.cloud * 0.8));
+        let wx = self.scene.weather();
+        wl.set_weather(wx.rain, wx.snow, wx.temp_c);
         wl.update(dt, &s.map, &self.wl_objs, hour);
         self.wl_live = wl.is_active();
     }
@@ -3477,58 +4898,76 @@ impl WallpaperState {
     fn animate(&mut self, dt: f32) -> bool {
         let before = self.scene.pending_len();
         let ta = Instant::now();
-        // B101: under load some classes are stepped every n-th tick with the
-        // time they missed (their motion is a function of time, so it jumps
-        // instead of slowing down).
+        // B261: which part of the step damaged how many rectangles (shown with a slow frame).
+        let mut damaged = before;
+        let mut damaged_px = if STEPS_ON.load(Ordering::Relaxed) { self.scene.pending_px() } else { 0 };
+        macro_rules! mark {
+            ($name:expr) => {
+                if STEPS_ON.load(Ordering::Relaxed) {
+                    let now_len = self.scene.pending_len();
+                    let now_px = self.scene.pending_px();
+                    if now_len > damaged {
+                        step_info(|| format!("{} +{} rects {} kpx", $name, now_len - damaged, (now_px - damaged_px) / 1000));
+                    }
+                    damaged = now_len;
+                    damaged_px = now_px;
+                }
+            };
+        }
+        // B101: under load the water and the clouds are stepped every n-th
+        // tick with the time they missed (their motion is a function of time,
+        // so it jumps instead of slowing down; at their speeds by less than a
+        // pixel).
         self.load.next_tick();
         let div = self.load.divisors();
         self.water_dt += dt;
         self.cloud_dt += dt;
-        self.mover_dt += dt;
-        let movers_due = self.load.due(div.movers);
-        let mover_dt = if movers_due { std::mem::take(&mut self.mover_dt) } else { 0.0 };
+        // B176 (D168): everything that travels steps every frame with this
+        // frame's real time; the governor may only thin water and clouds.
+        let movers_due = true;
+        let mover_dt = dt;
 
         // 0. B50: the world's ending, if it is on.
-        self.ending_tick();
+        timed_step!("ending", self.ending_tick());
+        // 0a. B251 stage 3: a wildfire, if one burns (a comparison per frame
+        //     while none does).
+        if let Some(sim) = self.sim.as_ref() {
+            if endfx::wildfire::sync(&mut self.scene, sim) {
+                self.needs_composite = true;
+            }
+        }
         // 0b. B52: the civic layer (elections, fires, blackouts, smog, street
         //     life). A comparison per frame while nothing changes.
-        self.civic_tick();
+        timed_step!("civic", self.civic_tick());
 
         // 1. The crews at every site being built.
         if self.building && self.sim.is_some() {
-            self.update_city();
+            timed_step!("update_city(building)", self.update_city());
         }
 
         // 2. The settlers: the party, the camp, the felled logs, the trees
         //    going over. Their legs interpolate off the smooth clock.
         if self.settlers_live {
             if let Some(s) = &self.sim {
-                let t = s.smooth_time();
-                let mut dirty = self.scene.set_settlers(s.settlers_at(t));
-                dirty |= self.scene.set_falling(s.falling_at(t));
-                dirty |= self.scene.set_camp(s.camp().map(|c| {
-                    (
-                        s.founding.0,
-                        s.founding.1,
-                        c.tents,
-                        c.fire_ok.then_some(c.fire),
-                    )
-                }));
-                dirty |= self.scene
-                    .set_logs(s.log_piles().iter().map(|p| (p.x, p.y, p.kind)).collect());
-                let _ = dirty;
+                self.live_layers.settlers(&mut self.scene, s);
             }
         }
 
         // 3. The residents (B43/D65): everybody doing something, at true
         //    scale, every resident who is out, gliding rather than stepping.
+        mark!("early(ending,civic,settlers)");
         let tp = Instant::now();
         if movers_due {
             let mut t = 0.0;
             if let Some(s) = &self.sim {
-                t = s.smooth_time();
+                t = s.motion_smooth();
                 self.scene.set_sites(s.build_sites());
-                s.people_view_into(&mut self.sim_figs);
+                if render::b261_off("glide") {
+                    s.people_view_into(&mut self.sim_figs);
+                } else {
+                    // B280: the kerb's rules eased over the frames.
+                    s.people_view_glide_into(&mut self.sim_figs, &mut self.glide, dt);
+                }
                 if self.scene.ending_on() {
                     let d = endfx::split_drones(&mut self.sim_figs);
                     self.scene.set_ending_drones(d);
@@ -3549,6 +4988,7 @@ impl WallpaperState {
                     open: f.open,
                     lift: f.lift,
                     frame: 0,
+                    gait: render::people::Gait::from_sim(f.gait.dist, f.gait.door.map(|d| (d.phase, d.leaving))),
                 });
             }
             // B62/D68: fewer people while the owner is away (1.0 when the switch is off).
@@ -3566,8 +5006,10 @@ impl WallpaperState {
                 );
             }
         }
+        mark!("people");
         let d = tp.elapsed();
         self.timing.hit(|t| &mut t.people, d);
+        step_note("people", d);
 
         // 4. Water: the phase is fractional now, so ripples scroll at the
         //    display rate instead of stepping six times a second.
@@ -3578,8 +5020,10 @@ impl WallpaperState {
                 % render::terrain::WATER_PHASE;
             self.scene.animate_water(self.water_frame);
         }
+        mark!("water");
         let d = tw.elapsed();
         self.timing.hit(|t| &mut t.water, d);
+        step_note("water", d);
 
         // 4b. B57/B61c: the clouds drift at the frame rate, and a cloud only
         //     repaints the strips it swept since its last whole pixel (D71).
@@ -3589,25 +5033,36 @@ impl WallpaperState {
         if self.scene.clouds_live() && self.load.due(div.clouds) {
             self.scene.cloud_tick(std::mem::take(&mut self.cloud_dt));
         }
+        mark!("clouds");
         let d = tc.elapsed();
         self.timing.hit(|t| &mut t.clouds, d);
+        step_note("clouds", d);
 
         // 4c. B69/D71: the trees sway with the wind the clouds drift on. Each
         //     tree whose picture changed damages its own box; in calm air this
         //     is a comparison and returns.
-        self.scene.tree_tick(dt);
+        timed_step!("tree_tick", self.scene.tree_tick(dt));
+        mark!("tree_tick");
 
         // 4d. B73/D80: the nightlife's chasers, screens, crown cycles and bad
         //     tubes. A few small boxes a frame at 6 Hz, and nothing by day.
-        self.scene.sign_tick(dt);
+        timed_step!("sign_tick", self.scene.sign_tick(dt));
+        mark!("sign_tick");
 
         // 5. Traffic. The vehicles are posed by the sim, stepped by real time.
         let tt = Instant::now();
         if self.config.traffic && movers_due {
             if let Some(sim) = &mut self.sim {
-                sim.traffic_step(mover_dt as f64);
+                let p0 = sim.traffic.prof;
+                timed_step!("traffic_step", sim.traffic_step(mover_dt as f64));
+                if STEPS_ON.load(Ordering::Relaxed) {
+                    let p1 = sim.traffic.prof;
+                    for (i, n) in ["tr.follow", "tr.junction", "tr.collision", "tr.people_refresh", "tr.avoid_plan"].into_iter().enumerate() {
+                        step_note(n, Duration::from_secs_f64((p1[i] - p0[i]).max(0.0)));
+                    }
+                }
             }
-            let mut bodies = self.traffic_bodies();
+            let mut bodies = timed_step!("traffic_bodies", self.traffic_bodies());
             // B62/D68: and fewer cars while he is away.
             idle::thin(
                 &mut bodies,
@@ -3616,7 +5071,7 @@ impl WallpaperState {
                     self.idle.as_ref().and_then(|w| w.idle_for()),
                 ),
             );
-            self.scene.set_traffic(bodies);
+            timed_step!("set_traffic", self.scene.set_traffic(bodies));
             // B76 r2: the winter service clears the lanes it drives, and the
             // mask goes when the snow does.
             if let Some(sim) = &self.sim {
@@ -3631,41 +5086,46 @@ impl WallpaperState {
             // B59: and the cars standing in their bays — a car park filling
             // through the working day, the motel's guests at night.
             if let Some(sim) = &self.sim {
-                let parked = parked_bodies(sim);
-                self.scene.set_parked(parked);
+                let parked = timed_step!("parked_bodies", parked_bodies(sim));
+                timed_step!("set_parked", self.scene.set_parked(parked));
             }
+            // B150 stage 2: and whatever stands at the open emergency scenes —
+            // the cordon, the crews, the trolley and the town's memorials.
+            let em = timed_step!("emergency_bodies", self.sim.as_ref().map(transitview::emergency).unwrap_or_default());
+            timed_step!("set_emergency", self.scene.set_emergency(em));
             let shown = self.scene.traffic_count();
             self.traffic_shown = shown;
         }
+        mark!("traffic");
         let d = tt.elapsed();
         self.timing.hit(|t| &mut t.traffic, d);
+        step_note("traffic", d);
 
         // 5b. B49: the delivery drones drift at the frame rate (they are a pure
         //     function of the sim clock, so nothing about them is saved).
+        // B49b: the crews move a tile at a time, and the turbines turn (each
+        // rotor damages its own rectangle — D71, nothing cut).
         if let Some(sim) = &self.sim {
-            let drones = drone_positions(sim);
-            self.scene.set_drones(drones);
-            // B49b: the tech crews move a tile at a time, and the turbines turn
-            // (each rotor damages its own rectangle — D71, nothing cut).
-            self.scene.set_tech_crews(sim.tech().crews());
-            self.scene.turbine_tick();
+            timed_step!("live_movers", self.live_layers.movers(&mut self.scene, sim));
         }
 
         // 6. Rail, trams, boats, ships and planes (B31b).
         let tm = Instant::now();
         if movers_due {
             if let Some(sim) = &mut self.sim {
-                sim.transport_step(mover_dt as f64);
+                timed_step!("transport_step", sim.transport_step(mover_dt as f64));
             }
-            let fx = self.sim_fixtures();
-            self.scene.set_fixtures(fx);
-            let movers = self.mover_bodies();
-            self.scene.set_movers(movers);
+            let fx = timed_step!("sim_fixtures", self.sim_fixtures());
+            timed_step!("set_fixtures", self.scene.set_fixtures(fx));
+            let movers = timed_step!("mover_bodies", self.mover_bodies());
+            timed_step!("set_movers", self.scene.set_movers(movers));
             let shown = self.scene.movers_shown_count();
             self.movers_shown = shown;
         }
+        mark!("movers");
         let d = tm.elapsed();
         self.timing.hit(|t| &mut t.movers, d);
+        step_note("movers", d);
 
         // 7. Wildlife that is already out.
         let tl = Instant::now();
@@ -3674,9 +5134,11 @@ impl WallpaperState {
         }
         let d = tl.elapsed();
         self.timing.hit(|t| &mut t.wildlife_ms, d);
+        step_note("wildlife", d);
 
         // 7b. B62: the spectacle (festivals, balloons, the rainbow, side moments).
-        self.spectacle_step();
+        timed_step!("spectacle", self.spectacle_step());
+        mark!("spectacle");
 
         // 8. Precipitation: the particles step in real time (they used to step
         //    once a second with the weather book, which made rain fall in jumps
@@ -3684,8 +5146,18 @@ impl WallpaperState {
         let mut overlay = false;
         let wx = self.wx_book_translated();
         if let Some(fx) = &mut self.wx_fx {
-            fx.update(dt, &wx);
+            timed_step!("wx_fx", fx.update(dt, &wx));
             overlay = fx.is_active();
+            // B207 r3: a new ground stroke on the tallest roof makes the feed.
+            let n = fx.strikes();
+            if n != self.strikes_seen {
+                self.strikes_seen = n;
+                if fx.struck_tall() {
+                    if let (Some(at), Some(sim)) = (self.scene.tallest_tile(), self.sim.as_mut()) {
+                        sim.note_lightning_strike(at);
+                    }
+                }
+            }
         }
         // 8b. B61b: the weather's *static* half (washes, cloud shadows) is the
         //     scene's: hand it over here, once per change. A wash change
@@ -3703,6 +5175,7 @@ impl WallpaperState {
 
         let d = ta.elapsed();
         self.timing.hit(|t| &mut t.sim, d);
+        step_note("animate", d);
         self.motion_trace(dt);
         // B47: an aurora, the ISS or an aircraft is a frame that is about to
         // change, every frame it is up.
@@ -3908,15 +5381,35 @@ impl WallpaperState {
             shmem as f64 / 1024.0,
             mb((anon + file + shmem) as usize * 1024)
         );
-        // SAFETY: `mallinfo2` only reports the allocator's own counters.
-        let mi = unsafe { libc::mallinfo2() };
-        println!(
-            "  allocator: {:.1} MB in use, {:.1} MB free in the heap, {:.1} MB mapped, {} mmap chunks",
-            mb(mi.uordblks),
-            mb(mi.fordblks),
-            mb(mi.hblkhd),
-            mi.hblks
-        );
+        // Look up `mallinfo2` dynamically so the binary stays compatible with
+        // glibc < 2.33 (e.g. 2.31 floor) and musl where the symbol is absent.
+        #[repr(C)]
+        struct Mallinfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        // SAFETY: `dlsym(RTLD_DEFAULT, "mallinfo2")` returns either null or a
+        // pointer to glibc's `mallinfo2()` function with the C ABI above.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr()) };
+        if !sym.is_null() {
+            let f: unsafe extern "C" fn() -> Mallinfo2 = unsafe { std::mem::transmute(sym) };
+            let mi = unsafe { f() };
+            println!(
+                "  allocator: {:.1} MB in use, {:.1} MB free in the heap, {:.1} MB mapped, {} mmap chunks",
+                mb(mi.uordblks),
+                mb(mi.fordblks),
+                mb(mi.hblkhd),
+                mi.hblks
+            );
+        }
     }
 
     pub fn render_and_present(&mut self) {
@@ -3935,7 +5428,7 @@ impl WallpaperState {
                         head.frame_pending = false;
                         head.frame_requested_at = None;
                         #[cfg(target_os = "linux")]
-                        if let Some(buffers) = &head.buffers {
+                        if let Some(buffers) = head.wl.as_ref().and_then(|w| w.buffers.as_ref()) {
                             if let Some(b) = buffers.first() {
                                 b.deactivate().ok();
                             }
@@ -3957,12 +5450,18 @@ impl WallpaperState {
 
         // B67: the shadow bake (270 ms at 7040x1440) runs a few ms a frame, never
         // as one freeze.
-        if self.started_at.elapsed() > Duration::from_secs(8) {
+        // B269: and not before this world has its first sky: sliced passes hold a band back until the
+        // ground is ready, and a slow start showed the placeholder's pale day for half a minute.
+        if self.started_at.elapsed() > Duration::from_secs(8) && !self.sky_stale {
             self.scene.set_async_shadow(true);
         }
         let t_sky = Instant::now();
+        self.time_jump();
+        self.kit_step(); // (before the sky: its last step and the plan of the sprites do not share a frame)
         self.refresh_sky(false);
+        self.note_idle();
         stall("refresh_sky", t_sky);
+        step_note("refresh_sky", t_sky.elapsed());
         // B60: the shadows crossfade to the new bake over a few frames, so the
         // moving sun never steps.
         if self.scene.shadow_tick(now.saturating_duration_since(self.last_shadow).as_secs_f32().min(0.25)) {
@@ -3976,13 +5475,26 @@ impl WallpaperState {
         if std::env::var("PP_DEBUG").is_ok() && self.scene.dirty_count() > 0 {
             eprintln!("flush: {} dirty rects", self.scene.dirty_count());
         }
-        if self.scene.has_dirty() {
+        self.touch_check();
+        // B269: a heavy update_city and its repaint do not share a frame; held once, never twice in a row.
+        let hold = self.flush_hold.take(self.scene.async_shadow());
+        if self.scene.has_dirty() && !hold {
             self.scene.flush_dirty();
+            step_info(|| {
+                let st = &self.scene.stats;
+                format!("flush {} rects ({} raw) {} kpx {} draws", st.last_flush_rects, st.last_flush_rects_raw, st.last_flush_area / 1000, st.last_flush_draws)
+            });
         }
         stall("flush_dirty", t0);
+        if self.rain_ground_stale && !self.scene.has_dirty() {
+            self.rain_ground_stale = false;
+            self.rain_ground_gen = (self.scene.layer_gen(), self.wx_fx.is_some());
+            timed_step!("rain_ground", self.refresh_rain_ground());
+        }
         let t1 = Instant::now();
         self.timing.hit(|t| &mut t.flush, t1 - t0);
-        self.timelapse_tick();
+        step_note("flush", t1 - t0);
+        timed_step!("timelapse", self.timelapse_tick());
 
         // B61b: the weather particles are drawn on top of the composite, so the
         // boxes they covered last frame have to be repainted before this one
@@ -4017,6 +5529,12 @@ impl WallpaperState {
         // B30: composite only what changed. `None` = the whole frame, `Some([])`
         // = nothing at all (the presenter can skip the frame entirely).
         let pending = self.scene.take_pending();
+        if pending.is_none() {
+            let why = self.scene.take_full_cause();
+            let k = self.scene.tint_fade();
+            self.stats_collector.record_full(&format!("{why} (fade {})", if k < 1.0 { "on" } else { "off" }));
+            step_info(|| format!("FULL FRAME by {why}; light fade at {k:.2}"));
+        }
         // B61b: a weather frame is no longer a full frame. The washes live in
         // the scene (one recomposite when they change) and the particles are
         // damage (or a paint log), so `full` is only the scene's own decision
@@ -4034,20 +5552,18 @@ impl WallpaperState {
         }
         let mut damage: Vec<render::Rect> = Vec::new();
         match &pending {
-            _ if full => self.scene.composite(&mut self.current_fb),
+            _ if full => {
+                let all = render::Rect::from_size(self.current_fb.w, self.current_fb.h);
+                self.scene.composite_rects(&mut self.current_fb, &[all], &self.draw_pool);
+            }
             Some(rects) if !rects.is_empty() => {
-                let mut worst = Duration::ZERO;
-                let mut worst_rect = render::Rect::EMPTY;
-                for r in rects {
-                    let t = Instant::now();
-                    self.scene.composite_rect(&mut self.current_fb, *r);
-                    let d = t.elapsed();
-                    if d > worst {
-                        worst = d;
-                        worst_rect = *r;
-                    }
-                    damage.push(*r);
-                }
+                // B269: the rectangles are drawn together, so the slowest one is not known any more:
+                // the whole job's time goes with the largest of them.
+                let t = Instant::now();
+                self.scene.composite_rects(&mut self.current_fb, rects, &self.draw_pool);
+                let worst = t.elapsed();
+                let worst_rect = rects.iter().copied().max_by_key(|r| r.area()).unwrap_or(render::Rect::EMPTY);
+                damage.extend_from_slice(rects);
                 let area: i64 = damage.iter().map(|r| r.area()).sum();
                 self.stats_collector
                     .record_damage(damage.len() as u64, area.max(0) as u64, worst, worst_rect);
@@ -4122,6 +5638,34 @@ impl WallpaperState {
                         "verify where (x/128,y/64 -> px): {}",
                         v.iter().map(|((cx, cy), n)| format!("({cx},{cy})={n}")).collect::<Vec<_>>().join(" ")
                     );
+                    // B176: `VERIFY_DUMP=<dir>` writes the box around the
+                    // differing pixels (padded) from both frames as PPMs.
+                    if let Ok(dir) = std::env::var("VERIFY_DUMP") {
+                        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+                        for (i, (p, q)) in a.iter().zip(b.iter()).enumerate() {
+                            if p != q && i / w >= top {
+                                x0 = x0.min(i % w);
+                                y0 = y0.min(i / w);
+                                x1 = x1.max(i % w + 1);
+                                y1 = y1.max(i / w + 1);
+                            }
+                        }
+                        let h = a.len() / w;
+                        let (x0, y0) = (x0.saturating_sub(40), y0.saturating_sub(40));
+                        let (x1, y1) = ((x1 + 40).min(w), (y1 + 40).min(h));
+                        static K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let k = K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for (tag, px) in [("inc", a), ("full", b)] {
+                            let mut out = format!("P6\n{} {}\n255\n", x1 - x0, y1 - y0).into_bytes();
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    let c = px[y * w + x];
+                                    out.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+                                }
+                            }
+                            let _ = std::fs::write(format!("{dir}/v{k:03}-{tag}-{x0}-{y0}.ppm"), out);
+                        }
+                    }
                 }
                 eprintln!(
                     "verify: {diff} px differ on the land, {sky} in the sky band (first {first:?}, {} damage rects) {samples:?}",
@@ -4225,8 +5769,44 @@ impl WallpaperState {
                 }
             }
         }
+        // B147: the tray's jump-to-incident mark: a pulsing ring at the
+        // dispatch's tile. Like the wildlife, its last frame's pixels are
+        // restored from the scene before it draws again.
+        {
+            let fb_bounds = Rect::from_size(self.current_fb.w, self.current_fb.h);
+            for r in self.spot_dirty.drain(..) {
+                let r = r.intersect(&fb_bounds);
+                if !r.is_empty() {
+                    self.scene.composite_rect(&mut self.current_fb, r);
+                    damage.push(r);
+                }
+            }
+            if let Some((tx, ty, t0)) = self.spot {
+                let age = t0.elapsed().as_secs_f32();
+                if age >= SPOT_SECS {
+                    self.spot = None;
+                } else if let Some(sim) = self.sim.as_ref() {
+                    let lvl = sim.map.surface_level_at(tx as f32 + 0.5, ty as f32 + 0.5);
+                    let p = self
+                        .scene
+                        .cam
+                        .project(tx as f32 + 0.5, ty as f32 + 0.5, render::iso::level_px(lvl));
+                    let r = draw_dispatch_mark(&mut self.current_fb, p, age);
+                    let r = r.intersect(&fb_bounds);
+                    if !r.is_empty() {
+                        self.spot_dirty.push(r);
+                        damage.push(r);
+                    }
+                    // The ring pulses, so the next frame is worth drawing.
+                    self.needs_composite = true;
+                } else {
+                    self.spot = None;
+                }
+            }
+        }
         let t_comp = Instant::now();
         self.timing.hit(|t| &mut t.comp, t_comp - t1);
+        step_note("comp", t_comp - t1);
         if full {
             // B61f: the frames that cost the whole frame get their own row.
             self.timing.full_n += 1;
@@ -4258,6 +5838,7 @@ impl WallpaperState {
         }
         let t2 = Instant::now();
         self.timing.hit(|t| &mut t.weather, t2 - t_comp);
+        step_note("weather", t2 - t_comp);
         if nothing_changed {
             // Nothing moved: no hash, no present, no damage.
             self.needs_composite = false;
@@ -4281,7 +5862,8 @@ impl WallpaperState {
         // B61e: when a moving layer changed this frame, some pixel changed by
         // construction and the hash (0.7-1.2 ms on a rush-hour frame, more than
         // the export it guards) has nothing left to tell us.
-        let known_change = !full && moving_changed_hint;
+        // B269: so does a step of the light fade, which is a whole frame of pixels to hash (5 ms).
+        let known_change = if full { self.scene.tint_fade() < 1.0 } else { moving_changed_hint };
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |w: u64| {
             hash ^= w;
@@ -4318,6 +5900,7 @@ impl WallpaperState {
         }
         let t_hash = Instant::now();
         self.timing.hit(|t| &mut t.hash, t_hash - t2);
+        step_note("hash", t_hash - t2);
         if full {
             self.timing.full_hash += (t_hash - t2).as_secs_f64() * 1e3;
         }
@@ -4349,6 +5932,7 @@ impl WallpaperState {
                 self.export_plugin_frame(&damage, full);
                 let d = te.elapsed();
                 self.timing.hit(|t| &mut t.export, d);
+                step_note("export", d);
                 if full {
                     self.timing.full_export += d.as_secs_f64() * 1e3;
                 }
@@ -4435,19 +6019,21 @@ impl WallpaperState {
             if !head.configured || head.frame_pending || head.last_drawn_seq >= self.frame_seq {
                 continue;
             }
+            let Some(wl) = self.wl.as_mut() else { break };
+            let Some(wh) = head.wl.as_ref() else { continue };
 
-            let Some(buffers) = &head.buffers else {
+            let Some(buffers) = &wh.buffers else {
                 continue;
             };
 
             if buffers.is_empty() {
                 continue;
             }
-            let (buf, canvas) = if let Some(c) = buffers[0].canvas(&mut self.slot_pool) {
+            let (buf, canvas) = if let Some(c) = buffers[0].canvas(&mut wl.slot_pool) {
                 (&buffers[0], c)
             } else {
                 buffers[0].deactivate().ok();
-                match buffers[0].canvas(&mut self.slot_pool) {
+                match buffers[0].canvas(&mut wl.slot_pool) {
                     Some(c) => (&buffers[0], c),
                     None => continue,
                 }
@@ -4499,21 +6085,21 @@ impl WallpaperState {
                 }
             }
 
-            match buf.attach_to(head.layer.wl_surface()) {
+            match buf.attach_to(wh.layer.wl_surface()) {
                 Ok(()) => {
                     let px_w = (head.logical_size.0 * head.scale_factor as u32) as i32;
                     let px_h = (head.logical_size.1 * head.scale_factor as u32) as i32;
                     if head_full || head_damage.is_empty() {
-                        head.layer.wl_surface().damage(
+                        wh.layer.wl_surface().damage(
                             0,
                             0,
                             head.logical_size.0 as i32,
                             head.logical_size.1 as i32,
                         );
-                        head.layer.wl_surface().damage_buffer(0, 0, px_w, px_h);
+                        wh.layer.wl_surface().damage_buffer(0, 0, px_w, px_h);
                     } else {
                         for d in &head_damage {
-                            head.layer.wl_surface().damage_buffer(
+                            wh.layer.wl_surface().damage_buffer(
                                 d.x0,
                                 d.y0,
                                 (d.x1 - d.x0).max(1),
@@ -4521,12 +6107,12 @@ impl WallpaperState {
                             );
                         }
                     }
-                    head.layer
+                    wh.layer
                         .wl_surface()
-                        .frame(&self.qh, head.layer.wl_surface().clone());
+                        .frame(&wl.qh, wh.layer.wl_surface().clone());
                     head.frame_pending = true;
                     head.frame_requested_at = Some(Instant::now());
-                    head.layer.commit();
+                    wh.layer.commit();
                     head.last_drawn_seq = self.frame_seq;
                     any_presented = true;
                 }
@@ -4538,6 +6124,7 @@ impl WallpaperState {
 
         let t3 = Instant::now();
         self.timing.hit(|t| &mut t.present, t3 - t_present_start);
+        step_note("present", t3 - t_present_start);
 
         // The Plasma plugin path (D49): a fresh picture goes to the frame
         // directory whether or not a layer surface took it.
@@ -4546,6 +6133,7 @@ impl WallpaperState {
             self.export_plugin_frame(&damage, full);
             let d = te.elapsed();
             self.timing.hit(|t| &mut t.export, d);
+            step_note("export", d);
         }
 
         if any_presented {
@@ -4568,12 +6156,18 @@ impl CompositorHandler for WallpaperState {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        if let Some(head) = self.heads.iter_mut().find(|h| h.layer.wl_surface() == surface) {
+        if let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|h| h.wl.as_ref().is_some_and(|w| w.layer.wl_surface() == surface))
+        {
             let f = new_factor.max(1);
             if head.scale_factor != f {
                 log::info!("Head '{}' scale factor changed to {}", head.name, f);
                 head.scale_factor = f;
-                head.buffers = None;
+                if let Some(w) = head.wl.as_mut() {
+                    w.buffers = None;
+                }
                 self.check_geometry_change();
             }
         }
@@ -4595,10 +6189,14 @@ impl CompositorHandler for WallpaperState {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if let Some(head) = self.heads.iter_mut().find(|h| h.layer.wl_surface() == surface) {
+        if let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|h| h.wl.as_ref().is_some_and(|w| w.layer.wl_surface() == surface))
+        {
             head.frame_pending = false;
             head.frame_requested_at = None;
-            if let Some(buffers) = &head.buffers {
+            if let Some(buffers) = head.wl.as_ref().and_then(|w| w.buffers.as_ref()) {
                 if let Some(b) = buffers.first() {
                     b.deactivate().ok();
                 }
@@ -4628,7 +6226,8 @@ impl CompositorHandler for WallpaperState {
 #[cfg(target_os = "linux")]
 impl OutputHandler for WallpaperState {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        // Only a Wayland event reaches this handler, so the parts exist.
+        &mut self.wl.as_mut().expect("Wayland handler without a connection").output_state
     }
 
     fn new_output(
@@ -4647,8 +6246,12 @@ impl OutputHandler for WallpaperState {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if let Some(info) = self.output_state.info(&output) {
-            if let Some(head) = self.heads.iter_mut().find(|h| h.wl_output == output) {
+        if let Some(info) = self.wl.as_ref().and_then(|w| w.output_state.info(&output)) {
+            if let Some(head) = self
+                .heads
+                .iter_mut()
+                .find(|h| h.wl.as_ref().is_some_and(|w| w.wl_output == output))
+            {
                 if let Some(name) = info.name {
                     head.name = name;
                 }
@@ -4675,7 +6278,8 @@ impl OutputHandler for WallpaperState {
         output: wl_output::WlOutput,
     ) {
         log::info!("OutputHandler: output destroyed");
-        self.heads.retain(|h| h.wl_output != output);
+        self.heads
+            .retain(|h| h.wl.as_ref().is_none_or(|w| w.wl_output != output));
         self.check_geometry_change();
     }
 }
@@ -4684,7 +6288,8 @@ impl OutputHandler for WallpaperState {
 impl LayerShellHandler for WallpaperState {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         log::info!("Layer surface closed");
-        self.heads.retain(|h| h.layer != *layer);
+        self.heads
+            .retain(|h| h.wl.as_ref().is_none_or(|w| w.layer != *layer));
         self.check_geometry_change();
     }
 
@@ -4700,7 +6305,11 @@ impl LayerShellHandler for WallpaperState {
         if std::env::var("CITYLIVE_DEBUG").is_ok() {
             eprintln!("debug: configure {w}x{h}");
         }
-        if let Some(head) = self.heads.iter_mut().find(|h| h.layer == *layer) {
+        if let Some(head) = self
+            .heads
+            .iter_mut()
+            .find(|h| h.wl.as_ref().is_some_and(|w| w.layer == *layer))
+        {
             if w > 0 && h > 0 {
                 head.logical_size = (w, h);
             }
@@ -4713,7 +6322,7 @@ impl LayerShellHandler for WallpaperState {
 #[cfg(target_os = "linux")]
 impl ShmHandler for WallpaperState {
     fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm
+        &mut self.wl.as_mut().expect("Wayland handler without a connection").shm
     }
 }
 
@@ -4740,7 +6349,11 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for WallpaperSt
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(head) = state.heads.iter_mut().find(|h| &h.wl_output == output) {
+        if let Some(head) = state
+            .heads
+            .iter_mut()
+            .find(|h| h.wl.as_ref().is_some_and(|w| &w.wl_output == output))
+        {
             match event {
                 zxdg_output_v1::Event::LogicalPosition { x, y } => {
                     head.logical_pos = (x, y);
@@ -4778,7 +6391,7 @@ delegate_registry!(WallpaperState);
 #[cfg(target_os = "linux")]
 impl ProvidesRegistryState for WallpaperState {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
+        &mut self.wl.as_mut().expect("Wayland handler without a connection").registry_state
     }
     registry_handlers![OutputState];
 }
@@ -4893,15 +6506,20 @@ pub fn run(config: WallpaperConfig) -> Result<RunStats, Box<dyn std::error::Erro
 
     let initial_outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
 
+    let slot_pool =
+        SlotPool::new(1920 * 1080 * 4 * 4, &shm).map_err(|e| format!("SHM slot pool error: {e}"))?;
     let mut state = WallpaperState::new(
         config.clone(),
-        registry_state,
-        output_state,
-        compositor_state,
-        layer_shell,
-        xdg_output_manager,
-        shm,
-        qh,
+        Some(WlParts {
+            registry_state,
+            output_state,
+            compositor_state,
+            layer_shell,
+            xdg_output_manager,
+            shm,
+            slot_pool,
+            qh,
+        }),
     );
 
     if std::env::var("CITYLIVE_DEBUG").is_ok() {
@@ -4995,6 +6613,7 @@ pub fn run_loop(
         state.print_mem_report();
     }
 
+    let mut first_frame_logged = false;
     loop {
         let t_loop = Instant::now();
         if sampler_path.is_some() && !sampler_armed && state.started_at.elapsed() > Duration::from_secs(20) {
@@ -5087,6 +6706,7 @@ pub fn run_loop(
                     }
                     state.tl_recorder = None;
                     state.tl_day = None;
+                    state.archived_sav = None;
                     state.sim = None;
                     state.current_union = None;
                     state.layout_settle = Some(Instant::now());
@@ -5107,6 +6727,14 @@ pub fn run_loop(
                     let d = worlds_dir(&state.config.save_path);
                     let _ = std::fs::create_dir_all(&d);
                     xdg_open(&d);
+                }
+                TrayAction::JumpTo { x, y } => {
+                    // B147: a dispatch was clicked. The wallpaper is the whole
+                    // map (D142), so there is nothing to pan to: mark the tile
+                    // on the ground for a few seconds instead.
+                    state.spot = Some((x, y, Instant::now()));
+                    state.needs_composite = true;
+                    println!("tray: dispatch at {x},{y} marked on the wallpaper");
                 }
                 TrayAction::Quit => {
                     TERMINATING.store(true, Ordering::Relaxed);
@@ -5144,6 +6772,9 @@ pub fn run_loop(
         let now = Instant::now();
         let real_dt = now.duration_since(state.last_sim_step).as_secs_f64();
         state.last_sim_step = now;
+        // B269: a late frame's extra time is worked off over the next frames, people and traffic alike.
+        let smooth = state.config.fps > 0 && !state.hidden && state.animation_live() && !render::b261_off("pacing");
+        let real_dt = state.motion.step(real_dt, frame_interval.as_secs_f64(), smooth);
 
         if let Some(sim) = &mut state.sim {
             let ts = Instant::now();
@@ -5152,14 +6783,76 @@ pub fn run_loop(
                 state.idle.is_some(),
                 state.idle.as_ref().and_then(|w| w.idle_for()),
             );
+            // B106 item 9 (D100): the city's time of day is the real local clock
+            // (a pinned `--sim-hour` keeps the test knob's own clock).
             let sim_dt = real_dt * state.config.speed * speed_now * idle_mult;
-            sim.advance(sim_dt);
+            if state.config.sim_hour.is_none() {
+                // D100/B241 (D192): the real clock at every pace. The day's
+                // routines run on the motion clock, which moves at real speed
+                // at every pace now, so the fastest pace no longer needs (or
+                // gets) a clock of its own: commuters set out at the real rush
+                // hour under the real sky. B211: the town keeps the place's
+                // civil clock (DST included), so the day the clocks change the
+                // commute moves against the sun.
+                if state.config.time_override.is_some() || render::b261_off("clock") {
+                    // A pinned `--time` is one instant. (CITYLIVE_B261_OFF=clock: the base's clock, for A/B runs.)
+                    let ms = sky::clock_ms(
+                        state.config.time_override.as_deref(),
+                        state.config.date_override.as_deref(),
+                        state.config.lon,
+                    );
+                    sim.set_real_clock(state.cal.civil_hour(ms, state.config.lon) as f64);
+                } else {
+                    // B280: to the millisecond, and never stepped: one clock for people and traffic.
+                    sim.follow_real_clock(state.cal.civil_hour_now(state.config.lon), real_dt, sim_dt);
+                }
+            }
+            // B106/B198/B200: raw real_dt drives world life; archive before the ending begins.
+            if let Some(archived) = step_and_archive(sim, &state.config.save_path, real_dt, sim_dt) {
+                state.archived_sav = Some(archived);
+                let _ = sim.save(&config.save_path);
+                if state.current_union.is_some() {
+                    let lp = world_save_path(&config.save_path, sim.map.w, sim.map.h);
+                    let _ = sim.save(&lp);
+                }
+            }
             let d = ts.elapsed();
             state.timing.hit(|t| &mut t.sim_step, d);
-            let changes = sim.take_changes();
+            step_note("sim_step", d);
+            let mut changes = sim.take_changes();
+            // B269 (measuring only): CITYLIVE_TOUCH=<tiles>,<second>: that many tiles change at once, as on
+            // a big day of the city's.
+            static TOUCH: std::sync::OnceLock<Option<(usize, u64)>> = std::sync::OnceLock::new();
+            let touch = *TOUCH.get_or_init(|| {
+                let v = std::env::var("CITYLIVE_TOUCH").ok()?;
+                let (n, s) = v.split_once(',')?;
+                Some((n.parse().ok()?, s.parse().ok()?))
+            });
+            if let Some((n, sec)) = touch {
+                static DONE: AtomicBool = AtomicBool::new(false);
+                if state.started_at.elapsed().as_secs() >= sec && !DONE.swap(true, Ordering::Relaxed) {
+                    let (w, h) = (sim.map.w, sim.map.h);
+                    let free: Vec<(i32, i32)> = (0..w * h).map(|i| (i % w, i / w)).filter(|&(x, y)| matches!(sim.map.at(x, y).kind, map::Kind::Grass | map::Kind::Sand)).collect();
+                    let step = (free.len() / n.max(1)).max(1);
+                    for &(x, y) in free.iter().step_by(step).take(n) {
+                        let mut t = sim.map.at(x, y);
+                        t.kind = map::Kind::Gravel;
+                        sim.map.set(x, y, t);
+                        changes.push((x, y));
+                    }
+                }
+            }
             if !changes.is_empty() {
-                for (tx, ty) in changes {
-                    state.scene.set_tile(tx, ty, sim.map.at(tx, ty));
+                step_info(|| format!("sim tile changes {}", changes.len()));
+                let tiles: Vec<_> = changes.into_iter().map(|(x, y)| (x, y, sim.map.at(x, y))).collect();
+                if render::b261_off("batch") {
+                    let t0 = Instant::now();
+                    for &(x, y, t) in &tiles {
+                        state.scene.set_tile(x, y, t);
+                    }
+                    step_note("set_tile(each)", t0.elapsed());
+                } else {
+                    timed_step!("set_tiles", state.scene.set_tiles(&tiles));
                 }
                 state.update_city();
                 // No unconditional composite: `has_dirty` below decides, and a
@@ -5172,24 +6865,9 @@ pub fn run_loop(
         // one is founded with the same machinery a "new city" uses.
         if let Some(rb) = state.sim.as_mut().and_then(|s| s.rebirth()) {
             println!("world ended: {}", rb.ended);
+            let archived = state.archived_sav.take();
             if let Some(sim) = &state.sim {
-                match archive_world(sim, &state.config.save_path) {
-                    Ok(p) => {
-                        println!("world archived: {}", p.display());
-                        match archive_chronicle(sim, &p, &state.config.save_path) {
-                            Ok(d) => println!("chronicle written: {}", d.display()),
-                            Err(e) => eprintln!("chronicle not written ({e})"),
-                        }
-                        // The archive is the move: the live saves are now its copies.
-                        let _ = std::fs::remove_file(&state.config.save_path);
-                        let _ = std::fs::remove_file(world_save_path(&state.config.save_path, sim.map.w, sim.map.h));
-                    }
-                    Err(e) => {
-                        // Never lose a world: keep the live save and do not found
-                        // the next one until the archive can be written.
-                        eprintln!("world archive failed ({e}); keeping the save");
-                    }
-                }
+                retire_finished_world_with(sim, &state.config.save_path, archived.as_deref());
             }
             state.rebirth = Some(rb);
             state.sim = None;
@@ -5219,7 +6897,8 @@ pub fn run_loop(
             state.gameday_tick();
             let holiday = if state.config.holidays {
                 holiday_story_index(
-                    holiday_look(
+                    holiday_look_in(
+                        Some(&state.cal.region),
                         state.config.time_override.as_deref(),
                         state.config.date_override.as_deref(),
                     )
@@ -5228,11 +6907,32 @@ pub fn run_loop(
             } else {
                 None
             };
+            // B153a: the rarer weather, from the land's own translation of it.
+            let wt = state.wx_book_translated();
+            let ft = wt.flags();
+            let inten = weather_fx::Intensity::from_weather(&wt);
+            let sky = sim::SkyNote {
+                hail: ft.hail,
+                glaze: state.scene.weather().glaze,
+                blizzard: inten.blizzard,
+                gale: inten.gale,
+                heat: inten.heat,
+                cold: inten.cold,
+                storm: ft.thunder,
+                // D140: the pack the people wade in.
+                snow_cm: state.scene.weather().depth_cm,
+            };
             if let Some(sim) = state.sim.as_mut() {
                 let f = state.wx_last.flags();
-                sim.note_weather(state.wx_last.temp, f.thunder, f.snow);
+                sim.note_weather_ex(state.wx_last.temp, f.thunder, f.snow, &sky);
+                // B207 r3: the snowmen and the sledging the town can see.
+                let (snowmen, snowman_at, sledging_at) = state.scene.winter_play();
+                sim.note_snow_play(snowmen, snowman_at, sledging_at);
                 // B75: umbrellas in the rain (or the snow).
                 sim.set_wet(f.rain || f.drizzle || f.snow || f.thunder);
+                sim.set_snow_depth(state.scene.weather().depth_cm);
+                // B94: and the drivers' visibility.
+                sim.set_fog(if f.fog || f.dust { 1.0 } else { 0.0 });
                 // B79: the sea's mood: the air temperature decides who swims
                 // and how many boats are out; a thunderstorm or a gale clears
                 // the water.
@@ -5247,8 +6947,56 @@ pub fn run_loop(
                     0.0
                 };
                 sim.set_sea_mood(state.wx_last.temp, storm);
+                // B215: the wind decides sailing days and keeps the fishing
+                // fleet in from Beaufort 7.
+                // B215 r2: on the southern hemisphere the view faces north,
+                // so the wind's bearing turns half round on the map.
+                sim.set_sea_latitude(state.config.lat);
+                if let Some(from) = state.wx_last.wind_dir {
+                    sim.set_sea_wind(from, state.wx_last.wind);
+                } else {
+                    sim.set_sea_wind(225.0, state.wx_last.wind);
+                }
                 // B76: the winter service comes out when snow is lying.
                 sim.set_snow(state.scene.weather().snow_cover);
+                sim.set_sky(&sky);
+                // B251 stage 3: the wind and the month the wildfires feel.
+                let month = state
+                    .config
+                    .date_override
+                    .as_deref()
+                    .and_then(|d| d.get(5..7))
+                    .and_then(|m| m.parse::<u8>().ok())
+                    .unwrap_or_else(|| {
+                        let days = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() / 86400)
+                            .unwrap_or(0);
+                        (((days % 365) as f32 / 30.44) as u8 + 1).min(12)
+                    });
+                sim.set_fire_air(state.wx_last.wind.max(state.wx_last.gust * 0.5), state.wx_last.wind_dir, month);
+                // B216: the airfield's wind, cold, precipitation and
+                // visibility (runway in use, de-icing, low-visibility lights)
+                // and its place (the runway designators' declination).
+                let year = {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    1970.0 + now_ms as f64 / (365.2425 * 86_400_000.0)
+                };
+                sim.set_air_weather(sim::airops::AirWx {
+                    wind_from: state.wx_last.wind_dir,
+                    wind_kmh: state.wx_last.wind,
+                    temp_c: (state.wx_last.temp - 32.0) * 5.0 / 9.0,
+                    precip: state.wx_last.precip,
+                    snowing: f.snow,
+                    visibility: state.wx_last.visibility,
+                    fog: f.fog,
+                    lat: state.config.lat,
+                    lon: state.config.lon,
+                    year,
+                });
                 if let Some(i) = holiday {
                     sim.note_holiday(i);
                 }
@@ -5324,6 +7072,14 @@ pub fn run_loop(
         // sleeping session) is the same as paused for the animation, and nothing
         // is composited or presented either.
         let paused = state.animation_paused || state.hidden;
+        // B249: the rooms behind the lit windows move on (a step every half
+        // second; a few small repaints when it comes).
+        if !paused && !warming {
+            state.scene.tick_interiors(real_dt as f32);
+            if state.scene.has_dirty() {
+                state.needs_composite = true;
+            }
+        }
 
         // Weather: once a second is plenty for a city sky, and a change of wet
         // roads, snow cover or cloud re-rasterises the ground once (P6).
@@ -5332,6 +7088,7 @@ pub fn run_loop(
             let t_wx = Instant::now();
             let wx_changed = state.weather_tick(1.0);
             stall("weather_tick", t_wx);
+            step_note("weather_tick", t_wx.elapsed());
             if wx_changed {
                 state.needs_composite = true;
             }
@@ -5354,6 +7111,36 @@ pub fn run_loop(
                         *g = Some(wx);
                     }
                 });
+            }
+        }
+        // B207 r2: the recent-weather anomaly for the blossom and leaf dates.
+        #[cfg(feature = "net")]
+        if now >= state.recent_next {
+            state.recent_next = now + Duration::from_secs(6 * 3600);
+            if state.config.weather.as_deref().unwrap_or("live") == "live" && state.config.date_override.is_none() {
+                let (lat, lon) = (state.config.lat, state.config.lon);
+                let slot = state.recent_shared.clone();
+                std::thread::spawn(move || {
+                    let client = world::UreqClient::new();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let cache = plat::cache_dir().join("open-meteo-recent.json");
+                    let a = world::recent::fetch(&client, lat, lon, now_ms, &cache);
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(a);
+                    }
+                });
+            }
+        }
+        #[cfg(feature = "net")]
+        if let Ok(mut g) = state.recent_shared.lock() {
+            if let Some(a) = g.take() {
+                if a != state.season_recent {
+                    state.season_recent = a;
+                    state.needs_composite = true;
+                }
             }
         }
         #[cfg(feature = "net")]
@@ -5396,31 +7183,89 @@ pub fn run_loop(
                 });
             }
         }
-        // B97: look for a newer release, off the render thread. Never while the
-        // wallpaper is hidden behind a full-screen app or a locked session.
-        #[cfg(feature = "net")]
-        if now >= state.upd_next {
-            if state.hidden || !state.settings.auto_update {
-                state.upd_next = now + Duration::from_secs(60);
-            } else {
-                state.upd_next = now + Duration::from_secs(update::POLL_SECS);
-                if !state.upd_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let busy = state.upd_busy.clone();
-                    std::thread::spawn(move || {
-                        let out = update::run_default(false);
-                        if out != update::Outcome::Throttled {
-                            println!("update: {}", out.describe());
-                        }
-                        busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                    });
-                }
+        // B97/B239: look for a newer release off the render thread; once one is
+        // downloaded and verified, stop at a quiet moment (shown, no ending
+        // under way): the loop ends, the world is saved, and the caller
+        // installs and starts the new version.
+        {
+            let quiet = update::agent::Quiet {
+                hidden: state.hidden,
+                busy: state.sim.as_ref().map(|s| update_unquiet(s.ending_phase().0)).unwrap_or(false),
+            };
+            if state.upd.tick(state.settings.auto_update, quiet) {
+                TERMINATING.store(true, Ordering::Relaxed);
             }
         }
         let found = state.loc_shared.lock().ok().and_then(|mut g| g.take());
         if let Some(r) = found {
             if state.settings.location.auto && !state.config.location_forced {
                 println!("location: {} ({}) {:.4}, {:.4}", r.name, r.describe(), r.lat, r.lon);
-                state.set_place(r.lat, r.lon);
+                // B197 round 2: a failed detection comes back as the Greenwich default;
+                // it must not undo the zone fallback (that put UTC's sun over a PC in
+                // another zone).
+                state.set_place(r.lat, place_lon(&r));
+                state.place_source = place_text(&r);
+                // B242: a new place means new local prices for the boards.
+                state.fuel_next = Instant::now();
+            }
+        }
+
+        // B242: the gas station price boards. This block reads the cached
+        // figure (or the bundled one) when the country changes or at start, and
+        // asks for the weekly refresh off-thread; the fetch's answer comes back
+        // through `fuel_shared` and is installed on this thread, which costs the
+        // boards' static layer one rebuild.
+        if now >= state.fuel_next {
+            // Recheck every six hours: the place can move (a detection) and the
+            // refresh is due weekly inside `refresh_due`.
+            state.fuel_next = now + Duration::from_secs(6 * 3600);
+            let l = state.settings.location.clone();
+            let eff = locate::effective(
+                l.auto && !state.config.location_forced,
+                state.config.lat,
+                state.config.lon,
+                &l.name,
+                &locate::cache_path(),
+            );
+            let place = fuelprice::Place::new(eff.lat, eff.lon, eff.name);
+            let iso = fuelprice::country_of(&place).map(|c| c.iso2.to_string());
+            if iso != state.fuel_country {
+                // First run, or the city stands somewhere else now: the boards
+                // show the new country's own figure from cache, with no fetch.
+                // B215: the buoyage region follows the country.
+                if let (Some(sim), Some(c)) = (state.sim.as_mut(), iso.as_deref()) {
+                    sim.set_sea_country(c);
+                }
+                state.fuel_country = iso;
+                let sign = fuelprice::sign_for(&place, &fuelprice::cache_path());
+                if state.scene.set_fuel_sign(sign) {
+                    state.needs_composite = true;
+                }
+            }
+            #[cfg(feature = "net")]
+            {
+                let cache = fuelprice::cache_path();
+                if fuelprice::refresh_due(locate::now_secs(), &place, &cache)
+                    && !state.fuel_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let slot = state.fuel_shared.clone();
+                    let busy = state.fuel_busy.clone();
+                    std::thread::spawn(move || {
+                        let sign = fuelprice::refresh(&place, &cache, locate::now_secs());
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(sign);
+                        }
+                        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+            }
+        }
+        if let Ok(mut g) = state.fuel_shared.lock()
+            && let Some(sign) = g.take()
+        {
+            // The weekly figures: one rebuild, then the boards are current.
+            if state.scene.set_fuel_sign(sign) {
+                state.needs_composite = true;
             }
         }
 
@@ -5458,10 +7303,7 @@ pub fn run_loop(
         // walkers' legs, wheels, waves, rain and wildlife all run in step and
         // smoothly. `animate` returns true when a pixel changed.
         if frame_due && !warming && !paused && state.animation_live() {
-            let dt = now
-                .duration_since(state.last_anim)
-                .as_secs_f32()
-                .clamp(0.0, 0.25);
+            let dt = state.motion.take().clamp(0.0, 0.25) as f32;
             state.last_anim = now;
             frame_worked = true;
             let t_an = Instant::now();
@@ -5513,18 +7355,19 @@ pub fn run_loop(
             state.timing.cpu_render += thread_cpu_ms() - c_rp;
             stall("render_and_present", t_rp);
             flush();
+            // B239: one line, so a restart (an update) can be timed from the log.
+            if !first_frame_logged && state.sim.is_some() {
+                first_frame_logged = true;
+                println!("first city frame presented {:.2} s after start", state.started_at.elapsed().as_secs_f64());
+            }
         }
-        if frame_worked && !state.hidden && state.config.fps > 0 && state.started_at.elapsed() > Duration::from_secs(12) {
+        if frame_worked && !state.hidden && state.config.fps > 0 && state.started_at.elapsed() > Duration::from_secs(12)
+            // B269: a light fade is whole frames of the city's own, which no thinning of water makes cheaper.
+            && state.scene.tint_fade() >= 1.0
+        {
             let busy = frame_t0.elapsed();
             if let Some((from, to)) = state.load.frame(busy, frame_late, frame_interval) {
-                eprintln!(
-                    "load: frames are missing their deadline ({:.1} ms of work, {:.1} ms late): level {} -> {} ({})",
-                    busy.as_secs_f64() * 1e3,
-                    frame_late.as_secs_f64() * 1e3,
-                    from,
-                    to,
-                    state.load.describe()
-                );
+                eprintln!("{} ({:.0} ms of work, {:.0} ms late)", state.load.change_line(from, to), busy.as_secs_f64() * 1e3, frame_late.as_secs_f64() * 1e3);
             }
         }
 
@@ -5575,6 +7418,12 @@ pub fn run_loop(
         } else {
             timeout
         };
+        // B261: what a frame that took more than 25 ms of work was made of.
+        if state.stats_collector.enabled {
+            if let Some((ms, line)) = take_slow_frame(t_loop.elapsed(), thread_cpu_ms() - c_loop, state.started_at.elapsed().as_secs_f64(), 25.0) {
+                state.stats_collector.record_slow(ms, line);
+            }
+        }
         let c_dp = thread_cpu_ms();
         let dispatched = dispatch(&mut state, timeout);
         state.timing.cpu_dispatch += thread_cpu_ms() - c_dp;
@@ -5785,7 +7634,7 @@ mod idle_tests {
                 let ws = figures(&sim);
                 let changed = ws.as_slice() != scene.people_snapshot();
                 let n = ws.len();
-                scene.set_people(&ws, sim.smooth_time() as f32);
+                scene.set_people(&ws, sim.motion_smooth() as f32);
                 if changed && n > 0 {
                     scene.composite(&mut fb);
                     composites += 1;
@@ -5848,6 +7697,65 @@ mod b50_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// B106 item 1: when the archive cannot be written the live saves must still
+    /// leave the load path, or the finished world reloads and rebirths forever.
+    #[test]
+    fn a_failed_archive_is_survived_not_looped() {
+        let dir = std::env::temp_dir().join(format!("citylive-b106-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("city.sav");
+        let mut s = sim::Sim::new(5, sim::Pace::Month, 41, 41);
+        s.ending.world_days = 1.0;
+        s.run_to(2.0 * 86400.0);
+        s.stage_ending(sim::ending::Ending::Decline, sim::ending::Phase::Done, 0.5);
+        let layout = world_save_path(&live, s.map.w, s.map.h);
+        s.save(&live).unwrap();
+        s.save(&layout).unwrap();
+        // `worlds` is a plain file, so the archive directory cannot be made.
+        std::fs::write(dir.join("worlds"), b"in the way").unwrap();
+        assert!(archive_world(&s, &live).is_err());
+        let r = retire_finished_world(&s, &live);
+        assert!(matches!(r, Retired::Parked(_)), "{r:?}");
+        assert!(!live.exists() && !layout.exists(), "the finished world must not be loadable again");
+        if let Retired::Parked(p) = r {
+            assert!(sim::Sim::load(&p).is_ok(), "and the save is kept");
+        }
+        // A second world's end does the same: no panic, no stale save.
+        s.save(&live).unwrap();
+        retire_finished_world(&s, &live);
+        assert!(!live.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B106 item 2: the pace the user chose wins over the pace in the save, from
+    /// the first second (the catch-up included); the save restores the city only.
+    #[test]
+    fn the_chosen_pace_wins_over_the_saved_pace() {
+        let dir = std::env::temp_dir().join(format!("citylive-b106-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("city.sav");
+        let mut s = sim::Sim::new(5, sim::Pace::Day, 41, 41);
+        s.ending.world_days = 1e9;
+        s.run_to(86400.0);
+        s.save(&file).unwrap();
+        let mut back = sim::Sim::load(&file).unwrap();
+        assert_eq!(back.pace, sim::Pace::Day, "the file really carries the old pace");
+        // The save is an hour old: away for 3600 real seconds.
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(f);
+        let t0 = back.time;
+        restore_saved_city(&mut back, sim::Pace::Month, &file);
+        assert_eq!(back.pace, sim::Pace::Month, "the chosen pace is in force");
+        // At month pace (1x) an hour away is an hour of city time, not the 30
+        // hours a day-paced catch-up gives.
+        let gained = back.time - t0;
+        assert!((3590.0..3700.0).contains(&gained), "caught up {gained} s, expected about 3600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// B51: a finished world's folder holds the chronicle and, when the world
     /// recorded one, the timelapse as a GIF (the raw file is consumed).
     #[test]
@@ -5886,6 +7794,168 @@ mod b50_tests {
             std::fs::read(&sav).unwrap(),
             "the copy is the same save"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B198: offline catch-up at month pace never shortens real world life, and
+    /// restoring a past-due save pushes its ending to at least 7 days after load.
+    #[test]
+    fn b198_catch_up_and_past_due_restore_do_not_end_early() {
+        let dir = std::env::temp_dir().join(format!("citylive-b198-present-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("city.sav");
+        let s = sim::Sim::new(5, sim::Pace::Month, 41, 41);
+        let planned_days = s.ending.world_days;
+        s.save(&file).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
+        drop(f);
+        let mut back = sim::Sim::load(&file).unwrap();
+        restore_saved_city(&mut back, sim::Pace::Month, &file);
+        assert!(back.time >= 9.9 * 86400.0, "sim time caught up: {}", back.time);
+        assert_eq!(back.ending.real_secs, 0.0, "catch-up does not burn real world life");
+        assert_eq!(back.ending_phase().0, sim::ending::Phase::Living);
+        assert!((back.real_days_left() - planned_days).abs() < 1e-6);
+
+        // Past-due pre-v23 save (like Foxcreek at 38 days).
+        let past_file = dir.join("foxcreek.sav");
+        let mut old = sim::Sim::new(11, sim::Pace::Month, 41, 41);
+        old.run_to(38.0 * 86400.0);
+        old.save(&past_file).unwrap();
+        let mut bytes = std::fs::read(&past_file).unwrap();
+        bytes[4..8].copy_from_slice(&22u32.to_le_bytes());
+        bytes.truncate(bytes.len() - 9);
+        // B223/B248: a pre-v29 save has no world recipe after the land byte
+        // (magic, version, seed, time, pace, w, h, fx, fy, land; then len + recipe).
+        let at = 4 + 4 + 8 + 8 + 1 + 4 + 4 + 4 + 4 + 1;
+        let n = bytes[at] as usize;
+        bytes.drain(at..at + 1 + n);
+        std::fs::write(&past_file, &bytes).unwrap();
+        let mut loaded = sim::Sim::load(&past_file).unwrap();
+        restore_saved_city(&mut loaded, sim::Pace::Month, &past_file);
+        assert_eq!(loaded.ending_phase().0, sim::ending::Phase::Living);
+        assert!(loaded.real_days_left() >= 7.0, "left {}", loaded.real_days_left());
+        assert!(loaded.rebirth().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B200: archiving when the ending begins writes the lived world before
+    /// warning, spectacle or morph change anything; after morph and rebirth,
+    /// zero lamps or signals remain on non-lane tiles and the archive is intact.
+    #[test]
+    fn b200_archive_matches_pre_ending_state_and_morph_leaves_zero_orphans() {
+        let dir = std::env::temp_dir().join(format!("citylive-b200-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("city.sav");
+
+        let mut s = sim::Sim::with_focus_in(7, sim::Pace::Month, 61, 61, (30.0, 30.0), Some(map::Biome::Temperate));
+        s.ending.kind = sim::ending::Ending::Decline;
+        s.ending.next_biome = map::Biome::Desert;
+        s.ending.world_days = 15.0;
+        // Grow a real town with lots, paved lanes, trees and street lamps.
+        s.run_to(13.0 * 86400.0);
+        assert!(!s.lots.is_empty(), "town has lots");
+        assert!(!s.lane_tiles().is_empty(), "town has lanes");
+        assert!(!s.streetworks.lamps.is_empty(), "town has street lamps");
+
+        // Advance right up to the last few seconds before warning begins.
+        let rem = s.secs_until_ending();
+        assert!(rem > 60.0);
+        s.ending.real_secs += rem - 5.0;
+        assert!(step_and_archive(&mut s, &live, 1.0, 1.0).is_none());
+        assert_eq!(s.ending_phase().0, sim::ending::Phase::Living);
+
+        let pre_lots = s.lots.len();
+        let pre_lanes = s.lane_tiles().len();
+
+        // Step (< RESUME_GAP_SECS per tick) across the ending boundary and through morph to rebirth.
+        let mut archived_path: Option<PathBuf> = None;
+        // A reference save written at the exact instant the archive is written,
+        // so the archive can be compared to "what the game saved then" — tile
+        // props are not part of the save format (the ground regenerates from
+        // the seed on load, exactly as every live save does), so a saved world
+        // can only be compared to a saved world, at the same instant.
+        let mut ref_path: Option<PathBuf> = None;
+        let mut steps = 0;
+        while s.ending_phase().0 != sim::ending::Phase::Done {
+            if ref_path.is_none() {
+                // Mirror `step_and_archive`'s boundary split: advance to just
+                // before the warning begins and write the reference there, so
+                // the archive below is written from the identical state.
+                let rem = s.secs_until_ending();
+                if rem <= 100.0 {
+                    let pre_real = (rem - 1e-6).max(0.0);
+                    s.advance_live_resumed(pre_real, pre_real);
+                    if s.ending_phase().0 == sim::ending::Phase::Living {
+                        let r = dir.join("reference-at-archive.sav");
+                        s.save(&r).unwrap();
+                        ref_path = Some(r);
+                    }
+                }
+            }
+            if let Some(p) = step_and_archive(&mut s, &live, 100.0, 100.0) {
+                assert!(archived_path.is_none(), "world must be archived once");
+                archived_path = Some(p);
+            }
+            steps += 1;
+            assert!(steps < 5000, "ending did not finish");
+        }
+        let archived_path = archived_path.expect("world was archived when the ending began");
+        assert!(archived_path.is_file());
+
+        // Retire at rebirth: must preserve the pre-ending archive, write the chronicle,
+        // and clean up live saves.
+        let layout = world_save_path(&live, s.map.w, s.map.h);
+        s.save(&live).unwrap();
+        s.save(&layout).unwrap();
+        let rb = s.rebirth().expect("rebirth available at Done");
+        let retired = retire_finished_world_with(&s, &live, Some(&archived_path));
+        assert_eq!(retired, Retired::Archived(archived_path.clone()));
+        assert!(!live.exists() && !layout.exists());
+
+        // Archive equals the pre-ending state: lots and lanes come off the
+        // in-memory sim (the format records them), trees come off the reference
+        // save written at the same instant (the format regenerates tile props
+        // from the seed on load, so a saved world can only be compared to a
+        // saved world).
+        let archived = sim::Sim::load(&archived_path).unwrap();
+        let archived_trees = archived.map.tiles.iter().filter(|t| t.prop.is_tree()).count();
+        assert_eq!(archived.lots.len(), pre_lots, "lots count changed in archive");
+        assert_eq!(archived.lane_tiles().len(), pre_lanes, "lanes count changed in archive");
+        assert_eq!(archived.ending_phase().0, sim::ending::Phase::Living);
+        let reference = sim::Sim::load(ref_path.as_ref().expect("reference save exists").as_path()).unwrap();
+        // The archive is the save of that instant (a hair inside it — the
+        // weather float may tick between the two writes, so bytes are not
+        // identical, but nothing structural is).
+        assert!((reference.ending.real_secs - archived.ending.real_secs).abs() < 1.0);
+        assert!((reference.time - archived.time).abs() < 1.0);
+        assert_eq!(
+            archived_trees,
+            reference.map.tiles.iter().filter(|t| t.prop.is_tree()).count(),
+            "trees differ from the reference save of that instant"
+        );
+
+        // Chronicle folder holds chronicle + copy of the pre-ending archive.
+        let folder = archived_path.with_extension("");
+        let md = std::fs::read_to_string(folder.join("chronicle.md")).unwrap();
+        assert!(md.contains(&rb.ended) || md.contains("The End"));
+        assert_eq!(
+            std::fs::read(folder.join(archived_path.file_name().unwrap())).unwrap(),
+            std::fs::read(&archived_path).unwrap()
+        );
+
+        // After morph and rebirth: 0 lamps or signals on non-lane tiles.
+        assert!(s.streetworks.lamps.iter().all(|&(x, y)| s.map.at(x, y).kind.is_lane()));
+        assert!(s.streetworks.lights.iter().all(|&(x, y)| s.map.at(x, y).kind.is_lane()));
+        assert!(s.traffic.signals.keys().all(|&(x, y)| s.map.at(x, y).kind.is_lane()));
+        assert!(s.streetworks.lamps.is_empty(), "morphed world still had lamps: {:?}", s.streetworks.lamps);
+        assert!(s.streetworks.lights.is_empty());
+        assert!(s.traffic.signals.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -5928,5 +7998,55 @@ mod frame_tests {
                 assert_eq!(s.in_frame(x, y, 0, 0), on, "{w}x{h}: tile {x},{y} at {sx},{sy}");
             }
         }
+    }
+}
+
+/// B178: the seed and land a rebirth can really found. Tries `seed`, then up to
+/// nine more derived seeds, with world generation (the only part that has ever
+/// panicked) under `catch_unwind`; a temperate world is the last resort.
+pub fn found_safely(seed: u64, biome: map::Biome, w: i32, h: i32) -> (u64, map::Biome) {
+    found_with(seed, biome, |s, b| {
+        std::panic::catch_unwind(|| map::generate_with(s, w, h, Some(b)).is_ok()).unwrap_or(false)
+    })
+}
+
+fn found_with(seed: u64, biome: map::Biome, mut ok: impl FnMut(u64, map::Biome) -> bool) -> (u64, map::Biome) {
+    let mut s = seed;
+    for attempt in 0..10 {
+        if ok(s, biome) {
+            return (s, biome);
+        }
+        eprintln!("rebirth: world generation failed for seed {s}, land {} (attempt {}/10)", biome.name(), attempt + 1);
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    }
+    eprintln!("rebirth: ten seeds failed; founding a temperate world");
+    (seed, map::Biome::Temperate)
+}
+
+#[cfg(test)]
+mod b178_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_generation_moves_to_the_next_seed_then_temperate() {
+        let mut calls = 0;
+        let r = found_with(5, map::Biome::Highlands, |_, _| {
+            calls += 1;
+            calls > 3
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(r.1, map::Biome::Highlands);
+        assert_ne!(r.0, 5);
+        let r = found_with(5, map::Biome::Highlands, |_, _| false);
+        assert_eq!(r, (5, map::Biome::Temperate));
+    }
+
+    #[test]
+    fn a_panic_is_catchable_in_release_and_the_fixed_seed_founds() {
+        // Fails under panic = "abort": the process would die here.
+        assert!(std::panic::catch_unwind(|| -> bool { panic!("probe") }).is_err());
+        let (s, b) = found_safely(15074383575420592619, map::Biome::Highlands, 16, 16);
+        assert_eq!(b, map::Biome::Highlands);
+        assert_eq!(s, 15074383575420592619);
     }
 }

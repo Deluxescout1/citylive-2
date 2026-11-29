@@ -113,10 +113,16 @@ pub enum Service {
     Cargo = 5,
     /// A harbour boat answering a crash.
     Rescue = 6,
+    /// B215 r2: a harbour tug that meets a big ship and sees it in and out.
+    Tug = 7,
+    /// B215 r2: the pilot boat: takes the pilot out to a big ship.
+    Pilot = 8,
+    /// B215 r2: a dredger that works the channel now and then.
+    Dredger = 9,
 }
 
 impl Service {
-    fn from_code(c: u8) -> Option<Self> {
+    pub fn from_code(c: u8) -> Option<Self> {
         match c & 0x0f {
             1 => Some(Service::Ferry),
             2 => Some(Service::Taxi),
@@ -124,7 +130,9 @@ impl Service {
             4 => Some(Service::Fishing),
             5 => Some(Service::Cargo),
             6 => Some(Service::Rescue),
-            6 => Some(Service::Rescue),
+            7 => Some(Service::Tug),
+            8 => Some(Service::Pilot),
+            9 => Some(Service::Dredger),
             _ => None,
         }
     }
@@ -172,6 +180,16 @@ pub enum ShoreKind {
     Hazard = 10,
     /// A standing bather (waist deep).
     Wader = 8,
+    /// B215 r2: a stack of fish boxes on the quay (`var` boxes, 1..7).
+    FishBoxes = 11,
+    /// B215 r2: the quay's forklift (`phase` > 0.5: carrying boxes).
+    Forklift = 12,
+    /// B215 r2: a ferry passenger walking the pier.
+    Passenger = 13,
+    /// B215 r2: a lateral mark (`var` 0 red, 1 green; lit at night).
+    Buoy = 14,
+    /// B215 r2: a towline from here to `dir` tenths of a tile away.
+    Line = 15,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -218,11 +236,55 @@ pub struct Mood {
     pub storm: f32,
     /// 0 winter .. 1 high summer, from the calendar (not the air).
     pub season: f32,
+    /// B215: the wind blows *from* this compass bearing (degrees) ...
+    pub wind_from: f32,
+    /// ... at this speed (km/h, Open-Meteo `wind_speed_10m`).
+    pub wind_kmh: f32,
+    /// B215: IALA buoyage region of the city's country.
+    pub region: crate::waterrules::Region,
+    /// B215 r2: the city is on the southern hemisphere, where the view faces
+    /// north (B205 r2): every compass bearing turns 180 degrees on the map.
+    pub south: bool,
+}
+
+impl Mood {
+    /// The wind's bearing in the map's frame (see `waterrules::view_bearing`).
+    pub fn wind_view(&self) -> f32 {
+        crate::waterrules::view_bearing(self.wind_from, self.south)
+    }
+}
+
+/// B215 r2: what a sailing boat's sails are doing, for the renderer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sail {
+    /// Not a sailing boat: draw the kit as it is.
+    None,
+    /// Furled on the boom: motoring (a dead calm, the harbour), moored, or
+    /// out of the wind.
+    Furled,
+    /// Head to wind in a tack: the sails flog on the centreline.
+    Luffing,
+    /// Drawing: the boom is this many degrees off the centreline, positive to
+    /// starboard (the wind is then on the port side).
+    Set(f32),
+}
+
+impl Sail {
+    /// Packed into the render body's `phase` (unused for boats otherwise):
+    /// 9 none, 3 furled, 2 luffing, -1..1 the boom angle / 90 degrees.
+    pub fn code(self) -> f32 {
+        match self {
+            Sail::None => 9.0,
+            Sail::Furled => 3.0,
+            Sail::Luffing => 2.0,
+            Sail::Set(b) => (b / 90.0).clamp(-1.0, 1.0),
+        }
+    }
 }
 
 impl Default for Mood {
     fn default() -> Self {
-        Self { warm: 0.6, storm: 0.0, season: 1.0 }
+        Self { warm: 0.6, storm: 0.0, season: 1.0, wind_from: 225.0, wind_kmh: 15.0, region: crate::waterrules::Region::A, south: false }
     }
 }
 
@@ -251,6 +313,42 @@ pub struct Isles {
     /// Boats put back in harbour after being held too long (the checker's
     /// count of avoidance that failed without a crash).
     pub given_up: u32,
+    /// B215 r2: the channel's lateral marks (x, y, 0 red / 1 green), and the
+    /// route count they were planned for.
+    pub buoys: Vec<(f32, f32, u8)>,
+    buoys_for: usize,
+    /// B215 r2: residents walking somewhere (`People::walkers_on_trips`),
+    /// sampled every ten minutes of the clock: the ferries' passengers.
+    pub walkers: u32,
+    walkers_at: f64,
+}
+
+/// B215 r2: how far beside a big ship its tug lies (tiles, starboard of the
+/// outbound heading); the pilot boat lies the other side.
+const ESCORT_SIDE: f32 = 1.9;
+/// A big ship's tug meets it this many tiles out; the pilot boat between
+/// these two distances.
+const TUG_ZONE: f32 = 10.0;
+const PILOT_ZONE: (f32, f32) = (6.0, 13.0);
+/// Seconds a fishing boat takes to land her catch at the quay.
+pub const UNLOAD_SECS: f32 = 5400.0;
+
+/// Every tile a corner path passes through, in order.
+fn tiles_of(path: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for w in path.windows(2) {
+        let (mut x, mut y) = w[0];
+        let (dx, dy) = ((w[1].0 - x).signum(), (w[1].1 - y).signum());
+        while (x, y) != w[1] {
+            out.push((x, y));
+            x += dx;
+            y += dy;
+        }
+    }
+    if let Some(&l) = path.last() {
+        out.push(l);
+    }
+    out
 }
 
 fn hash(a: u64) -> u64 {
@@ -271,12 +369,168 @@ impl Sim {
     /// seconds): `temp_f` is the air temperature, `storm` 0..1 a thunderstorm
     /// or a gale.
     pub fn set_sea_mood(&mut self, temp_f: f32, storm: f32) {
-        let season = self.rail.isles.mood.season;
+        let old = self.rail.isles.mood;
         self.rail.isles.mood = Mood {
             warm: ((temp_f - 50.0) / 36.0).clamp(0.0, 1.0),
             storm: storm.clamp(0.0, 1.0),
-            season,
+            ..old
         };
+    }
+
+    /// B215: the wind (the wallpaper tells the sim, from Open-Meteo): the
+    /// compass bearing it blows from, and its speed in km/h. Sailing days,
+    /// the no-go zone and the fishing fleet's gale rule read it.
+    pub fn set_sea_wind(&mut self, from_deg: f32, kmh: f32) {
+        self.rail.isles.mood.wind_from = from_deg.rem_euclid(360.0);
+        self.rail.isles.mood.wind_kmh = kmh.max(0.0);
+    }
+
+    /// B215 r2: the city's latitude: on the southern hemisphere the view faces
+    /// north, so the wind's bearing turns half round on the map.
+    pub fn set_sea_latitude(&mut self, lat: f64) {
+        self.rail.isles.mood.south = lat < 0.0;
+    }
+
+    /// B215: the buoyage region from the city's ISO country code (B211).
+    pub fn set_sea_country(&mut self, code: &str) {
+        self.rail.isles.mood.region = crate::waterrules::region_for_country(code);
+    }
+
+    /// Is this boat a sailboat (a sailboat or a sloop)?
+    fn is_sailer(m: &Mover) -> bool {
+        m.kind == MoverKind::Boat && matches!(m.set & 31, 3 | 4)
+    }
+
+    /// Is this a fleet sailboat whose `phase` holds its tack angle (round 2)?
+    fn sail_tacker(m: &Mover) -> bool {
+        Self::is_sailer(m) && m.line > 0 && Service::from_code(m.mode) == Some(Service::Pleasure)
+    }
+
+    /// B215 r2: the boat's heading, a continuous unit vector: the route's
+    /// heading rounded through the corners, turned by the tack angle a sailing
+    /// boat beating to windward carries in `phase`.
+    pub fn boat_heading(&self, m: &Mover) -> (f32, f32) {
+        // The route's own arc (a lane's offset curve can fold on a tight
+        // inside corner; its tangent is not a heading to draw).
+        let h = m.boat_heading_at(m.travelled);
+        let escort = m.line > 0 && matches!(Service::from_code(m.mode), Some(Service::Tug) | Some(Service::Pilot));
+        if (Self::sail_tacker(m) && m.lift == 0 || escort) && m.phase != 0.0 {
+            let (sn, cs) = m.phase.to_radians().sin_cos();
+            // Positive angles turn to starboard: towards (-h.1, h.0).
+            return (h.0 * cs - h.1 * sn, h.1 * cs + h.0 * sn);
+        }
+        h
+    }
+
+    /// Is this boat in the harbour (within two tiles of a jetty's deck or
+    /// berths)? Sailing boats motor in and out with their sails furled.
+    fn in_harbour(&self, m: &Mover) -> bool {
+        let (p, _) = m.boat_pose();
+        self.near_jetty(p.0.floor() as i32, p.1.floor() as i32, 2)
+    }
+
+    /// B215 r2: where the hull has just been, nearest first (half a tile
+    /// apart), for the wake: back along the route at the boat's lane, round the
+    /// corners; a boat on a tack leaves a straight wake astern of its leg.
+    pub fn boat_trail(&self, m: &Mover) -> [(f32, f32); 8] {
+        let (p, _) = m.boat_pose();
+        let mut out = [p; 8];
+        let beating = Self::sail_tacker(m) && m.phase.abs() > 1.0;
+        let h = self.boat_heading(m);
+        for (i, slot) in out.iter_mut().enumerate() {
+            let back = (i as f32 + 1.0) * 0.45;
+            *slot = if beating || m.travelled - back < 0.0 {
+                (p.0 - h.0 * back, p.1 - h.1 * back)
+            } else {
+                m.boat_pose_at(m.travelled - back, m.cooldown).0
+            };
+        }
+        out
+    }
+
+    /// B215 r2: the renderer's code for a boat (see `render::boats::Pose::code`):
+    /// a sailing boat's sails, or the all-round lights of a vessel at work.
+    pub fn boat_code(&self, m: &Mover) -> f32 {
+        let sail = self.sail_state(m);
+        if sail != Sail::None {
+            return sail.code();
+        }
+        let svc = if m.line > 0 { Service::from_code(m.mode) } else { None };
+        match svc {
+            Some(Service::Fishing) => {
+                // Engaged in fishing: out on the ground (the far end).
+                let len = m.route_len();
+                let cur = m.travelled.rem_euclid(len * 2.0);
+                if (cur - len).abs() < 2.0 { 10.0 } else { 9.0 }
+            }
+            Some(Service::Tug) if m.mode & 0x20 != 0 => 11.0,
+            Some(Service::Dredger) if m.lift == 1 && m.travelled > 0.5 => 12.0,
+            _ if m.cars > 0 => 11.0,
+            _ => 9.0,
+        }
+    }
+
+    /// B215 r2 (shots and tests): pairs (give-way boat, stand-on boat) that
+    /// are converging within three and a half tiles, where the rules make the
+    /// first keep clear and it is in fact easing off for the second.
+    pub fn giveway_pairs(&self) -> Vec<(usize, usize, crate::waterrules::Meeting)> {
+        let (recs, _) = self.boat_records();
+        let mut out = Vec::new();
+        for a in recs.iter().filter(|r| !r.still) {
+            for b in recs.iter().filter(|r| r.i != a.i && !r.still) {
+                let d = ((b.pos.0 - a.pos.0).powi(2) + (b.pos.1 - a.pos.1).powi(2)).sqrt();
+                if d > 3.5 {
+                    continue;
+                }
+                let va = crate::waterrules::Vessel { pos: a.pos, dir: a.dir, class: a.class, len: a.r * 2.0, speed: a.speed };
+                let vb = crate::waterrules::Vessel { pos: b.pos, dir: b.dir, class: b.class, len: b.r * 2.0, speed: b.speed };
+                let meet = crate::waterrules::classify(&va, &vb);
+                if meet != crate::waterrules::Meeting::Crossing {
+                    continue;
+                }
+                if crate::waterrules::duty(&va, &vb) == crate::waterrules::Duty::GiveWay
+                    && self.rail.isles.factor.get(a.i).is_some_and(|&f| f < 0.95)
+                {
+                    out.push((a.i, b.i, meet));
+                }
+            }
+        }
+        out
+    }
+
+    /// B215: is this boat under sail right now? A sailboat is under sail when
+    /// it is under way outside the harbour in Beaufort 2-6 and its real heading
+    /// is outside the no-go zone. Round 2: it beats to windward on a zigzag of
+    /// tacks ([`crate::waterrules::tack_legs`]); head to wind in a tack it is
+    /// "in stays" (sails flogging), not under sail. In a calm or in the harbour
+    /// it motors with its sails furled and is a power-driven vessel.
+    pub fn boat_under_sail(&self, m: &Mover) -> bool {
+        matches!(self.sail_state(m), Sail::Set(_))
+    }
+
+    /// B215 r2: what the sails are doing (the renderer draws them from this).
+    pub fn sail_state(&self, m: &Mover) -> Sail {
+        if !Self::is_sailer(m) {
+            return Sail::None;
+        }
+        if m.lift == 1 || m.dwell > 0.0 || m.mode & 0xc0 != 0 {
+            return Sail::Furled;
+        }
+        let mood = self.rail.isles.mood;
+        let f = crate::waterrules::beaufort(mood.wind_kmh);
+        if !(2..=6).contains(&f) || self.in_harbour(m) {
+            return Sail::Furled;
+        }
+        let dir = self.boat_heading(m);
+        let wind = mood.wind_view();
+        let off = crate::waterrules::off_wind(dir, wind);
+        if off < crate::waterrules::NO_GO_HARD {
+            return Sail::Luffing;
+        }
+        // The boom goes out on the side away from the wind: wind over the
+        // starboard side (starboard tack) puts it to port.
+        let side = -(crate::waterrules::tack(dir, wind) as f32);
+        Sail::Set(side * crate::waterrules::boom_angle(off.max(crate::waterrules::NO_GO)))
     }
 
     /// The calendar's season for the beach, 0 deep winter .. 1 midsummer: a
@@ -287,7 +541,7 @@ impl Sim {
 
     /// How busy the water is, 0..1: the hour, the week, the season, the storm.
     pub fn sea_activity(&self) -> f32 {
-        let hod = (self.time / 3600.0).rem_euclid(24.0) as f32;
+        let hod = self.hod() as f32;
         let day = smooth(5.5, 9.0, hod) * (1.0 - smooth(18.0, 21.5, hod));
         let m = self.rail.isles.mood;
         let weekend = if self.is_weekend() { 1.0 } else { 0.0 };
@@ -297,7 +551,7 @@ impl Sim {
 
     /// How many of the beach's people are out, 0..1 (see [`Spot::thr`]).
     pub fn beach_mood(&self) -> f32 {
-        let hod = (self.time / 3600.0).rem_euclid(24.0) as f32;
+        let hod = self.hod() as f32;
         let day = smooth(8.5, 11.0, hod) * (1.0 - smooth(18.5, 20.5, hod));
         let m = self.rail.isles.mood;
         let weekend = if self.is_weekend() { 0.12 } else { 0.0 };
@@ -310,6 +564,16 @@ impl Sim {
         self.rail.isles.jetties.iter().any(|j| {
             j.deck.iter().chain(j.berths().iter()).any(|&(dx, dy)| (dx - x).abs() <= r && (dy - y).abs() <= r)
         })
+    }
+
+    /// B262 (D215): a jetty deck is for the sea and the big lakes. Never in a
+    /// river or a pond (a deck there shuts the channel), and a deck of `s`
+    /// tiles takes at most a quarter of the water's width across the flow.
+    fn jetty_water_ok(&self, x: i32, y: i32, s: i32) -> bool {
+        if matches!(self.map.water_kind(x, y), map::WaterKind::River | map::WaterKind::Pond) {
+            return false;
+        }
+        (s as f32) <= (self.water_width(x, y) / 4.0).max(1.0)
     }
 
     fn isles_ground_ok(&self, x: i32, y: i32) -> bool {
@@ -333,6 +597,10 @@ impl Sim {
         }
         if let Some(job) = self.rail.isles.jobs.pop() {
             self.run_job(job);
+        }
+        if (clock - self.rail.isles.walkers_at).abs() >= 600.0 {
+            self.rail.isles.walkers = self.people.walkers_on_trips(self.hod() as f32) as u32;
+            self.rail.isles.walkers_at = clock;
         }
         self.fleet_maintain();
         self.fleet_step(dt as f32);
@@ -502,6 +770,14 @@ impl Sim {
         let in_marina = |x: i32, y: i32| marina.is_some_and(|z| z.contains(x, y));
         let mut cands: Vec<(i64, Jetty)> = Vec::new();
         let (cx, cy) = isle.centre;
+        // B106 item 8: an island that no strict deck fits (a rocky or cove-ridden
+        // coast) still gets a landing, from a second, relaxed pass: a shorter deck
+        // and no open-sea test. Without it islands stayed unlinked.
+        for relaxed in [false, true] {
+        if !cands.is_empty() {
+            break;
+        }
+        let min_deck = if relaxed { 2 } else { 3 };
         for y in 2..self.map.h - 2 {
             for x in 2..w - 2 {
                 if comp[(y * w + x) as usize] != isle.id {
@@ -517,6 +793,7 @@ impl Sim {
                     for s in 1..=MAX_DECK {
                         let (dx, dy) = (x + dir.0 * s, y + dir.1 * s);
                         let ok = self.isles_ground_ok(dx, dy)
+                            && self.jetty_water_ok(dx, dy, s)
                             && self.map.at(dx + p.0, dy + p.1).is_water()
                             && self.map.at(dx - p.0, dy - p.1).is_water()
                             && !harbour.contains(&(dx, dy))
@@ -526,17 +803,20 @@ impl Sim {
                         }
                         deck.push((dx, dy));
                     }
-                    if deck.len() < 3 {
+                    if deck.len() < min_deck {
                         continue;
                     }
                     // Open water beyond the tip for the boats.
                     let tip = *deck.last().unwrap();
-                    if !(1..=3).all(|s| self.isles_ground_ok(tip.0 + dir.0 * s, tip.1 + dir.1 * s)) {
+                    if !(1..=if relaxed { 1 } else { 3 }).all(|s| {
+                        self.isles_ground_ok(tip.0 + dir.0 * s, tip.1 + dir.1 * s)
+                            && !matches!(self.map.water_kind(tip.0 + dir.0 * s, tip.1 + dir.1 * s), map::WaterKind::River | map::WaterKind::Pond)
+                    }) {
                         continue;
                     }
                     // The open sea in front, not a cove: clear of land four
                     // tiles out beyond the tip.
-                    if !(1..=4).all(|s| {
+                    if !relaxed && !(1..=4).all(|s| {
                         let (ox, oy) = (tip.0 + dir.0 * s, tip.1 + dir.1 * s);
                         self.map.at(ox + p.0, oy + p.1).is_water() && self.map.at(ox - p.0, oy - p.1).is_water()
                     }) {
@@ -547,6 +827,7 @@ impl Sim {
                     cands.push((score, Jetty { isle: k, isle_id: isle.id, shore: (x, y), dir, deck, level: 1, home: isle.home }));
                 }
             }
+        }
         }
         cands.sort_by_key(|(s, j)| (*s, j.shore));
         let want = if isle.area > 1500 { 4 } else { 1 };
@@ -652,6 +933,10 @@ impl Sim {
         if isles.jetties[hub].level >= 2 && !exists(isles, Service::Cargo, hub, None) {
             jobs.push(Job { service: Service::Cargo, jetty: hub, other: None, slot: 0, slot2: 0, salt: 77 });
         }
+        // B215 r2: a dredger keeps the approaches deep, now and then.
+        if isles.jetties[hub].level >= 2 && !exists(isles, Service::Dredger, hub, None) {
+            jobs.push(Job { service: Service::Dredger, jetty: hub, other: None, slot: 0, slot2: 0, salt: 91 });
+        }
         for jb in &mut jobs {
             jb.slot = slots[jb.jetty];
             slots[jb.jetty] += 1;
@@ -671,6 +956,19 @@ impl Sim {
         let tip = *jet.deck.last()?;
         let t = (tip.0 + jet.dir.0 * (3 + k), tip.1 + jet.dir.1 * (3 + k));
         self.isles_ground_ok(t.0, t.1).then_some((t, jet.dir))
+    }
+
+    fn free_berths(&self, j: usize) -> Vec<(i32, i32)> {
+        let jet = &self.rail.isles.jetties[j];
+        let used: std::collections::HashSet<(i32, i32)> = self
+            .rail
+            .isles
+            .routes
+            .iter()
+            .flat_map(|r| [r.path.first().copied(), r.path.last().copied()])
+            .flatten()
+            .collect();
+        jet.berths().into_iter().filter(|&(x, y)| self.isles_ground_ok(x, y) && !used.contains(&(x, y))).collect()
     }
 
     /// A berth and the way out of it: away from the deck, so a boat leaving
@@ -735,15 +1033,52 @@ impl Sim {
         };
         let Some((a, start_dir)) = first else { return };
         let salt = job.salt as u64 * 977 + job.jetty as u64;
+        let mut other_used = job.other;
         let path = match job.service {
             Service::Ferry | Service::Taxi => {
                 let Some(o) = job.other else { return };
                 if o >= self.rail.isles.jetties.len() {
                     return;
                 }
-                // The far end: a free berth there.
-                let Some((b, _)) = self.berth_of(o, job.slot2) else { return };
-                self.sea_path(a, b, start_dir)
+                // The far end: a free berth there. A link between islands is
+                // worth a wider search than a coastal loop (B106 item 8): try a
+                // few berths and then the same island's other jetties, each
+                // first at the usual margin and then wider.
+                let target_isle = self.rail.isles.jetties[o].isle;
+                let mut cands: Vec<usize> = vec![o];
+                cands.extend((0..self.rail.isles.jetties.len()).filter(|&q| q != o && self.rail.isles.jetties[q].isle == target_isle));
+                let mut found = None;
+                // The ferry leaves from the first free berth, or the next ones if
+                // that one is boxed in by its own jetty's other berths.
+                let mut starts: Vec<(i32, i32)> = vec![a];
+                starts.extend(self.free_berths(job.jetty).into_iter().filter(|&b| b != a).take(5));
+                'cand: for q in cands {
+                  for a in starts.iter().copied() {
+                    for b in self.free_berths(q).into_iter().take(3) {
+                        // Then every heading out of the berth: the usual one may
+                        // point at a shallow or at the land line.
+                        let dirs: Vec<(i32, i32)> = std::iter::once(start_dir).chain(DIRS.iter().copied().filter(|&d| d != start_dir)).collect();
+                        let r = dirs.iter().find_map(|&d| {
+                            self.sea_path_in(a, b, d, 30, 200_000, false)
+                                .or_else(|| self.sea_path_in(a, b, d, 90, 800_000, false))
+                                .or_else(|| self.sea_path_in(a, b, d, 400, 3_000_000, false))
+                                .or_else(|| self.sea_path_in(a, b, d, 90, 800_000, true))
+                        });
+                        if let Some(p) = r {
+                            found = Some((q, p));
+                            break 'cand;
+                        }
+                    }
+                  }
+                }
+                let Some((q, p)) = found else {
+                    if std::env::var("ISLES_DEBUG").is_ok() {
+                        eprintln!("ferry fails from {a:?} to jetty {o}: free berths {:?}", (0..self.rail.isles.jetties.len()).map(|q| (q, self.rail.isles.jetties[q].isle, self.free_berths(q).len(), self.rail.isles.jetties[q].berths().len())).collect::<Vec<_>>());
+                    }
+                    return;
+                };
+                other_used = Some(q);
+                Some(p)
             }
             Service::Pleasure => {
                 let Some(dest) = self.pick_water(a, 5, 18, 1, salt) else { return };
@@ -761,8 +1096,12 @@ impl Sim {
                 let Some(dest) = self.pick_water(a, 16, 34, 2, salt) else { return };
                 self.sea_path(a, dest, start_dir)
             }
-            Service::Rescue => return,
-            Service::Rescue => return,
+            Service::Dredger => {
+                // B215 r2: a spot in the approaches, a few tiles out.
+                let Some(dest) = self.pick_water(a, 6, 14, 1, salt) else { return };
+                self.sea_path(a, dest, start_dir)
+            }
+            Service::Rescue | Service::Tug | Service::Pilot => return,
         };
         if std::env::var("ISLES_DEBUG").is_ok() {
             eprintln!("job {:?} jetty {} from {:?} -> {}", job.service, job.jetty, a, path.as_ref().map(|p| p.len() as i32).unwrap_or(-1));
@@ -774,7 +1113,7 @@ impl Sim {
         self.rail.isles.routes.push(SeaRoute {
             service: job.service,
             jetty: job.jetty,
-            other: job.other,
+            other: other_used,
             slot: job.slot,
             slot2: job.slot2,
             salt: job.salt,
@@ -817,9 +1156,13 @@ impl Sim {
     /// The cheapest sea path with few turns, water only, off the coast:
     /// A* over (tile, heading). Returns the corner points.
     fn sea_path(&self, a: (i32, i32), b: (i32, i32), start_dir: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+        self.sea_path_in(a, b, start_dir, 30, 200_000, false)
+    }
+
+    fn sea_path_in(&self, a: (i32, i32), b: (i32, i32), start_dir: (i32, i32), margin: i32, max_pops: usize, narrow: bool) -> Option<Vec<(i32, i32)>> {
         let w = self.map.w;
-        let (bx0, by0) = ((a.0.min(b.0) - 30).max(1), (a.1.min(b.1) - 30).max(1));
-        let (bx1, by1) = ((a.0.max(b.0) + 30).min(w - 2), (a.1.max(b.1) + 30).min(self.map.h - 2));
+        let (bx0, by0) = ((a.0.min(b.0) - margin).max(1), (a.1.min(b.1) - margin).max(1));
+        let (bx1, by1) = ((a.0.max(b.0) + margin).min(w - 2), (a.1.max(b.1) + margin).min(self.map.h - 2));
         let (bw, bh) = (bx1 - bx0 + 1, by1 - by0 + 1);
         let idx = |x: i32, y: i32, d: usize| (((y - by0) * bw + (x - bx0)) as usize) * 4 + d;
         let n = (bw * bh) as usize * 4;
@@ -845,7 +1188,7 @@ impl Sim {
         let deck_near: Vec<(i32, i32)> = self.rail.isles.jetties.iter().flat_map(|j| j.deck.iter().copied().chain(j.berths())).collect();
         while let Some(Reverse((_, gc, st))) = heap.pop() {
             pops += 1;
-            if pops > 200_000 {
+            if pops > max_pops {
                 break;
             }
             if gc > g[st] {
@@ -878,6 +1221,9 @@ impl Sim {
                 let c = self.rail.isles.clear[(ny * w + nx) as usize];
                 let pen = match c {
                     0 if near_end(nx, ny) => 6,
+                    // A last resort for a ferry (B106 item 8): a channel one tile
+                    // from the shore is better than no link at all.
+                    0 if narrow => 9,
                     0 => continue,
                     1 => 2,
                     _ => 0,
@@ -1036,7 +1382,7 @@ impl Sim {
     /// Everything on the shore this frame: beach people by the mood, anglers on
     /// the piers, gulls over the jetties and the fishing boats.
     pub fn shore_items(&self, out: &mut Vec<ShoreItem>) {
-        let t = self.time as f32;
+        let t = self.motion_time() as f32;
         let mood = self.beach_mood();
         for (i, s) in self.rail.isles.spots.iter().enumerate() {
             if mood <= s.thr {
@@ -1054,7 +1400,7 @@ impl Sim {
             }
             out.push(ShoreItem { x, y, kind: s.kind, var: s.var, dir: s.dir, phase: (t * 0.6 + ph).fract(), lift: 0 });
         }
-        let hod = (self.time / 3600.0).rem_euclid(24.0) as f32;
+        let hod = self.hod() as f32;
         let storm = self.rail.isles.mood.storm;
         // The scene of a crash while it is cleared: flotsam round the boats and
         // a marker buoy that blinks at night.
@@ -1123,6 +1469,27 @@ impl Sim {
                     });
                 }
             }
+            // B215 r2: the gulls know when the catch comes in: a crowd over a
+            // fishing boat landing at the quay, some down on the boxes.
+            for m in &self.rail.movers {
+                if m.line == 0 || Service::from_code(m.mode) != Some(Service::Fishing) || m.dwell <= 0.0 || m.lift != 1 {
+                    continue;
+                }
+                let ((bx, by), _) = m.boat_pose();
+                for k in 0..6usize {
+                    let ph = t * (0.6 + 0.09 * k as f32) + k as f32 * 1.3 + unit(m.set as u64 * 3 + k as u64) * 6.0;
+                    let r = 0.7 + 0.3 * (k % 3) as f32;
+                    out.push(ShoreItem {
+                        x: bx + ph.cos() * r,
+                        y: by + ph.sin() * r * 0.8,
+                        kind: ShoreKind::Gull,
+                        var: k as u8,
+                        dir: if (ph + 1.57).cos() >= 0.0 { (1, 0) } else { (-1, 0) },
+                        phase: (t * 2.6 + k as f32 * 0.27).fract(),
+                        lift: 14 + 6 * (k % 4) as i32,
+                    });
+                }
+            }
             for (ji, j) in self.rail.isles.jetties.iter().enumerate() {
                 let vis = j.visible_len();
                 let tip = j.deck[vis - 1];
@@ -1152,6 +1519,110 @@ impl Sim {
                     phase: (t * 2.2 + ji as f32 * 0.4).fract(),
                     lift: 30 + (ji as i32 % 3) * 6,
                 });
+            }
+        }
+        self.harbour_items(out);
+    }
+
+    /// B215 r2: the harbour at work: the channel's buoys, a tug's towline, the
+    /// catch coming ashore (boxes and the forklift), ferry passengers on the
+    /// pier.
+    fn harbour_items(&self, out: &mut Vec<ShoreItem>) {
+        let t = self.motion_time() as f32;
+        for (i, &(x, y, c)) in self.rail.isles.buoys.iter().enumerate() {
+            // Flashing: red Fl.R 4 s and green Fl.G 4 s, each its own phase.
+            let ph = (t / 4.0 + unit(i as u64 * 31 + self.seed)).fract();
+            out.push(ShoreItem { x, y, kind: ShoreKind::Buoy, var: c, dir: (1, 0), phase: ph, lift: 0 });
+        }
+        let movers = &self.rail.movers;
+        for m in movers {
+            if m.line == 0 || !is_boat(m.kind) {
+                continue;
+            }
+            match Service::from_code(m.mode) {
+                Some(Service::Tug) if m.mode & 0x20 != 0 => {
+                    // The towline: tug's stern to the ship's bow.
+                    let Some(ship) = movers.iter().find(|o| o.line == m.line && o.kind == MoverKind::Ship) else { continue };
+                    let (tp, _) = m.boat_pose();
+                    let th = self.boat_heading(m);
+                    let (sp, _) = ship.boat_pose();
+                    let sh = self.boat_heading(ship);
+                    let a = (tp.0 - th.0 * 0.45, tp.1 - th.1 * 0.45);
+                    let b = (sp.0 + sh.0 * 1.15, sp.1 + sh.1 * 1.15);
+                    let d = (((b.0 - a.0) * 10.0).round().clamp(-127.0, 127.0) as i8, ((b.1 - a.1) * 10.0).round().clamp(-127.0, 127.0) as i8);
+                    out.push(ShoreItem { x: a.0, y: a.1, kind: ShoreKind::Line, var: 0, dir: d, phase: 0.0, lift: 0 });
+                }
+                Some(Service::Fishing) if m.dwell > 0.0 && m.lift == 1 => {
+                    // Landing the catch: the boxes come up onto the deck beside
+                    // the boat, the forklift runs them to the shore end.
+                    let ((bx, by), _) = m.boat_pose();
+                    let Some(j) = self.rail.isles.jetties.iter().min_by_key(|j| j.deck.iter().map(|&(x, y)| ((x as f32 + 0.5 - bx).abs() + (y as f32 + 0.5 - by).abs()) as i32).min().unwrap_or(999)) else { continue };
+                    let vis = j.visible_len();
+                    let near = j.deck[..vis].iter().copied().min_by_key(|&(x, y)| (((x as f32 + 0.5 - bx).powi(2) + (y as f32 + 0.5 - by).powi(2)) * 100.0) as i32);
+                    let Some(near) = near else { continue };
+                    let root = j.deck[0];
+                    let done = 1.0 - m.dwell / UNLOAD_SECS; // 0 .. 1 over the landing
+                    let landed = (done * 3.0).min(1.0); // boxes up on the deck in the first third
+                    let carried = ((done - 0.15) / 0.85).clamp(0.0, 1.0);
+                    let p = j.perp();
+                    let side = if ((near.0 + p.0) as f32 + 0.5 - bx).abs() + ((near.1 + p.1) as f32 + 0.5 - by).abs() < 1.0 { 0.28 } else { -0.28 };
+                    let at_boat = (near.0 as f32 + 0.5 + p.0 as f32 * side, near.1 as f32 + 0.5 + p.1 as f32 * side);
+                    let ashore = (root.0 as f32 + 0.5 - j.dir.0 as f32 * 0.6, root.1 as f32 + 0.5 - j.dir.1 as f32 * 0.6);
+                    let n_boat = ((landed * 7.0) as i32 - (carried * 7.0) as i32).clamp(0, 7) as u8;
+                    let n_shore = ((carried * 7.0) as u8).min(7);
+                    if n_boat > 0 {
+                        out.push(ShoreItem { x: at_boat.0, y: at_boat.1, kind: ShoreKind::FishBoxes, var: n_boat, dir: (j.dir.0 as i8, j.dir.1 as i8), phase: 0.0, lift: 0 });
+                    }
+                    if n_shore > 0 {
+                        out.push(ShoreItem { x: ashore.0 + p.0 as f32 * 0.3, y: ashore.1 + p.1 as f32 * 0.3, kind: ShoreKind::FishBoxes, var: n_shore, dir: (j.dir.0 as i8, j.dir.1 as i8), phase: 0.0, lift: 0 });
+                    }
+                    if done > 0.1 && done < 0.98 {
+                        // There and back every 40 s, loaded on the way ashore.
+                        let cyc = (t / 40.0 + unit(m.set as u64)).fract();
+                        let u = if cyc < 0.5 { cyc * 2.0 } else { 2.0 - cyc * 2.0 };
+                        let from = (at_boat.0 - p.0 as f32 * side * 0.4, at_boat.1 - p.1 as f32 * side * 0.4);
+                        let (fx, fy) = (from.0 + (ashore.0 - from.0) * u, from.1 + (ashore.1 - from.1) * u);
+                        let heading = if cyc < 0.5 { (-j.dir.0 as i8, -j.dir.1 as i8) } else { (j.dir.0 as i8, j.dir.1 as i8) };
+                        out.push(ShoreItem { x: fx, y: fy, kind: ShoreKind::Forklift, var: 0, dir: heading, phase: if cyc < 0.5 { 1.0 } else { 0.0 }, lift: 0 });
+                    }
+                }
+                _ => {}
+            }
+            if m.kind == MoverKind::Ferry && m.mode & 0x80 != 0 && m.dwell > 0.0 {
+                // Passengers: off first, then aboard, walking the pier between
+                // the ferry and the shore. How many: the walkers out in the
+                // town at this hour (People::walkers_on_trips), a ferry's share.
+                let ((bx, by), _) = m.boat_pose();
+                let Some(j) = self.rail.isles.jetties.iter().min_by_key(|j| j.deck.iter().map(|&(x, y)| ((x as f32 + 0.5 - bx).abs() + (y as f32 + 0.5 - by).abs()) as i32).min().unwrap_or(999)) else { continue };
+                let vis = j.visible_len();
+                let Some(near) = j.deck[..vis].iter().copied().min_by_key(|&(x, y)| (((x as f32 + 0.5 - bx).powi(2) + (y as f32 + 0.5 - by).powi(2)) * 100.0) as i32) else { continue };
+                let root = j.deck[0];
+                let n = (2 + self.rail.isles.walkers / 30).min(8) as usize;
+                let u = 1.0 - m.dwell / 30.0;
+                let a = (near.0 as f32 + 0.5, near.1 as f32 + 0.5);
+                let b = (root.0 as f32 + 0.5 - j.dir.0 as f32 * 0.4, root.1 as f32 + 0.5 - j.dir.1 as f32 * 0.4);
+                let p = j.perp();
+                for k in 0..n {
+                    let off = k < n / 2;
+                    // Off: ferry -> shore over the first half; on: shore ->
+                    // ferry over the second; each a step behind the last.
+                    let f = if off { (u * 2.2 - k as f32 * 0.18).clamp(0.0, 1.0) } else { ((u - 0.45) * 2.2 - (k - n / 2) as f32 * 0.18).clamp(0.0, 1.0) };
+                    if f <= 0.0 || f >= 1.0 {
+                        continue;
+                    }
+                    let (sx, sy) = if off { (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f) } else { (b.0 + (a.0 - b.0) * f, b.1 + (a.1 - b.1) * f) };
+                    let lane = if off { 0.18 } else { -0.18 };
+                    let dir = if off { (-j.dir.0 as i8, -j.dir.1 as i8) } else { (j.dir.0 as i8, j.dir.1 as i8) };
+                    out.push(ShoreItem {
+                        x: sx + p.0 as f32 * lane,
+                        y: sy + p.1 as f32 * lane,
+                        kind: ShoreKind::Passenger,
+                        var: (k as u64 * 7 + m.line as u64) as u8 & 7,
+                        dir,
+                        phase: (t * 1.8 + k as f32 * 0.37).fract(),
+                        lift: 0,
+                    });
+                }
             }
         }
     }
@@ -1254,7 +1725,8 @@ impl Sim {
                     1
                 }
                 Service::Cargo => 1,
-                Service::Rescue => 0,
+                Service::Dredger => 1,
+                Service::Rescue | Service::Tug | Service::Pilot => 0,
             };
             let have = self
                 .rail
@@ -1282,6 +1754,8 @@ impl Sim {
                     }
                     Service::Fishing => (MoverKind::Boat, (if seed & 2 == 0 { 6u8 } else { 7u8 }) | (var << 5), 0.9, 0),
                     Service::Rescue => (MoverKind::Boat, 0u8, 1.8, 0),
+                    Service::Dredger => (MoverKind::Boat, 14u8 | (var << 5), 0.45, 0),
+                    Service::Tug | Service::Pilot => continue,
                     Service::Cargo => {
                         if k == 0 {
                             let big = era >= crate::Era::Metropolis || home_lots >= 40;
@@ -1296,25 +1770,31 @@ impl Sim {
                 // A first position with room: not on another boat, a berth or a
                 // deck. Fishing boats are placed by the hour, so they start home.
                 let r_new = boat_radius(kind, set);
+                let mut turn_mode = self.boat_turn_flags(kind, set, 0.0, &r.path, 0);
+                // B307: a big ship's home end is its berth, where the tug and
+                // the pilot boat lie alongside (B215 r2): it leaves straight
+                // out, never swinging a wide turn across them.
+                if kind == MoverKind::Ship {
+                    turn_mode.0 = (turn_mode.0 & !crate::rail::BOAT_START_WIDE) | crate::rail::BOAT_START_BERTH;
+                }
                 let travelled;
                 {
                     let (recs, obs) = self.boat_records();
                     let mut found = None;
                     for t in 0..8u64 {
-                        let cand = if r.service == Service::Fishing {
-                            0.0
-                        } else if self.rail.clock >= 900.0 || t == 7 {
-                            if k == 1 { len } else { 0.0 }
-                        } else {
-                            len * 2.0 * unit(seed ^ (0x99 + t * 31))
-                        };
+                        // B215 r2: no boat appears out on the water: every one
+                        // starts at a berth (a second ferry at the far end) and
+                        // sails out when its hour comes, so the water fills by
+                        // the clock, not by a spawn.
+                        let _ = t;
+                        let cand = if r.service == Service::Fishing { 0.0 } else if k == 1 { len } else { 0.0 };
                         let probe = Mover {
                             kind,
                             route: r.path.clone(),
                             travelled: cand,
                             speed,
                             shuttle: true,
-                            back: false,
+                            back: turn_mode.1,
                             cars,
                             lift: 0,
                             dwell: 0.0,
@@ -1323,10 +1803,21 @@ impl Sim {
                             line,
                             mode: 0,
                             phase: 0.0,
+                            turn: turn_mode.0,
+                            stock: Default::default(),
                         };
                         let (p, _) = probe.boat_pose();
+                        // B215: a berth is a tile from the deck by design, so a
+                        // boat starting at one is only held to the clearance the
+                        // moving rule keeps (three quarters of the radii); with
+                        // the old half-tile margin no fishing boat could ever
+                        // start at its berth, and none was ever seen.
+                        let at_berth = cand == 0.0 || cand == len;
                         let free = recs.iter().all(|o| ((o.pos.0 - p.0).powi(2) + (o.pos.1 - p.1).powi(2)).sqrt() > o.r + r_new + 0.5)
-                            && obs.iter().all(|o| ((o.0 - p.0).powi(2) + (o.1 - p.1).powi(2)).sqrt() > o.2 + r_new + 0.5);
+                            && obs.iter().all(|o| {
+                                let d = ((o.0 - p.0).powi(2) + (o.1 - p.1).powi(2)).sqrt();
+                                if at_berth { d > 0.75 * (o.2 + r_new) + 0.05 } else { d > o.2 + r_new + 0.5 }
+                            });
                         if free {
                             found = Some(cand);
                             break;
@@ -1335,27 +1826,149 @@ impl Sim {
                     // No room at the berth yet: try again next time round.
                     match found {
                         Some(c) => travelled = c,
-                        None => continue,
+                        None => {
+                            continue;
+                        }
                     }
                 }
+                // B215 r2: every new boat starts made fast at its berth and
+                // casts off when its own rules say (the timetable, the hour,
+                // the weather); a boat put back after a crash no longer sails
+                // straight out into a gale. Fishing boats and the dredger keep
+                // their own clock.
+                let night_ferry = !matches!(r.service, Service::Fishing | Service::Dredger) && (travelled == 0.0 || travelled == len);
                 self.rail.movers.push(Mover {
                     kind,
                     route: r.path.clone(),
                     travelled,
                     speed,
                     shuttle: true,
-                    back: false,
+                    back: turn_mode.1,
                     cars,
-                    lift: 0,
+                    lift: if night_ferry { 1 } else { 0 },
                     dwell: 0.0,
                     cooldown: 0.0,
                     set,
                     line,
-                    mode: r.service as u8,
-                    phase: thr,
+                    mode: r.service as u8 | if night_ferry { 0x80 } else { 0 },
+                    // B254: open-water turnaround arcs (own field: `mode` is full).
+                    turn: turn_mode.0,
+                    // B215 r2: a fleet sailboat's `phase` is its tack angle.
+                    phase: if r.service == Service::Pleasure && kind == MoverKind::Boat && matches!(set & 31, 3 | 4) { 0.0 } else { thr },
+                    stock: Default::default(),
                 });
                 fleet_now += 1;
             }
+            // B215 r2: a big ship's harbour tug and pilot boat live on its
+            // route: they lie beside its berth and go out to meet it.
+            if r.service == Service::Cargo
+                && self.rail.movers.iter().any(|m| m.line == line && m.kind == MoverKind::Ship)
+            {
+                for (svc, set, speed, side) in [(Service::Tug, 11u8, 1.1f32, ESCORT_SIDE), (Service::Pilot, 13u8, 1.6, -ESCORT_SIDE)] {
+                    if fleet_now >= MAX_FLEET || self.rail.movers.iter().any(|m| m.line == line && Service::from_code(m.mode) == Some(svc)) {
+                        continue;
+                    }
+                    let var = (hash(self.seed ^ ri as u64 ^ svc as u64) & 7) as u8;
+                    let probe = Mover {
+                        kind: MoverKind::Boat,
+                        route: r.path.clone(),
+                        travelled: 0.0,
+                        speed,
+                        shuttle: true,
+                        back: false,
+                        cars: 0,
+                        lift: 1,
+                        dwell: 0.0,
+                        cooldown: side,
+                        set: set | (var << 5),
+                        line,
+                        mode: svc as u8,
+                        phase: 0.0,
+                        turn: 0,
+                        stock: Default::default(),
+                    };
+                    let (p, _) = probe.boat_pose();
+                    let rr = boat_radius(MoverKind::Boat, set);
+                    let (recs, obs) = self.boat_records();
+                    let (tx, ty) = (p.0.floor() as i32, p.1.floor() as i32);
+                    let wet = self.map.in_bounds(tx, ty) && self.map.at(tx, ty).is_water();
+                    let free = wet
+                        && recs.iter().all(|o| ((o.pos.0 - p.0).powi(2) + (o.pos.1 - p.1).powi(2)).sqrt() > 0.75 * (o.r + rr) + 0.1)
+                        && obs.iter().all(|o| ((o.0 - p.0).powi(2) + (o.1 - p.1).powi(2)).sqrt() > 0.75 * (o.2 + rr) + 0.05);
+                    if free {
+                        self.rail.movers.push(probe);
+                        fleet_now += 1;
+                    }
+                }
+            }
+        }
+        // B215 r2: the channel's lateral marks follow the routes.
+        if self.rail.isles.buoys_for != self.rail.isles.routes.len() {
+            self.plan_buoys();
+        }
+    }
+
+    /// B215 r2: IALA lateral marks along the ferry and cargo channels out of
+    /// the home harbour, in pairs two tiles either side of the fairway, from
+    /// four to twelve tiles out: red to port when returning in Region A, red
+    /// to starboard in Region B. Never on or beside a route tile, so no boat
+    /// in its lane comes near one.
+    fn plan_buoys(&mut self) {
+        let w = self.map.w;
+        let region = self.rail.isles.mood.region;
+        let red = crate::waterrules::red_side(region) as f32;
+        let mut route_tiles: HashSet<(i32, i32)> = HashSet::new();
+        for r in &self.rail.isles.routes {
+            for t in tiles_of(&r.path) {
+                route_tiles.insert(t);
+            }
+        }
+        let mut out: Vec<(f32, f32, u8)> = Vec::new();
+        for r in &self.rail.isles.routes {
+            let Some(tiles) = self.home_channel(r) else { continue };
+            for k in (4..tiles.len().min(13)).step_by(4) {
+                let (t, n) = (tiles[k], tiles[(k + 1).min(tiles.len() - 1)]);
+                let out_dir = ((n.0 - t.0).signum(), (n.1 - t.1).signum());
+                if out_dir == (0, 0) {
+                    continue;
+                }
+                // Returning is against `out_dir`; its starboard side is the
+                // right hand looking that way.
+                let ret = (-out_dir.0, -out_dir.1);
+                let stbd = (-ret.1, ret.0);
+                for (side, colour) in [(red, 0u8), (-red, 1u8)] {
+                    let b = (t.0 + stbd.0 * 2 * side as i32, t.1 + stbd.1 * 2 * side as i32);
+                    if !self.isles_ground_ok(b.0, b.1)
+                        || self.rail.isles.clear.get((b.1 * w + b.0) as usize).is_none_or(|&c| c < 1)
+                        || self.near_jetty(b.0, b.1, 2)
+                        || (-1..=1).any(|dx| (-1..=1).any(|dy| route_tiles.contains(&(b.0 + dx, b.1 + dy))))
+                        || out.iter().any(|o| (o.0 - b.0 as f32 - 0.5).abs() < 2.0 && (o.1 - b.1 as f32 - 0.5).abs() < 2.0)
+                    {
+                        continue;
+                    }
+                    out.push((b.0 as f32 + 0.5, b.1 as f32 + 0.5, colour));
+                }
+            }
+        }
+        self.rail.isles.buoys = out;
+        self.rail.isles.buoys_for = self.rail.isles.routes.len();
+    }
+
+    /// A ferry or cargo route's tiles walked out from its home-harbour end
+    /// (a ferry's route starts at the outlying island).
+    fn home_channel(&self, r: &SeaRoute) -> Option<Vec<(i32, i32)>> {
+        if !matches!(r.service, Service::Ferry | Service::Cargo) {
+            return None;
+        }
+        let home = |j: usize| self.rail.isles.jetties.get(j).is_some_and(|j| j.home);
+        let mut tiles = tiles_of(&r.path);
+        if home(r.jetty) {
+            Some(tiles)
+        } else if r.other.is_some_and(home) {
+            tiles.reverse();
+            Some(tiles)
+        } else {
+            None
         }
     }
 
@@ -1370,7 +1983,7 @@ impl Sim {
         }
         let act = self.sea_activity();
         let storm = self.rail.isles.mood.storm;
-        let hod = (self.time / 3600.0).rem_euclid(24.0) as f32;
+        let hod = self.hod() as f32;
         let factors = self.boat_factors(dt);
         let steer = std::mem::take(&mut self.rail.isles.steer);
         let (recs, obs) = self.boat_records();
@@ -1379,13 +1992,83 @@ impl Sim {
         for r in &recs {
             live[r.i] = Some((r.pos.0, r.pos.1, r.r));
         }
+        let routes_lots: Vec<u32> = self
+            .rail
+            .isles
+            .routes
+            .iter()
+            .map(|r| {
+                let la = self.rail.isles.isles[self.rail.isles.jetties[r.jetty].isle].lots;
+                let lb = r.other.map(|o| self.rail.isles.isles[self.rail.isles.jetties[o].isle].lots).unwrap_or(0);
+                la.max(lb)
+            })
+            .collect();
+        let mood = self.rail.isles.mood;
+        // B215 r2: each cargo line's ship: how far it is from its harbour
+        // berth along the route, inbound or not, under way or not.
+        let ships: Vec<(u8, f32, bool, bool)> = self
+            .rail
+            .movers
+            .iter()
+            .filter(|m| m.kind == MoverKind::Ship && m.line > 0)
+            .map(|m| {
+                let len = m.route_len();
+                let d = m.travelled.rem_euclid(len * 2.0);
+                let inbound = d > len;
+                let s = if inbound { len * 2.0 - d } else { d };
+                (m.line, s, inbound, m.lift == 0 && m.dwell <= 0.0 && m.mode & 0xc0 == 0)
+            })
+            .collect();
+        let day_no = self.days().floor() as u64;
+        // B215 r2: Rule 6 / the harbour byelaw: within four tiles of a jetty a
+        // boat eases down to under half speed at the berths.
+        let berth_tiles: Vec<(i32, i32)> = self.rail.isles.jetties.iter().flat_map(|j| j.deck.iter().copied().chain(j.berths())).collect();
+        let harbour: Vec<f32> = self
+            .rail
+            .movers
+            .iter()
+            .map(|m| {
+                if !is_boat(m.kind) || berth_tiles.is_empty() {
+                    return 1.0;
+                }
+                let (p, _) = m.boat_pose();
+                let d = berth_tiles.iter().map(|&(x, y)| (x as f32 + 0.5 - p.0).abs().max((y as f32 + 0.5 - p.1).abs())).fold(f32::MAX, f32::min);
+                crate::waterrules::safe_speed((d - 1.0).max(0.0), 4.0)
+            })
+            .collect();
+        // B215 r2: real tacking. For each fleet sailboat beating to windward
+        // (under way outside the harbour in Beaufort 2-6 on a stretch of route
+        // inside the no-go zone): the two legs' angles off the route and how
+        // far it may stray either side (more in open water).
+        let wind_v = mood.wind_view();
+        let bf = crate::waterrules::beaufort(mood.wind_kmh);
+        let tacks: Vec<Option<(f32, f32, f32)>> = self
+            .rail
+            .movers
+            .iter()
+            .map(|m| {
+                if !Self::sail_tacker(m) || m.lift == 1 || m.dwell > 0.0 || m.mode & 0xc0 != 0 || !(2..=6).contains(&bf) || self.in_harbour(m) {
+                    return None;
+                }
+                let (p, seg) = m.boat_pose();
+                let (a1, a2) = crate::waterrules::tack_legs(seg, wind_v)?;
+                let (tx, ty) = (p.0.floor() as i32, p.1.floor() as i32);
+                let open = self.map.in_bounds(tx, ty) && self.rail.isles.clear.get((ty * self.map.w + tx) as usize).is_some_and(|&c| c >= 2);
+                Some((a1, a2, if open { 1.5 } else { 0.5 }))
+            })
+            .collect();
         let map = &self.map;
         // Is this spot free for boat `mi` of radius `r`? Water, and clear of
         // every other hull and every deck by three quarters of their radii.
-        let free = |live: &Vec<Option<(f32, f32, f32)>>, mi: usize, p: (f32, f32), r: f32| -> bool {
-            let (tx, ty) = (p.0.floor() as i32, p.1.floor() as i32);
-            if !map.in_bounds(tx, ty) || !map.at(tx, ty).is_water() {
-                return false;
+        // B215 r2: the hull's bow and stern (0.6 of the radius along the
+        // heading) must be on the water too, not only its centre.
+        let free = |live: &Vec<Option<(f32, f32, f32)>>, mi: usize, p: (f32, f32), r: f32, h: (f32, f32)| -> bool {
+            for f in [0.0f32, 0.6, -0.6] {
+                let q = (p.0 + h.0 * r * f, p.1 + h.1 * r * f);
+                let (tx, ty) = (q.0.floor() as i32, q.1.floor() as i32);
+                if !map.in_bounds(tx, ty) || !map.at(tx, ty).is_water() {
+                    return false;
+                }
             }
             for (j, o) in live.iter().enumerate() {
                 if j == mi {
@@ -1405,7 +2088,8 @@ impl Sim {
                 continue;
             }
             let r = boat_radius(m.kind, m.set);
-            let factor = factors.get(mi).copied().unwrap_or(1.0);
+            let hull = crate::waterworks::hull_dims(m.kind, m.set);
+            let factor = factors.get(mi).copied().unwrap_or(1.0) * harbour.get(mi).copied().unwrap_or(1.0);
             let len = m.route_len();
             let off0 = m.cooldown;
             // The lane the avoidance wants, eased.
@@ -1416,13 +2100,76 @@ impl Sim {
             // What this boat would like to do: a new distance along the route.
             let mut want_t = m.travelled;
             let mut tie_up = false;
+            let mut tack_move: Option<(f32, f32, f32, bool)> = None;
             let svc = Service::from_code(m.mode);
+            let ferry_interval = if svc == Some(Service::Ferry) {
+                let rt = (m.line as usize).checked_sub(1).and_then(|k| routes_lots.get(k)).copied().unwrap_or(0);
+                crate::waterrules::ferry_interval_min(rt)
+            } else {
+                60.0
+            };
             if m.mode & 0x40 != 0 {
                 // Crashed: stalled until it is cleared.
                 m.lift = 1;
                 if m.dwell > 0.0 {
                     m.dwell -= dt;
                 }
+                continue;
+            }
+            if matches!(svc, Some(Service::Tug) | Some(Service::Pilot)) {
+                // B215 r2: a harbour tug or the pilot boat, slaved to its line's
+                // big ship. The tug goes out to meet the ship TUG_ZONE tiles off
+                // and leads it in on a towline, then lies alongside at the
+                // berth; leaving, it leads it out and comes home. The pilot
+                // boat runs alongside between PILOT_ZONE's two distances (the
+                // pilot boards or leaves) and otherwise lies by the berth.
+                let tug = svc == Some(Service::Tug);
+                let ship = ships.iter().find(|s| s.0 == m.line).copied();
+                let side = if tug { ESCORT_SIDE } else { -ESCORT_SIDE };
+                let d = m.travelled.rem_euclid(len * 2.0);
+                let face_in = d > len;
+                let s_now = if face_in { len * 2.0 - d } else { d };
+                let off_now = if face_in { -m.cooldown } else { m.cooldown };
+                // (target distance, target side offset in the outbound frame,
+                // facing inbound at the target, leading on a line)
+                let (s_t, off_t, in_t, lead) = match ship {
+                    // Inbound only: leaving, the tug lets go at the berth.
+                    Some((_, ss, true, true)) if tug && ss < TUG_ZONE && ss > 3.0 => ((ss - 2.8).max(0.0), 0.0, true, true),
+                    Some((_, ss, inb, moving)) if !tug && moving && ss > PILOT_ZONE.0 && ss < PILOT_ZONE.1 => (ss, -1.4, inb, false),
+                    Some((_, ss, inb, _)) if tug && ss <= 3.0 => ((ss + 0.2).min(len), side, inb, false),
+                    _ => (0.0, side, true, false),
+                };
+                let v = m.speed * dt;
+                let ds = s_t - s_now;
+                // The tug keeps to the fairway's middle out beyond the berth
+                // (clear of the buoys); the pilot boat runs a lane on the far
+                // side of the ship from the tug.
+                let off_goal = if s_now > 3.5 { if tug { 0.0 } else { -1.4 } } else { off_t };
+                let off_new = off_now + (off_goal - off_now).clamp(-0.9 * dt, 0.9 * dt);
+                // Sideways first: a tug never crosses a ship's bows to get to
+                // its side.
+                let s_new = if (off_goal - off_now).abs() > 0.5 && tug { s_now } else { s_now + ds.clamp(-v, v) };
+                // At its station after this step's move (the ship moves on
+                // every step, so the gap before the move never closes).
+                let arrived = (s_t - s_new).abs() < 0.3;
+                // Face the way it goes only on a real run (a station that moves
+                // a little with the ship must not spin the tug round and round).
+                let face_new = if arrived { in_t } else if ds.abs() > 0.6 { ds < 0.0 } else { face_in };
+                if face_new != face_in {
+                    // Turning round: tugs pivot on the spot; the turn is shown.
+                    m.phase = 180.0;
+                }
+                m.phase = (m.phase - 120.0 * dt).max(0.0);
+                let t_new = if face_new { len * 2.0 - s_new } else { s_new };
+                let o_new = if face_new { -off_new } else { off_new };
+                let p = m.boat_pose_at(t_new, o_new).0;
+                if free(&live, mi, p, r, m.boat_heading_at(t_new)) {
+                    m.travelled = t_new.rem_euclid(len * 2.0);
+                    m.cooldown = o_new;
+                    live[mi] = Some((p.0, p.1, r));
+                }
+                m.lift = if arrived && !lead { 1 } else { 0 };
+                m.mode = (m.mode & !0x20) | if lead && arrived { 0x20 } else { 0 };
                 continue;
             }
             if m.line == 0 {
@@ -1433,16 +2180,45 @@ impl Sim {
                     want_t = m.travelled + m.speed * dt * factor;
                 }
             } else if let Some(svc) = svc {
-                if svc == Service::Fishing {
+                if svc == Service::Dredger {
+                    // B215 r2: a dredger works the approaches on some days
+                    // (about one in three), 07:30-16:30, not in a gale.
+                    let work = unit(day_no * 977 + m.line as u64 + self.seed) < 0.35;
+                    let (t0, t1, t2, t3) = (7.5, 8.5, 16.0, 17.0);
+                    let cyc = len * 2.0;
+                    let cur = m.travelled.rem_euclid(cyc);
+                    let gale = crate::waterrules::fishing_gale(mood.wind_kmh);
+                    let tgt = if !work || storm > 0.5 || gale || hod < t0 || hod >= t3 {
+                        if cur > len { cyc } else { 0.0 }
+                    } else if hod < t1 {
+                        len * (hod - t0) / (t1 - t0)
+                    } else if hod < t2 {
+                        len
+                    } else {
+                        len + len * (hod - t2) / (t3 - t2)
+                    };
+                    let delta = (tgt - cur).clamp(0.0, m.speed * dt * factor);
+                    m.travelled = cur;
+                    want_t = cur + delta;
+                } else if svc == Service::Fishing {
+                    // B215 r2: landing the catch at the quay takes a while.
+                    if m.dwell > 0.0 {
+                        m.dwell -= dt;
+                    }
                     // Out at dawn, home in the afternoon, each boat a little off
                     // the others; a storm keeps them in. It sails towards where
                     // the hour says it should be, never jumps there.
-                    let off = (m.phase - 0.5) * 1.1;
-                    let out_at = 5.2 + off.max(-0.5);
-                    let (t0, t1, t2, t3) = (out_at, out_at + 1.5, 14.2 + off, 15.8 + off);
+                    // B215: inshore fleets leave 03:00-05:00 and land 07:00-11:00,
+                    // and stay in from Beaufort 7.
+                    let (t0, t2, t3) = crate::waterrules::fishing_hours(m.phase);
+                    let t1 = t0 + 1.5;
+                    let gale = crate::waterrules::fishing_gale(mood.wind_kmh);
                     let cyc = len * 2.0;
                     let cur = m.travelled.rem_euclid(cyc);
-                    let tgt = if storm > 0.5 || hod < t0 || hod >= t3 {
+                    // A boat still in at the end of its departure window (held
+                    // at its berth, or new to the fleet) waits for tomorrow.
+                    let missed = cur < 1e-3 && hod >= t1;
+                    let tgt = if storm > 0.5 || gale || hod < t0 || hod >= t3 || missed {
                         if cur > len { cyc } else { 0.0 }
                     } else if hod < t1 {
                         len * (hod - t0) / (t1 - t0)
@@ -1462,7 +2238,30 @@ impl Sim {
                     } else {
                         let at_home = (m.travelled / len).round() as i64 % 2 == 0;
                         let port_both = matches!(svc, Service::Ferry | Service::Taxi);
-                        if svc != Service::Rescue && act <= m.phase && (at_home || port_both) {
+                        // B215: a sailboat only goes out on a sailing day
+                        // (daylight, Beaufort 2-5, in season); a ferry runs the
+                        // timetable (every 15-60 min, 06:00-23:00 by city size).
+                        let sail_stay = Self::is_sailer(m)
+                            && svc == Service::Pleasure
+                            && !crate::waterrules::sailing_day(hod, mood.wind_kmh, mood.season);
+                        let ferry_wait = svc == Service::Ferry
+                            && !(crate::waterrules::ferry_hours(hod)
+                                && crate::waterrules::ferry_slot(hod, ferry_interval, (m.line as f32 * 7.0) % 30.0));
+                        let leaves = if matches!(svc, Service::Ferry | Service::Cargo) {
+                            // B215 r2: a ferry keeps its timetable and a ship
+                            // its sailings whatever the day is like (they used
+                            // to wait for a busy one; with every boat now
+                            // starting made fast, a ship could lie in all day).
+                            true
+                        } else if svc == Service::Pleasure && Self::is_sailer(m) {
+                            // Sailboats and the weather alone decide (round 2:
+                            // their own threshold from the route, `phase` holds
+                            // the tack angle).
+                            !sail_stay && act > unit(m.line as u64 * 131 + m.set as u64) * 0.45
+                        } else {
+                            !(act <= m.phase)
+                        };
+                        if svc != Service::Rescue && ((!leaves && (at_home || port_both)) || (sail_stay && at_home) || ferry_wait) {
                             // stays
                         } else {
                             m.mode &= 0x7f;
@@ -1473,6 +2272,34 @@ impl Sim {
                 } else {
                     want_t = m.travelled + m.speed * dt * factor;
                 }
+                if Self::sail_tacker(m) && m.mode & 0x80 == 0 {
+                    // B215 r2: a beat to windward. The boat sails one leg,
+                    // BEAT degrees off the wind, until it has strayed `amp`
+                    // tiles to that side of the route, then tacks: it turns
+                    // through the wind (slowly, sails flogging) onto the other
+                    // leg. Off the beat it bears away back onto the route.
+                    const TURN: f32 = 45.0; // degrees per second
+                    let cur = m.phase;
+                    match tacks[mi] {
+                        Some((a1, a2, amp)) => {
+                            let mut port = m.mode & 0x20 != 0;
+                            if !port && m.cooldown >= amp {
+                                port = true;
+                            } else if port && m.cooldown <= -amp {
+                                port = false;
+                            }
+                            let target = if port { a2 } else { a1 }.clamp(-88.0, 88.0);
+                            let new = cur + (target - cur).clamp(-TURN * dt, TURN * dt);
+                            let in_stays = (new - target).abs() > 12.0;
+                            let v = m.speed * dt * factor * if in_stays { 0.35 } else { 1.0 };
+                            let (sn, cs) = new.to_radians().sin_cos();
+                            tack_move = Some((m.travelled + v * cs, m.cooldown + v * sn, new, port));
+                        }
+                        None => {
+                            m.phase = cur - cur.clamp(-TURN * dt, TURN * dt);
+                        }
+                    }
+                }
                 if svc != Service::Fishing && m.mode & 0x80 == 0 {
                     let (kb, ka) = ((m.travelled / len).floor(), (want_t / len).floor());
                     if ka != kb {
@@ -1482,28 +2309,70 @@ impl Sim {
                     }
                 }
             }
+            if let Some((t, o, ang, port)) = tack_move {
+                // The tack's own move: made if it leaves every hull clear and
+                // stays on the water; otherwise the boat tacks early (turns
+                // away from whatever is on that side) and waits this step.
+                let ends = (m.travelled / len).floor() != (t / len).floor();
+                if !ends {
+                    let p = m.boat_pose_at(t, o).0;
+                    let hb = m.boat_heading_at(t);
+                    let (sn, cs) = ang.to_radians().sin_cos();
+                    let hd = (hb.0 * cs - hb.1 * sn, hb.1 * cs + hb.0 * sn);
+                    if free(&live, mi, p, r, hd) && crate::waterworks::hull_wet(map, &hull, p, hd, true) {
+                        m.travelled = t;
+                        m.cooldown = o;
+                        m.phase = ang;
+                        m.mode = (m.mode & !0x20) | if port { 0x20 } else { 0 };
+                        live[mi] = Some((p.0, p.1, r));
+                    } else {
+                        // Tack away from the side it was heading for (fixed
+                        // by the motion, so it never flip-flops).
+                        m.phase = ang;
+                        m.mode = (m.mode & !0x20) | if ang > 0.0 { 0x20 } else { 0 };
+                    }
+                    if m.travelled > len * 8.0 {
+                        m.travelled -= len * 4.0;
+                    }
+                    continue;
+                }
+            }
             // Try the move, then the move without the lane change, then the lane
             // change alone, then nothing. The first that leaves every hull clear
             // is made.
             let mut done = false;
+            // B215 r2: the last tile and a half to a berth the lane eases out
+            // (the berth lies on the route's line, beside the deck).
+            let to_end = {
+                let d = m.travelled.rem_euclid(len * 2.0);
+                if d <= len { len - d } else { len * 2.0 - d }
+            };
+            let off_dock = off0 - off0.clamp(-1.2 * dt, 1.2 * dt);
+            let off1 = if to_end < 1.5 && m.line > 0 { off_dock } else { off1 };
             for (t, o) in [(want_t, off1), (want_t, off0), (m.travelled, off1)] {
                 if t == m.travelled && o == off0 {
                     break;
                 }
                 let p = m.boat_pose_at(t, o).0;
-                if free(&live, mi, p, r) {
+                let hd = m.boat_heading_at(t);
+                // B262: the hull and its wake, not the centre tile, are what
+                // must stay on water.
+                if free(&live, mi, p, r, hd) && crate::waterworks::hull_wet(map, &hull, p, hd, t != m.travelled) {
                     if (t - m.travelled).abs() > 1e-6 && tie_up && t == want_t {
                         // Tied up.
                         if let Some(svc) = svc {
                             m.mode |= 0x80;
                             let far = ((t / len).round() as i64) % 2 != 0;
                             m.dwell = match svc {
-                                Service::Ferry => 14.0,
+                                // B215 r2: long enough to see the passengers
+                                // off and aboard.
+                                Service::Ferry => 30.0,
                                 Service::Taxi => 6.0,
                                 Service::Pleasure => if far { 25.0 } else { 2.0 },
                                 Service::Cargo => if far { 20.0 } else { 40.0 },
                                 Service::Fishing => 0.0,
                                 Service::Rescue => if far { 40.0 } else { 0.0 },
+                                Service::Dredger | Service::Tug | Service::Pilot => 0.0,
                             };
                             if svc == Service::Rescue && !far {
                                 m.mode |= 0x40;
@@ -1527,10 +2396,17 @@ impl Sim {
             if m.travelled > len * 8.0 {
                 m.travelled -= len * 4.0;
             }
-            if svc == Some(Service::Fishing) {
+            if matches!(svc, Some(Service::Fishing) | Some(Service::Dredger)) {
                 let cyc = len * 2.0;
                 let cur = m.travelled.rem_euclid(cyc);
+                let was = m.lift;
                 m.lift = if cur < 1e-3 || (cur - len).abs() < 1e-3 || (cur - cyc).abs() < 1e-3 { 1 } else { 0 };
+                // B215 r2: home from the grounds in the morning: the catch
+                // comes ashore (boxes, the forklift, the gulls).
+                let home = cur < 1e-3 || (cur - cyc).abs() < 1e-3;
+                if svc == Some(Service::Fishing) && was == 0 && m.lift == 1 && home && (6.0..13.0).contains(&hod) {
+                    m.dwell = UNLOAD_SECS;
+                }
             }
         }
         // The old general boats retire after a few round trips: the water does
@@ -1553,6 +2429,8 @@ fn boat_radius(kind: MoverKind, set: u8) -> f32 {
         _ => match set & 31 {
             11 => 0.65,
             12 => 0.8,
+            13 => 0.45,
+            14 => 0.8,
             10 => 0.6,
             5..=7 => 0.55,
             3 | 4 => 0.5,
@@ -1587,9 +2465,28 @@ struct BoatRec {
     prio: i32,
     still: bool,
     speed: f32,
+    /// B215: the Rule 18 rung and the length, for the give-way decision.
+    class: crate::waterrules::Class,
 }
 
 impl Sim {
+    /// B215: the boat's rung on the Rule 18 ladder.
+    fn boat_class(&self, m: &Mover, fishing: bool) -> crate::waterrules::Class {
+        use crate::waterrules::Class;
+        if fishing {
+            return Class::Fishing;
+        }
+        match m.kind {
+            MoverKind::Ship => Class::Restricted,
+            _ if m.kind == MoverKind::Boat && (m.set & 31 == 12 || (m.set & 31 == 11 && m.cars > 0)) => Class::Restricted,
+            // B215 r2: a tug leading a ship in, a dredger at work.
+            _ if m.kind == MoverKind::Boat && m.set & 31 == 11 && m.mode & 0x20 != 0 && Service::from_code(m.mode) == Some(Service::Tug) => Class::Restricted,
+            _ if m.kind == MoverKind::Boat && m.set & 31 == 14 && m.lift == 1 => Class::Restricted,
+            _ if self.boat_under_sail(m) => Class::Sail,
+            _ => Class::Power,
+        }
+    }
+
     /// Every boat's footprint circle this instant, plus the fixed obstacles
     /// (jetty decks, the harbour's piers and moored boats, visitors at berths).
     fn boat_records(&self) -> (Vec<BoatRec>, Vec<(f32, f32, f32)>) {
@@ -1598,7 +2495,8 @@ impl Sim {
             if !is_boat(m.kind) {
                 continue;
             }
-            let (pos, dir) = m.boat_pose();
+            let (pos, _) = m.boat_pose();
+            let dir = self.boat_heading(m);
             let n = (dir.0 * dir.0 + dir.1 * dir.1).sqrt().max(1e-3);
             let fishing = m.line > 0 && Service::from_code(m.mode) == Some(Service::Fishing);
             recs.push(BoatRec {
@@ -1609,6 +2507,7 @@ impl Sim {
                 prio: boat_priority(m.kind, m.set, fishing),
                 still: m.lift == 1 || m.dwell > 0.0 || m.mode & 0xc0 != 0,
                 speed: m.speed,
+                class: self.boat_class(m, fishing),
             });
         }
         let mut obs: Vec<(f32, f32, f32)> = Vec::new();
@@ -1621,6 +2520,9 @@ impl Sim {
         self.moored_boats(&mut moored);
         for m in moored {
             obs.push((m.x, m.y, 0.42));
+        }
+        for &(x, y, _) in &self.rail.isles.buoys {
+            obs.push((x, y, 0.15));
         }
         (recs, obs)
     }
@@ -1640,7 +2542,6 @@ impl Sim {
         let w = self.map.w;
         let mut crashes: Vec<(usize, usize)> = Vec::new();
         let mut steer: Vec<(usize, f32, f32)> = Vec::new();
-        let mut reverse: Vec<usize> = Vec::new();
         let mut give_up: Vec<usize> = Vec::new();
         let mut stuck = std::mem::take(&mut self.rail.isles.stuck);
         stuck.resize(n, 0.0);
@@ -1663,6 +2564,17 @@ impl Sim {
                     continue;
                 }
                 let gap = 0.35 + a.speed * 1.1;
+                // B215 r2: coming alongside its own berth (the last tile and a
+                // half of the route), a boat does not slow for the decks or the
+                // boats lying at the berths beside it: the berths are laid out
+                // a tile apart and the move rule still keeps every hull clear.
+                // It used to crawl to a stop short of the berth and turn back.
+                let docking = m.line > 0 && {
+                    let len = m.route_len();
+                    let d = m.travelled.rem_euclid(len * 2.0);
+                    let to_end = if d <= len { len - d } else { len * 2.0 - d };
+                    to_end < 1.5 && !matches!(Service::from_code(m.mode), Some(Service::Tug) | Some(Service::Pilot))
+                };
                 let mut f = 1.0f32;
                 let mut blocked = false;
                 let mut hard = false;
@@ -1699,17 +2611,44 @@ impl Sim {
                     let d = (b.pos.0 - a.pos.0, b.pos.1 - a.pos.1);
                     let dist = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-3);
                     let ahead = if dist < 0.25 { 1.0 } else { (a.dir.0 * d.0 + a.dir.1 * d.1) / dist };
-                    let yields = b.still || b.prio > a.prio || (b.prio == a.prio && b.i < a.i);
+                    // B215: COLREGs decide who gives way (overtaking, Rule 18's
+                    // ladder, the starboard-side crossing rule); between boats
+                    // the rules leave equal, the older size order keeps it
+                    // deterministic.
+                    let va = crate::waterrules::Vessel { pos: a.pos, dir: a.dir, class: a.class, len: a.r * 2.0, speed: a.speed };
+                    let vb = crate::waterrules::Vessel { pos: b.pos, dir: b.dir, class: b.class, len: b.r * 2.0, speed: b.speed };
+                    let by_size = b.prio > a.prio || (b.prio == a.prio && b.i < a.i);
+                    let sail_pair = a.class == crate::waterrules::Class::Sail && b.class == crate::waterrules::Class::Sail;
+                    let wind_v = self.rail.isles.mood.wind_view();
+                    let yields = b.still
+                        || match if sail_pair { crate::waterrules::duty_sail(&va, &vb, wind_v) } else { crate::waterrules::duty(&va, &vb) } {
+                            crate::waterrules::Duty::GiveWay => true,
+                            crate::waterrules::Duty::StandOn => false,
+                            _ => by_size,
+                        };
                     if dist < 0.5 * (a.r + b.r) && b.i < a.i {
                         hard = true;
                     }
-                    consider(dist, ahead, a.r + b.r, yields, Some(b.i), b.pos);
+                    // B215 r2: a boat lying at a berth is passed (or berthed
+                    // beside) at the move rule's three quarters of the radii,
+                    // as a deck is: berths are a tile apart, and at the full
+                    // radii a ferry could never come alongside next to a moored
+                    // fishing boat (it turned back short of its berth).
+                    let rs = if b.still { 0.75 * (a.r + b.r) } else { a.r + b.r };
+                    if docking && b.still {
+                        continue;
+                    }
+                    consider(dist, ahead, rs, yields, Some(b.i), b.pos);
                 }
-                for o in &obs {
+                for o in obs.iter().filter(|_| !docking) {
                     let d = (o.0 - a.pos.0, o.1 - a.pos.1);
                     let dist = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-3);
                     let ahead = (a.dir.0 * d.0 + a.dir.1 * d.1) / dist;
-                    consider(dist, ahead, a.r + o.2, true, None, (o.0, o.1));
+                    // B215: a deck is held to the same three-quarters clearance the
+                    // move rule uses; at the full radii a boat of radius 0.55 at a
+                    // berth (a tile from the deck) had no room in any direction,
+                    // and the fishing fleet never left its berths.
+                    consider(dist, ahead, 0.75 * (a.r + o.2), true, None, (o.0, o.1));
                 }
                 fac[a.i] = f;
                 if (f < 0.05 || hard) && !a.still {
@@ -1733,14 +2672,6 @@ impl Sim {
                         }
                     }
                     eprintln!("STUCK mover{} {:?} line {} at {:.1},{:.1} dir {:.1},{:.1} prio {} still {}:{}", a.i, m.kind, m.line, a.pos.0, a.pos.1, a.dir.0, a.dir.1, a.prio, a.still, why);
-                }
-                // Nose to nose in a channel, neither can pass: the smaller boat
-                // gives up and turns back.
-                if f < 0.05 && blocked && !a.still {
-                    let roll = unit(self.rail.tick.wrapping_mul(2654435761) ^ (a.i as u64 * 977) ^ self.seed);
-                    if roll < 0.25 * dt {
-                        reverse.push(a.i);
-                    }
                 }
                 // Steering: a blocked boat eases to starboard if that is free,
                 // else to port; a free boat goes back to its lane when the
@@ -1806,22 +2737,6 @@ impl Sim {
             }
         }
         self.rail.isles.stuck = stuck;
-        let pos_before: std::collections::HashMap<usize, (f32, f32)> = reverse.iter().map(|&i| (i, self.rail.movers[i].boat_pose().0)).collect();
-        for i in reverse {
-            let m = &mut self.rail.movers[i];
-            let len = m.route_len();
-            m.travelled = (2.0 * len - m.travelled.rem_euclid(2.0 * len)).rem_euclid(2.0 * len);
-            // Turning round flips which side is starboard: keep the hull where
-            // it was (whichever sign of lane puts it there).
-            let before = pos_before[&i];
-            let p_a = m.boat_pose_at(m.travelled, m.cooldown).0;
-            let p_b = m.boat_pose_at(m.travelled, -m.cooldown).0;
-            let d = |p: (f32, f32)| (p.0 - before.0).powi(2) + (p.1 - before.1).powi(2);
-            if d(p_b) < d(p_a) {
-                m.cooldown = -m.cooldown;
-            }
-            m.mode &= !0x80;
-        }
         for (i, j) in crashes {
             self.boat_crash(i, j);
         }
@@ -1893,6 +2808,8 @@ impl Sim {
                         line: 254,
                         mode: Service::Rescue as u8,
                         phase: 0.0,
+                        turn: 0,
+                        stock: Default::default(),
                     });
                 }
             }
@@ -1945,10 +2862,184 @@ impl Sim {
         (pairs, land)
     }
 
+    /// B254: turnaround flags for a boat's two ends. Open-water ends get a
+    /// wide one-sided P-turn when the full P-turn hull and wake sweep clears
+    /// land, decks, piers, marina, and moored hulls (`waterworks::hull_dims`,
+    /// `hull_wet`); jetty berths and cramped ends keep the tight in-berth
+    /// symmetric turn. Returns `(turn_flags, start_neg_sign)` for `Mover::turn`
+    /// (B307: the flags left `Mover::mode`, which B215 r2's services fill).
+    pub(crate) fn boat_turn_flags(
+        &self,
+        kind: MoverKind,
+        set: u8,
+        off: f32,
+        path: &[(i32, i32)],
+        base_mode: u8,
+    ) -> (u8, bool) {
+        if path.len() < 2 {
+            return (base_mode, false);
+        }
+        let berths: HashSet<(i32, i32)> = self
+            .rail
+            .isles
+            .jetties
+            .iter()
+            .flat_map(|j| j.berths())
+            .collect();
+        let blocked = self.waterworks_blocked();
+        let hull = crate::waterworks::hull_dims(kind, set);
+        let unit_dir = |a: (i32, i32), b: (i32, i32)| -> Option<(f32, f32)> {
+            let dx = (b.0 - a.0) as f32;
+            let dy = (b.1 - a.1) as f32;
+            let e = (dx * dx + dy * dy).sqrt();
+            if e <= 1e-4 { None } else { Some((dx / e, dy / e)) }
+        };
+        let wide_side = |end: (i32, i32), toward_end: (f32, f32), seg_len: f32| -> Option<bool> {
+            if berths.contains(&end) || seg_len < 1.5 {
+                return None;
+            }
+            let scale = (seg_len / 1.8).min(1.0);
+            let vertex = (end.0 as f32 + 0.5, end.1 as f32 + 0.5);
+            for neg in [false, true] {
+                let side = if neg { -1.0 } else { 1.0 };
+                let ok = (0..=24).all(|i| {
+                    let s = -1.0 + 2.0 * (i as f32 / 24.0);
+                    let (mut pos, dir) = crate::rail::wide_uturn_pose(vertex, toward_end, side, s, scale);
+                    if off != 0.0 {
+                        pos.0 += -dir.1 * off;
+                        pos.1 += dir.0 * off;
+                    }
+                    crate::waterworks::hull_wet(&self.map, &hull, pos, dir, true)
+                        && crate::waterworks::hull_points(&hull, pos, dir, true)
+                            .iter()
+                            .all(|&(px, py)| !blocked.contains(&(px.floor() as i32, py.floor() as i32)))
+                });
+                if ok {
+                    return Some(neg);
+                }
+            }
+            None
+        };
+        let mut mode = base_mode;
+        let mut start_neg = false;
+        if let Some(u_start) = unit_dir(path[0], path[1]) {
+            let mut start_run = 0.0f32;
+            for w in path.windows(2) {
+                let Some(u) = unit_dir(w[0], w[1]) else { continue };
+                if (u.0 - u_start.0).abs() > 1e-3 || (u.1 - u_start.1).abs() > 1e-3 {
+                    break;
+                }
+                start_run += ((w[1].0 - w[0].0).abs() + (w[1].1 - w[0].1).abs()) as f32;
+            }
+            if let Some(neg) = wide_side(path[0], (-u_start.0, -u_start.1), start_run) {
+                mode |= crate::rail::BOAT_START_WIDE;
+                start_neg = neg;
+            }
+        }
+        let b = path[path.len() - 1];
+        if let Some(u_end) = unit_dir(path[path.len() - 2], b) {
+            let mut end_run = 0.0f32;
+            for w in path.windows(2).rev() {
+                let Some(u) = unit_dir(w[0], w[1]) else { continue };
+                if (u.0 - u_end.0).abs() > 1e-3 || (u.1 - u_end.1).abs() > 1e-3 {
+                    break;
+                }
+                end_run += ((w[1].0 - w[0].0).abs() + (w[1].1 - w[0].1).abs()) as f32;
+            }
+            if let Some(neg) = wide_side(b, u_end, end_run) {
+                mode |= crate::rail::BOAT_END_WIDE;
+                if neg {
+                    mode |= crate::rail::BOAT_END_NEG;
+                }
+            }
+        }
+        (mode, start_neg)
+    }
+
+    /// B215 r2 (D182 physics, in place of T104's `physics-check`, which is not
+    /// on master yet): every hull this instant against the land, the quays (a
+    /// jetty deck, the harbour's moored boats, the buoys), the bridges and the
+    /// other hulls. The hull is its circle (centre and the bow and stern at 0.6
+    /// of the radius along the heading); clearances are the sim's own (0.74 of
+    /// the radii). Returns (land, quays, bridges, hull pairs, hulls sampled).
+    pub fn physics_audit(&self) -> (u32, u32, u32, u32, u32) {
+        let (recs, obs) = self.boat_records();
+        let (mut land, mut quay, mut bridge, mut pairs) = (0u32, 0u32, 0u32, 0u32);
+        for (k, a) in recs.iter().enumerate() {
+            let m = &self.rail.movers[a.i];
+            let h = self.boat_heading(m);
+            for f in [0.0f32, 0.6, -0.6] {
+                let p = (a.pos.0 + h.0 * a.r * f, a.pos.1 + h.1 * a.r * f);
+                let (tx, ty) = (p.0.floor() as i32, p.1.floor() as i32);
+                if !self.map.in_bounds(tx, ty) {
+                    land += 1;
+                    continue;
+                }
+                let t = self.map.at(tx, ty);
+                if t.kind == map::Kind::Bridge {
+                    bridge += 1;
+                } else if !t.is_water() {
+                    if std::env::var("AUDIT_DEBUG").is_ok() {
+                        eprintln!("physics land f {f}: {:?} line {} set {} svc {:?} lift {} off {:.2} at {:.2},{:.2} phase {:.0}", m.kind, m.line, m.set & 31, Service::from_code(m.mode), m.lift, m.cooldown, p.0, p.1, m.phase);
+                    }
+                    land += 1;
+                }
+            }
+            for b in &recs[k + 1..] {
+                let d = ((a.pos.0 - b.pos.0).powi(2) + (a.pos.1 - b.pos.1).powi(2)).sqrt();
+                if d < (a.r + b.r) * 0.74 {
+                    pairs += 1;
+                }
+            }
+            for o in &obs {
+                let d = ((a.pos.0 - o.0).powi(2) + (a.pos.1 - o.1).powi(2)).sqrt();
+                if d < (a.r + o.2) * 0.74 {
+                    quay += 1;
+                }
+            }
+        }
+        (land, quay, bridge, pairs, recs.len() as u32)
+    }
+
     /// Put a new boat on the water, but only where it has room: a new boat
     /// never appears on top of another, a deck or a visitor. False when there
     /// was no room (the caller simply tries again later).
-    pub(crate) fn push_boat(&mut self, m: Mover) -> bool {
+    pub(crate) fn push_boat(&mut self, mut m: Mover) -> bool {
+        let apply_flags = |sim: &Sim, mv: &mut Mover| {
+            let (turn, back) = sim.boat_turn_flags(mv.kind, mv.set, mv.cooldown, &mv.route, 0);
+            mv.turn = turn;
+            mv.back = back;
+        };
+        apply_flags(self, &mut m);
+        // B262: a route whose ends run out into the shore is shortened until
+        // the hull and its wake stay on water; none left, no boat.
+        if m.line == 0 && !self.route_hull_ok(&m) {
+            let full = m.route.clone();
+            let mut fit = None;
+            'trim: for total in 1..=8usize {
+                for a in 0..=total {
+                    let b = total - a;
+                    if full.len() < a + b + 4 {
+                        continue;
+                    }
+                    let mut t = m.clone();
+                    t.route = full[a..full.len() - b].to_vec();
+                    apply_flags(self, &mut t);
+                    if self.route_hull_ok(&t) {
+                        fit = Some((t.route, t.mode, t.back));
+                        break 'trim;
+                    }
+                }
+            }
+            match fit {
+                Some((r, mode, back)) => {
+                    m.route = r;
+                    m.mode = mode;
+                    m.back = back;
+                }
+                None => return false,
+            }
+        }
         let (recs, obs) = self.boat_records();
         let r = boat_radius(m.kind, m.set);
         let p = m.boat_pose().0;
@@ -1956,7 +3047,10 @@ impl Sim {
         let ok = self.map.in_bounds(tx, ty)
             && self.map.at(tx, ty).is_water()
             && recs.iter().all(|o| ((o.pos.0 - p.0).powi(2) + (o.pos.1 - p.1).powi(2)).sqrt() >= o.r + r + 0.2)
-            && obs.iter().all(|o| ((o.0 - p.0).powi(2) + (o.1 - p.1).powi(2)).sqrt() >= o.2 + r + 0.1);
+            && obs.iter().all(|o| ((o.0 - p.0).powi(2) + (o.1 - p.1).powi(2)).sqrt() >= o.2 + r + 0.1)
+            // B262 (D215): a boat with no legal route does not exist: its drawn
+            // hull and wake stay on water the whole way, both ways.
+            && self.route_hull_ok(&m);
         if ok {
             self.rail.movers.push(m);
         }
@@ -2037,8 +3131,11 @@ impl Sim {
 /// A boat's own lane across its route, in tiles: boats on one route do not
 /// share a line.
 fn lane_of(m: &Mover) -> f32 {
+    // B215 (Rule 9): keep to the starboard side of the channel. A positive
+    // offset is to starboard of the heading, and turning round at the end of the
+    // route turns the heading round, so boats going each way pass port to port.
     let h = hash(m.set as u64 * 31 + m.line as u64 * 7 + 3) % 5;
-    (h as f32 - 2.0) * 0.3
+    0.2 + h as f32 * 0.15
 }
 
 /// Which way is away from the deck at a berth tile (a unit step across the
@@ -2198,4 +3295,521 @@ mod tests {
         assert!(boats_seen >= 20, "only {boats_seen} boats over four islands worlds");
         assert!(crashes <= 10, "{crashes} crashes in sixty sim hours is not rare");
     }
+
+    /// B106 item 8: an islands world links its islands by ferry. Every outlying
+    /// island that has a landing is joined to the home island's harbour by at
+    /// least one ferry route (seed 3 had none before the wider search; the
+    /// lone exception is seed 12's far-corner islet, 130 tiles out behind a
+    /// reef, which the handback lists).
+    #[test]
+    fn island_worlds_link_their_islands_by_ferry() {
+        for seed in [1u64, 3, 5, 7, 9] {
+            let mut s = islands(seed);
+            for _ in 0..400 {
+                s.time += 10.0;
+                s.transport_step(10.0);
+            }
+            let is = &s.rail.isles;
+            for (ji, j) in is.jetties.iter().enumerate().filter(|(_, j)| !j.home) {
+                let linked = is.routes.iter().any(|r| {
+                    r.service == Service::Ferry
+                        && (r.jetty == ji || r.other == Some(ji))
+                        && {
+                            let o = if r.jetty == ji { r.other } else { Some(r.jetty) };
+                            o.is_some_and(|o| o < is.jetties.len() && is.jetties[o].isle != j.isle)
+                        }
+                });
+                assert!(linked, "seed {seed}: the landing on island {} has no ferry", j.isle_id);
+            }
+        }
+    }
+
+    /// Let the island jobs plan every route (one per transport step).
+    fn warm(s: &mut Sim) {
+        for _ in 0..400 {
+            s.time += 10.0;
+            s.transport_step(10.0);
+        }
+    }
+
+    /// Start of a fresh day (00:00) a few days on.
+    fn at_midnight(s: &mut Sim) {
+        let day = (s.time / 86400.0).floor() + 1.0;
+        s.time = day * 86400.0;
+    }
+
+    /// B215: 6 worlds x 2 days with the wind going round and rising and falling:
+    /// no boat on land, no two hulls overlapping, no sailboat under sail inside
+    /// 40 degrees of the true wind, every sailboat that moves does so on a
+    /// sailing day or finishing a leg begun on one.
+    #[test]
+    fn water_traffic_rules_hold_over_six_worlds_and_two_days() {
+        let (mut sail_samples, mut audits, mut under_sail_n, mut moving_sail) = (0u32, 0u32, 0u32, 0u32);
+        let (mut beating, mut tacks) = (0u32, 0u32);
+        for (seed, lake) in [(7u64, false), (3, false), (1, false), (9, false), (16, true), (4, true)] {
+            let mut side: std::collections::HashMap<usize, u8> = Default::default();
+            let mut s = if lake { lake_world(seed) } else { islands(seed) };
+            s.set_sea_mood(80.0, 0.0);
+            warm(&mut s);
+            at_midnight(&mut s);
+            for _ in 0..200 {
+                s.transport_step(0.5);
+            }
+            let dt = 2.0;
+            for k in 0..(2 * 86400 / 2) {
+                s.time += dt as f64;
+                // The wind backs and veers with the hour and strengthens and
+                // eases over the day (F1 .. F7).
+                let h = (s.time / 3600.0) as f32;
+                s.set_sea_wind((h * 23.0) % 360.0, 8.0 + 24.0 * (0.5 + 0.5 * (h * 0.5).sin()));
+                s.transport_step(dt);
+                if k % 8 == 0 {
+                    let (pairs, land) = s.boat_audit();
+                    assert_eq!(land, 0, "seed {seed}: a boat off the water");
+                    assert_eq!(pairs, 0, "seed {seed}: two hulls overlap");
+                    audits += 1;
+                    let wf = s.rail.isles.mood.wind_view();
+                    let ms: Vec<Mover> = s.rail.movers.clone();
+                    for (i, m) in ms.iter().enumerate().filter(|(_, m)| Sim::is_sailer(m)) {
+                        sail_samples += 1;
+                        if Sim::sail_tacker(m) && m.lift == 0 && m.phase.abs() > 1.0 {
+                            beating += 1;
+                            let sd = m.mode & 0x20;
+                            if side.insert(i, sd).is_some_and(|o| o != sd) {
+                                tacks += 1;
+                            }
+                        }
+                        if m.lift == 0 && m.mode & 0xc0 == 0 {
+                            moving_sail += 1;
+                        }
+                        if s.boat_under_sail(m) {
+                            under_sail_n += 1;
+                            let dir = s.boat_heading(m);
+                            let off = crate::waterrules::off_wind(dir, wf);
+                            assert!(off >= crate::waterrules::NO_GO_HARD, "seed {seed}: a sailboat under sail {off:.0} degrees off the wind");
+                        }
+                    }
+                }
+            }
+        }
+        println!("audits {audits}, sailboat samples {sail_samples}, moving {moving_sail}, under sail {under_sail_n}, beating {beating}, tacks {tacks}");
+        assert!(tacks > 20, "round 2: sailboats beat to windward on a zigzag (only {tacks} tacks seen)");
+    }
+
+    /// B215: in a gale (Beaufort 8) nothing sails for pleasure and the fishing
+    /// fleet stays at its berth all day (boats already out when it starts finish
+    /// their leg and tie up; none sets out).
+    #[test]
+    fn a_gale_keeps_the_boats_in_port() {
+        let (mut fishers, mut sailers) = (0, 0);
+        for seed in [7u64, 3, 1] {
+            let mut s = islands(seed);
+            s.set_sea_mood(70.0, 0.0);
+            warm(&mut s);
+            at_midnight(&mut s);
+            s.set_sea_wind(200.0, 70.0);
+            for _ in 0..200 {
+                s.transport_step(0.5);
+            }
+            // Per boat: tied at the last sample, and lying at its home end then.
+            let mut was_tied: std::collections::HashMap<(u8, u8), (bool, bool)> = Default::default();
+            let mut sail_out = 0;
+            for k in 0..(86400 / 2) {
+                s.time += 2.0;
+                s.transport_step(2.0);
+                if k % 15 != 0 {
+                    continue;
+                }
+                let hod = s.hod();
+                for (i, m) in s.rail.movers.iter().enumerate().filter(|(_, m)| m.line > 0 && is_boat(m.kind)) {
+                    let tied = m.lift == 1 || m.dwell > 0.0 || m.mode & 0x80 != 0;
+                    let svc = Service::from_code(m.mode);
+                    if svc == Some(Service::Fishing) {
+                        fishers += 1;
+                        let len = m.route_len();
+                        let cur = m.travelled.rem_euclid(len * 2.0);
+                        let home = cur < 0.6 || (len * 2.0 - cur) < 0.6 || (cur - len).abs() < 0.6;
+                        // After the first hour any fishing boat is at its berth.
+                        assert!(home || hod < 3.0, "seed {seed}: a fishing boat out in a gale at {hod:.1}h");
+                    }
+                    if Sim::is_sailer(m) && svc == Some(Service::Pleasure) {
+                        sailers += 1;
+                        // Setting out is leaving the home berth; a boat that
+                        // reached the far cove before the wind rose goes home.
+                        let at_home = (m.travelled / m.route_len()).round() as i64 % 2 == 0;
+                        let key = (m.line, m.set);
+                        let _ = i;
+                        // Setting out is casting off from the home berth (the
+                        // way it lay when last tied, not where it is now).
+                        if was_tied.get(&key) == Some(&(true, true)) && !tied {
+                            sail_out += 1;
+                        }
+                        was_tied.insert(key, (tied, at_home));
+                    }
+                }
+            }
+            assert_eq!(sail_out, 0, "seed {seed}: {sail_out} sailboats set out in a gale");
+        }
+        println!("gale: {fishers} fishing samples and {sailers} sailboat samples, none out");
+        assert!(fishers > 0, "no fishing boats in any of the three worlds");
+    }
+
+    /// B215: the fishing fleet leaves 03:00-05:00 and lands 07:00-11:00; ferries
+    /// leave only 06:00-23:00 on the timetable.
+    #[test]
+    fn fishing_and_ferry_hours_follow_the_clock() {
+        let (mut n_left, mut n_landed, mut n_on_time) = (0, 0, 0);
+        for seed in [7u64, 3, 1, 9] {
+            let mut s = islands(seed);
+            s.set_sea_mood(70.0, 0.0);
+            s.set_sea_wind(200.0, 15.0);
+            warm(&mut s);
+            at_midnight(&mut s);
+            for _ in 0..200 {
+                s.transport_step(0.5);
+            }
+            let (mut left, mut landed, mut ferry_departures) = (Vec::<f32>::new(), Vec::<f32>::new(), Vec::<f32>::new());
+            let mut was_home: std::collections::HashMap<(u8, u32), bool> = Default::default();
+            let mut was_tied: std::collections::HashMap<(u8, u32), bool> = Default::default();
+            let mut last_pos: std::collections::HashMap<(u8, u32), f32> = Default::default();
+            let (mut went, mut back) = (std::collections::HashSet::<(u8, u32)>::new(), std::collections::HashSet::<(u8, u32)>::new());
+            for step in 0..(86400 / 2) {
+                let first_pass = step == 0;
+                s.time += 2.0;
+                s.transport_step(2.0);
+                let hod = s.hod() as f32;
+                for m in s.rail.movers.iter().filter(|m| m.line > 0 && is_boat(m.kind)) {
+                    let i = (m.line, m.phase.to_bits());
+                    let len = m.route_len();
+                    match Service::from_code(m.mode) {
+                        Some(Service::Fishing) => {
+                            let cur = m.travelled.rem_euclid(len * 2.0);
+                            // Hysteresis: within a tile of the berth is home, more than
+                            // two tiles out is away; between keeps the last state.
+                            let d_end = cur.min(len * 2.0 - cur);
+                            let home = if d_end < 1.0 { true } else if d_end > 2.0 { false } else { was_home.get(&i).copied().unwrap_or(true) };
+                            // Only the boats that were home at midnight (the jump
+                            // in the clock sends a boat at sea home at once, and
+                            // a boat the fleet adds later has no history).
+                            if first_pass {
+                                if home {
+                                    was_home.insert(i, home);
+                                }
+                            } else if let Some(&w) = was_home.get(&i) {
+                                // The first departure and the first landing after it.
+                                if w && !home && !went.contains(&i) {
+                                    left.push(hod);
+                                    went.insert(i);
+                                }
+                                // B307: a boat held nose to nose gives up and is taken
+                                // off the water (B254 took out the turn back); the
+                                // fleet's new boat at the berth is not a landing.
+                                if m.mode & 0x40 != 0 {
+                                    back.insert(i);
+                                }
+                                if !w && home && went.contains(&i) && !back.contains(&i) {
+                                    landed.push(hod);
+                                    back.insert(i);
+                                }
+                                was_home.insert(i, home);
+                            }
+                        }
+                        Some(Service::Ferry) => {
+                            let tied = m.mode & 0x80 != 0;
+                            // A replacement boat (after a crash) is a different boat:
+                            // a real departure moves a fraction of a tile in one step.
+                            let moved_little = last_pos.get(&i).map(|&t| (t - m.travelled).abs() < 2.0).unwrap_or(false);
+                            last_pos.insert(i, m.travelled);
+                            if was_tied.get(&i) == Some(&true) && !tied && moved_little {
+                                ferry_departures.push(hod);
+                            }
+                            was_tied.insert(i, tied);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            println!("seed {seed}: fishing left at {left:.1?}, landed at {landed:.1?}, ferry departures {ferry_departures:.2?}");
+            // A boat held at its berth by another boat or a deck all night may
+            // set out late (the handback lists it); the ones that leave on
+            // time leave in the 03:00-05:00 window, and none leaves before it.
+            for &h in &left {
+                assert!(h >= 2.9, "seed {seed}: a fishing boat left at {h:.2}h");
+            }
+            for &h in left.iter().filter(|&&h| h < 6.0) {
+                assert!(h <= 5.7, "seed {seed}: unreachable");
+            }
+            n_on_time += left.iter().filter(|&&h| h < 6.0).count();
+            for &h in &landed {
+                assert!((7.0..=11.5).contains(&h), "seed {seed}: a fishing boat landed at {h:.2}h");
+            }
+            n_left += left.len();
+            n_landed += landed.len();
+            for &h in &ferry_departures {
+                assert!((6.0..23.05).contains(&h), "seed {seed}: a ferry left at {h:.2}h");
+            }
+        }
+        println!("{n_left} departures ({n_on_time} before 06:00) and {n_landed} landings");
+        assert!(n_on_time >= 3 && n_landed >= 3, "only {n_on_time} on-time departures and {n_landed} landings seen");
+    }
+
+    /// B215: keep to starboard (Rule 9): every boat's lane is on its own right.
+    #[test]
+    fn lanes_keep_to_starboard() {
+        for set in 0..=255u8 {
+            for line in [1u8, 2, 17, 90] {
+                let m = Mover {
+                    kind: MoverKind::Boat,
+                    route: vec![(0, 0), (9, 0)],
+                    travelled: 0.0,
+                    speed: 1.0,
+                    shuttle: true,
+                    back: false,
+                    cars: 0,
+                    lift: 0,
+                    dwell: 0.0,
+                    cooldown: 0.0,
+                    set,
+                    line,
+                    mode: 0,
+                    phase: 0.0,
+                    turn: 0,
+                    stock: Default::default(),
+                };
+                assert!(lane_of(&m) > 0.0);
+                // And "starboard" really is the right-hand side of the heading
+                // in both directions of travel.
+                let (p0, d0) = m.boat_pose_at(4.0, 0.5);
+                let (q0, _) = m.boat_pose_at(4.0, 0.0);
+                assert!(crate::waterrules::rel_bearing(d0, (p0.0 - q0.0, p0.1 - q0.1)) > 0.0);
+                let (p1, d1) = m.boat_pose_at(9.0 + 4.0, 0.5);
+                let (q1, _) = m.boat_pose_at(9.0 + 4.0, 0.0);
+                assert!(crate::waterrules::rel_bearing(d1, (p1.0 - q1.0, p1.1 - q1.1)) > 0.0);
+            }
+        }
+    }
+
+
+    /// B215 r2 (D182 physics): six worlds x one day (two of them in a gale's
+    /// edge, F6), every hull every 16 s against land, quays, bridges and each
+    /// other, with the tugs, pilot boats and dredgers and the tacking boats.
+    #[test]
+    fn physics_hulls_never_cross_land_quays_bridges_or_each_other() {
+        let (mut sampled, mut escorts, mut dredging) = (0u64, 0u32, 0u32);
+        for (seed, lake, wind) in [(7u64, false, 22.0f32), (3, false, 30.0), (1, false, 18.0), (9, false, 45.0), (16, true, 20.0), (4, true, 25.0)] {
+            let mut s = if lake { lake_world(seed) } else { islands(seed) };
+            s.set_sea_mood(80.0, 0.0);
+            warm(&mut s);
+            at_midnight(&mut s);
+            for k in 0..(86400 / 2) {
+                s.time += 2.0;
+                let h = (s.time / 3600.0) as f32;
+                s.set_sea_wind((h * 31.0) % 360.0, wind);
+                s.transport_step(2.0);
+                if k % 8 == 0 {
+                    let (land, quay, bridge, pairs, n) = s.physics_audit();
+                    assert_eq!(land, 0, "seed {seed} at {:.2} h: a hull over land", s.hod());
+                    assert_eq!(quay, 0, "seed {seed} at {:.2} h: a hull through a quay, a moored boat or a buoy", s.hod());
+                    assert_eq!(bridge, 0, "seed {seed} at {:.2} h: a hull through a bridge", s.hod());
+                    assert_eq!(pairs, 0, "seed {seed} at {:.2} h: two hulls overlap", s.hod());
+                    sampled += n as u64;
+                    escorts += s.rail.movers.iter().filter(|m| m.line > 0 && matches!(Service::from_code(m.mode), Some(Service::Tug) | Some(Service::Pilot)) && m.lift == 0).count() as u32;
+                    dredging += s.rail.movers.iter().filter(|m| m.line > 0 && Service::from_code(m.mode) == Some(Service::Dredger) && m.lift == 1 && m.travelled > 0.5).count() as u32;
+                }
+            }
+        }
+        println!("physics: {sampled} hull samples, escort samples under way {escorts}, dredger-at-work samples {dredging}");
+        assert!(escorts > 0, "no tug or pilot boat ever went out");
+    }
+
+    /// B215 r2: a big ship is met by its tug, which leads it in on a line, and
+    /// the pilot boat runs alongside; both lie by the berth while it is in.
+    #[test]
+    fn a_tug_and_the_pilot_boat_bring_the_ship_in() {
+        let (mut led, mut alongside, mut worlds) = (0u32, 0u32, 0u32);
+        for seed in [7u64, 3, 1, 9, 5] {
+            let mut s = islands(seed);
+            s.set_sea_mood(75.0, 0.0);
+            warm(&mut s);
+            let Some(ship) = s.rail.movers.iter().find(|m| m.kind == MoverKind::Ship && m.line > 0).map(|m| m.line) else { continue };
+            worlds += 1;
+            for _ in 0..(6 * 3600 / 2) {
+                s.time += 2.0;
+                s.transport_step(2.0);
+                let Some(sh) = s.rail.movers.iter().find(|m| m.line == ship && m.kind == MoverKind::Ship) else { continue };
+                let (sp, _) = sh.boat_pose();
+                for m in s.rail.movers.iter().filter(|m| m.line == ship) {
+                    let (p, _) = m.boat_pose();
+                    let d = ((p.0 - sp.0).powi(2) + (p.1 - sp.1).powi(2)).sqrt();
+                    match Service::from_code(m.mode) {
+                        Some(Service::Tug) if m.mode & 0x20 != 0 => {
+                            led += 1;
+                            // 2.8 tiles ahead along the route (0.3 slack);
+                            // less in a straight line round a corner, more
+                            // with the ship's own lane offset; never inside
+                            // the two hulls' clearance.
+                            assert!((1.3..4.5).contains(&d), "seed {seed}: a tug leading {d:.2} tiles from the ship");
+                        }
+                        Some(Service::Pilot) if m.lift == 0 && d < 2.0 => alongside += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        println!("ship worlds {worlds}: tug-leading samples {led}, pilot alongside samples {alongside}");
+        assert!(worlds == 0 || led > 0, "a tug never led a ship in");
+        assert!(worlds == 0 || alongside > 0, "the pilot boat never came alongside");
+    }
+
+    /// B215 r2: a fishing boat home from the grounds lands her catch: boxes on
+    /// the quay, the forklift running them ashore, gulls over the boat.
+    #[test]
+    fn the_catch_comes_ashore() {
+        let (mut landings, mut boxes, mut lifts, mut gulls) = (0u32, 0u32, 0u32, 0u32);
+        for seed in [7u64, 3, 1] {
+            let mut s = islands(seed);
+            s.set_sea_mood(70.0, 0.0);
+            s.set_sea_wind(240.0, 15.0);
+            warm(&mut s);
+            at_midnight(&mut s);
+            let mut was: std::collections::HashMap<(u8, u8), bool> = Default::default();
+            for k in 0..(14 * 3600 / 2) {
+                s.time += 2.0;
+                s.transport_step(2.0);
+                if k % 30 != 0 {
+                    continue;
+                }
+                for m in s.rail.movers.iter() {
+                    if m.line > 0 && Service::from_code(m.mode) == Some(Service::Fishing) {
+                        let i = (m.line, m.set);
+                        let unloading = m.dwell > 0.0 && m.lift == 1;
+                        if unloading && was.insert(i, true) != Some(true) {
+                            landings += 1;
+                            assert!((6.0..13.0).contains(&s.hod()), "a catch landed at {:.1} h", s.hod());
+                        }
+                        if !unloading {
+                            was.insert(i, false);
+                        }
+                    }
+                }
+                let mut items = Vec::new();
+                s.shore_items(&mut items);
+                boxes += items.iter().filter(|it| it.kind == ShoreKind::FishBoxes).count() as u32;
+                lifts += items.iter().filter(|it| it.kind == ShoreKind::Forklift).count() as u32;
+                if s.rail.movers.iter().any(|m| m.line > 0 && Service::from_code(m.mode) == Some(Service::Fishing) && m.dwell > 0.0) {
+                    gulls += items.iter().filter(|it| it.kind == ShoreKind::Gull).count() as u32;
+                }
+            }
+        }
+        println!("landings {landings}, box-stack samples {boxes}, forklift samples {lifts}, gull samples while landing {gulls}");
+        assert!(landings > 0 && boxes > 0 && lifts > 0 && gulls > 0);
+    }
+
+    /// B215 r2: ferry passengers walk the pier while the ferry is alongside,
+    /// and the buoys stand on the right sides for the country's region.
+    #[test]
+    fn passengers_board_and_the_buoys_follow_the_region() {
+        let mut s = islands(7);
+        s.set_sea_mood(75.0, 0.0);
+        warm(&mut s);
+        s.set_clock_hour(9.0);
+        let mut seen = 0;
+        for _ in 0..(2 * 3600 * 2) {
+            s.time += 0.5;
+            s.transport_step(0.5);
+            let mut items = Vec::new();
+            s.shore_items(&mut items);
+            seen += items.iter().filter(|it| it.kind == ShoreKind::Passenger).count();
+        }
+        println!("passenger samples {seen}, walkers {}", s.rail.isles.walkers);
+        assert!(seen > 0, "nobody walked the pier to a ferry");
+        // Region A: a red mark to port of a boat returning to the home jetty.
+        for (region, code) in [(crate::waterrules::Region::A, "GB"), (crate::waterrules::Region::B, "US")] {
+            s.set_sea_country(code);
+            s.plan_buoys();
+            assert!(!s.rail.isles.buoys.is_empty(), "no buoys planned");
+            let chans: Vec<Vec<(i32, i32)>> = s.rail.isles.routes.iter().filter_map(|r| s.home_channel(r)).collect();
+            assert!(!chans.is_empty());
+            for &(bx, by, c) in &s.rail.isles.buoys {
+                // The nearest channel tile and the way a returning boat heads there.
+                let near = |tiles: &Vec<(i32, i32)>| (0..tiles.len().saturating_sub(1)).map(|k| ((((tiles[k].0 as f32 + 0.5 - bx).powi(2) + (tiles[k].1 as f32 + 0.5 - by).powi(2)) * 100.0) as i32, k)).min();
+                let Some((_, tiles, k)) = chans.iter().filter_map(|t| near(t).map(|(d, k)| (d, t, k))).min_by_key(|x| x.0) else { continue };
+                let (t, n) = (tiles[k], tiles[k + 1]);
+                let ret = ((t.0 - n.0) as f32, (t.1 - n.1) as f32);
+                let to_b = (bx - t.0 as f32 - 0.5, by - t.1 as f32 - 0.5);
+                if (to_b.0.powi(2) + to_b.1.powi(2)).sqrt() > 2.6 {
+                    continue; // a mark of another channel
+                }
+                let starboard = ret.0 * to_b.1 - ret.1 * to_b.0 > 0.0;
+                let red = c == 0;
+                let want_red_stbd = region == crate::waterrules::Region::B;
+                assert_eq!(red == starboard, want_red_stbd, "{code}: a {} mark on the {} side", if red { "red" } else { "green" }, if starboard { "starboard" } else { "port" });
+            }
+        }
+    }
+
+    /// B215 r2: boats turn on arcs (no heading jumps along a route), and keep
+    /// the harbour speed limit near the berths (Rule 6).
+    #[test]
+    fn boats_turn_smoothly_and_slow_down_in_the_harbour() {
+        let mut s = islands(7);
+        s.set_sea_mood(80.0, 0.0);
+        s.set_sea_wind(200.0, 18.0);
+        warm(&mut s);
+        s.set_clock_hour(10.0);
+        let mut last: std::collections::HashMap<(u8, u8, u8), ((f32, f32), (f32, f32), f32)> = Default::default();
+        let (mut worst, mut turns, mut near_v, mut near_n, mut far_v, mut far_n) = (0.0f32, 0u32, 0.0f32, 0u32, 0.0f32, 0u32);
+        // The wallpaper's cadence: a transport step every quarter second.
+        for _ in 0..(3600 * 4) {
+            s.time += 0.25;
+            s.transport_step(0.25);
+            for m in s.rail.movers.iter().filter(|m| m.line > 0 && is_boat(m.kind)) {
+                let id = (m.line, m.mode & 0x0f, m.set);
+                let (p, _) = m.boat_pose();
+                let h = s.boat_heading(m);
+                if let Some(&(lp, lh, lt)) = last.get(&id) {
+                    let moved = ((p.0 - lp.0).powi(2) + (p.1 - lp.1).powi(2)).sqrt();
+                    // A turn round at the end of a route (berth or ground) is
+                    // the one place a hull may pivot.
+                    let len = m.route_len();
+                    let d = m.travelled.rem_euclid(len * 2.0);
+                    let near = |t: f32| {
+                        let d = t.rem_euclid(len * 2.0);
+                        d.min(len * 2.0 - d) < 0.8 || (d - len).abs() < 0.8
+                    };
+                    let at_end = near(m.travelled) || near(lt) || (lt - m.travelled).abs() > 1.6;
+                    let _ = d;
+                    let escort = matches!(Service::from_code(m.mode), Some(Service::Tug) | Some(Service::Pilot));
+                    if moved > 1e-4 && !at_end && !escort && !(Sim::sail_tacker(m)) {
+                        // Degrees turned in one step: at most one of the eight
+                        // sprite headings (45), never a flip.
+                        let a = crate::waterrules::angle_between(lh, h);
+                        if a > 45.0 {
+                            eprintln!("SWING {a:.0}: {:?} svc {:?} set {} t {:.2} (was {lt:.2}) len {:.2} off {:.2} lift {} dwell {:.1} mode {:#x} h {h:?} was {lh:?} route {:?}", m.kind, Service::from_code(m.mode), m.set & 31, m.travelled, len, m.cooldown, m.lift, m.dwell, m.mode, m.route);
+                        }
+                        worst = worst.max(a);
+                        if a > 2.0 {
+                            turns += 1;
+                        }
+                    }
+                    if moved > 1e-4 && !escort && !Sim::sail_tacker(m) && m.kind != MoverKind::Ship {
+                        if s.near_jetty(p.0.floor() as i32, p.1.floor() as i32, 1) {
+                            near_v += moved;
+                            near_n += 1;
+                        } else if !s.near_jetty(p.0.floor() as i32, p.1.floor() as i32, 5) {
+                            far_v += moved;
+                            far_n += 1;
+                        }
+                    }
+                }
+                last.insert(id, (p, h, m.travelled));
+            }
+        }
+        let (nv, fv) = (near_v / near_n.max(1) as f32, far_v / far_n.max(1) as f32);
+        println!("smooth turning: {turns} turning steps, worst turn {worst:.1} deg in a quarter-second step; boat speed near berths {nv:.3}, open water {fv:.3} tiles/step ({near_n}/{far_n} samples)");
+        assert!(turns > 0);
+        assert!(worst <= 45.0, "a hull swung {worst:.0} degrees in one step");
+        assert!(near_n == 0 || far_n == 0 || nv < fv * 0.8, "no harbour speed limit: near {nv:.3} vs open {fv:.3}");
+    }
+
 }

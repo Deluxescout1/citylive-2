@@ -318,7 +318,9 @@ pub fn draw_cathedral(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, o
     b_lf.fill(sprite, color::surf(pal::STONE_GRANITE, light, FACE_L));
     b_rf.fill(sprite, color::surf(pal::STONE_GRANITE, light, FACE_R));
     let base_pad = box_top(0.0, 0.0, w, d, 3, ox, oy);
+    sprite.on_surface(render::snow::FLAT);
     base_pad.fill(sprite, color::surf(pal::STONE_LIMESTONE, light, FACE_TOP));
+    sprite.on_surface(render::snow::NONE);
 
     // Main cruciform nave walls (from 0.0 to w - 0.45)
     let nave_w = w - 0.45;
@@ -487,7 +489,9 @@ pub fn draw_lighthouse(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, 
     b_lf.fill(sprite, color::surf(pal::STONE_DARK_SLATE, light, FACE_L));
     b_rf.fill(sprite, color::surf(pal::STONE_DARK_SLATE, light, FACE_R));
     let base_pad = box_top(0.0, 0.0, w, d, 3, ox, oy);
+    sprite.on_surface(render::snow::FLAT);
     base_pad.fill(sprite, color::surf(pal::CONCRETE_GREY, light, FACE_TOP));
+    sprite.on_surface(render::snow::NONE);
 
     // Attached keeper's cottage at the base (left side)
     let (c_lf, c_rf) = box_faces(0.1, 0.6, 0.95, 1.5, 3, 20, ox, oy);
@@ -512,8 +516,10 @@ pub fn draw_lighthouse(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, 
         let t = (z - 3) as f32 / (z_tower - 3) as f32;
         let r = r_base + (r_top - r_base) * t;
 
-        let center_sx = ox + (cx - cy) * 32.0;
-        let center_sy = oy + (cx + cy) * 16.0 - z as f32;
+        // The axis goes through `project`, as the gallery and lantern do: the lighthouse is drawn stretched 2x in height (`stretched`), and
+        // a raw `- z` left the tower half as tall as the lantern's base, which floated above it.
+        let (center_sx, center_sy) = project(cx, cy, z as f32, ox, oy);
+        let rows = (center_sy - project(cx, cy, (z + 1) as f32, ox, oy).1).round().max(1.0) as i32;
         let rx_px = r * 32.0 * 1.4142;
         let ry_px = r * 16.0 * 1.4142;
 
@@ -523,8 +529,6 @@ pub fn draw_lighthouse(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, 
         for x in x0..=x1 {
             let u_norm = ((x as f32 - center_sx) / rx_px).clamp(-1.0, 1.0);
             let curve_y = (1.0 - u_norm * u_norm).max(0.0).sqrt() * ry_px;
-            let y_start = (center_sy - curve_y * 0.4).round() as i32;
-            let y_end = (center_sy + curve_y).round() as i32;
 
             let diffuse = (0.90 - 0.32 * u_norm).clamp(0.55, 1.25);
             let spiral_phase = u_norm * 0.9 + (z as f32 / 8.0);
@@ -532,8 +536,13 @@ pub fn draw_lighthouse(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, 
             let base_c = if is_band { band_c } else { pal::CLAP_WHITE };
             let pixel_c = color::surf(color::shade(base_c, diffuse), light, 1.0);
 
-            for y in y_start..=y_end {
-                sprite.set_pixel(x, y, pixel_c, z as u16);
+            // Each height step covers `rows` pixel rows of the stretched sprite.
+            for dz in 0..rows {
+                let y_start = (center_sy - dz as f32 - curve_y * 0.4).round() as i32;
+                let y_end = (center_sy - dz as f32 + curve_y).round() as i32;
+                for y in y_start..=y_end {
+                    sprite.set_pixel(x, y, pixel_c, z as u16);
+                }
             }
         }
     }
@@ -687,45 +696,112 @@ pub fn draw_container_port(_spec: &BuildingSpec, light: &Light, sprite: &mut Spr
 /// 9. Waterfront / City Landmark Ferris Wheel: large 3-4 tiles high observation wheel with gondolas and neon rim.
 pub fn draw_ferris_wheel(_spec: &BuildingSpec, light: &Light, sprite: &mut Sprite, ox: f32, oy: f32) {
     let (w, d) = (2.20f32, 2.00f32);
-    let wheel_h = 110;
+    let wheel_h = render::worldscale::pick(110, 215);
+    let big = render::worldscale::pick(0, 1) == 1;
 
     parts::building_shadow(sprite, 0.0, 0.0, w, d, wheel_h, ox, oy);
 
-    // Ground plaza base
-    let (b_lf, b_rf) = box_faces(0.0, 0.0, w, d, 0, 3, ox, oy);
-    b_lf.fill(sprite, color::surf(pal::CONCRETE_GREY, light, FACE_L));
-    b_rf.fill(sprite, color::surf(pal::CONCRETE_GREY, light, FACE_R));
-    let plaza = box_top(0.0, 0.0, w, d, 3, ox, oy);
-    plaza.fill(sprite, color::surf(pal::CONCRETE_LIGHT, light, FACE_TOP));
+    // The boarding platform: a raised deck with a darker kerb, paving joints,
+    // a ticket kiosk at the front corner and a railing along the queue side
+    // (B252 stage D: the bare 3 px slab read as a roof with no building).
+    let deck = 4;
+    let (b_lf, b_rf) = box_faces(0.0, 0.0, w, d, 0, deck, ox, oy);
+    b_lf.fill(sprite, color::surf(color::shade(pal::CONCRETE_GREY, 0.78), light, FACE_L));
+    b_rf.fill(sprite, color::surf(color::shade(pal::CONCRETE_GREY, 0.78), light, FACE_R));
+    let plaza = box_top(0.0, 0.0, w, d, deck, ox, oy);
+    let pitch = render::worldscale::pick(9, 18);
+    plaza.paint(sprite, &mut |_u, _v, x, y| {
+        // Paving slabs: joints along the two ground axes (the iso lattice
+        // on screen), a slab about two metres.
+        let joint = (x + 2 * y).rem_euclid(pitch) == 0 || (2 * y - x).rem_euclid(pitch) == 0;
+        let c = if joint { color::shade(pal::CONCRETE_LIGHT, 0.86) } else { pal::CONCRETE_LIGHT };
+        Some((color::surf(c, light, FACE_TOP), deck as u16))
+    });
+    // Ticket kiosk (front corner) with a red roof.
+    let (kx0, ky0, kx1, ky1) = (w - 0.55, d - 0.55, w - 0.15, d - 0.15);
+    let kh = deck + render::worldscale::pick(6, 12);
+    let (k_lf, k_rf) = box_faces(kx0, ky0, kx1, ky1, deck, kh, ox, oy);
+    k_lf.fill(sprite, color::surf(pal::METAL_CHAMPAGNE, light, FACE_L));
+    k_rf.fill(sprite, color::surf(pal::METAL_CHAMPAGNE, light, FACE_R));
+    box_top(kx0 - 0.04, ky0 - 0.04, kx1 + 0.04, ky1 + 0.04, kh, ox, oy).fill(sprite, color::surf(rgb(0xb8, 0x32, 0x2c), light, FACE_TOP));
+    // Railing along the front edge (the queue).
+    let rail_c = color::surf(pal::METAL_STEEL_DARK, light, 1.0);
+    let rail_z = deck as f32 + render::worldscale::pick(3.0, 5.0);
+    let (r0x, r0y) = project(0.15, d - 0.08, rail_z, ox, oy);
+    let (r1x, r1y) = project(w - 0.65, d - 0.08, rail_z, ox, oy);
+    geom::draw_line(sprite, r0x.round() as i32, r0y.round() as i32, r1x.round() as i32, r1y.round() as i32, rail_c, rail_z as u16);
+    for k in 0..6 {
+        let x = 0.15 + (w - 0.80) * k as f32 / 5.0;
+        let (a0, a1) = project(x, d - 0.08, deck as f32, ox, oy);
+        let (b0, b1) = project(x, d - 0.08, rail_z, ox, oy);
+        geom::draw_line(sprite, a0.round() as i32, a1.round() as i32, b0.round() as i32, b1.round() as i32, rail_c, rail_z as u16);
+    }
 
     let hub_x = w / 2.0;
     let hub_y = d / 2.0;
-    let hub_z = 58;
-    let radius = 44.0f32;
+    // B109: a ferris wheel is a tall structure; at the real scale it stands on
+    // taller legs and its wheel is twice as wide (the lot is fitted in part B).
+    let hub_z = render::worldscale::pick(58, 116);
+    let radius = render::worldscale::pick(44.0f32, 88.0);
+    let thick = if big { 2 } else { 1 };
 
-    // Structural A-frame tubular steel support legs
-    let leg_c = color::surf(pal::METAL_WHITE, light, 1.0);
-    for &(lx, ly) in &[(hub_x - 0.55, hub_y), (hub_x + 0.55, hub_y)] {
-        let (p0_x, p0_y) = project(lx, ly, 3.0, ox, oy);
+    // A-frame legs: two pairs (front and back of the wheel), tubular white steel.
+    let leg_c = color::surf(pal::METAL_WHITE, light, 0.92);
+    for &(lx, ly) in &[(hub_x - 0.70, hub_y - 0.12), (hub_x + 0.70, hub_y - 0.12), (hub_x - 0.70, hub_y + 0.12), (hub_x + 0.70, hub_y + 0.12)] {
+        let (p0_x, p0_y) = project(lx, ly, deck as f32, ox, oy);
         let (p1_x, p1_y) = project(hub_x, hub_y, hub_z as f32, ox, oy);
-        geom::draw_line(sprite, p0_x.round() as i32, p0_y.round() as i32, p1_x.round() as i32, p1_y.round() as i32, leg_c, hub_z as u16);
-        geom::draw_line(sprite, p0_x.round() as i32 + 1, p0_y.round() as i32, p1_x.round() as i32 + 1, p1_y.round() as i32, leg_c, hub_z as u16);
+        for t in 0..thick + 1 {
+            geom::draw_line(sprite, p0_x.round() as i32 + t, p0_y.round() as i32, p1_x.round() as i32 + t, p1_y.round() as i32, leg_c, hub_z as u16);
+        }
     }
 
-    let (center_sx, center_sy) = project(hub_x, hub_y, hub_z as f32, ox, oy);
-    let rim_c = if light.is_night { color::NEON_PINK } else { pal::METAL_WHITE };
-    let spoke_c = pal::METAL_STEEL_DARK;
+    let (cx, cy) = project(hub_x, hub_y, hub_z as f32, ox, oy);
+    let rim_c = if light.is_night { color::NEON_PINK } else { color::surf(pal::METAL_WHITE, light, 1.0) };
+    let rim_in_c = if light.is_night { color::shade(color::NEON_PINK, 0.7) } else { color::surf(pal::METAL_WHITE, light, 0.82) };
+    let spoke_c = color::surf(pal::METAL_WHITE, light, 0.70);
+    let z_wheel = (hub_z + 2) as u16;
 
-    // 24 Radial spokes and passenger gondolas
-    let num_spokes = 24;
-    for i in 0..num_spokes {
-        let angle = i as f32 * std::f32::consts::TAU / num_spokes as f32;
-        let px = center_sx + angle.cos() * radius;
-        let py = center_sy + angle.sin() * radius;
-        geom::draw_line(sprite, center_sx.round() as i32, center_sy.round() as i32, px.round() as i32, py.round() as i32, spoke_c, hub_z as u16);
+    // A ring, solid: one point per half pixel of its length.
+    let ring = |sprite: &mut Sprite, r: f32, c: u32, t: i32| {
+        let n = (std::f32::consts::TAU * r * 2.0).ceil() as usize;
+        for k in 0..n {
+            let a = k as f32 * std::f32::consts::TAU / n as f32;
+            for dt in 0..t {
+                let rr = r - dt as f32;
+                sprite.set_pixel((cx + a.cos() * rr).round() as i32, (cy + a.sin() * rr).round() as i32, c, z_wheel);
+            }
+        }
+    };
+    let inner = radius * 0.86;
+    // Spokes (light steel, 16 of them) to the inner ring, and cross-bracing
+    // between the rings so the rim reads as a truss, not a line.
+    let spokes = 16;
+    for i in 0..spokes {
+        let a = i as f32 * std::f32::consts::TAU / spokes as f32;
+        let (px, py) = (cx + a.cos() * inner, cy + a.sin() * inner);
+        geom::draw_line(sprite, cx.round() as i32, cy.round() as i32, px.round() as i32, py.round() as i32, spoke_c, z_wheel);
+        let a2 = (i as f32 + 0.5) * std::f32::consts::TAU / spokes as f32;
+        let (qx, qy) = (cx + a2.cos() * radius, cy + a2.sin() * radius);
+        geom::draw_line(sprite, px.round() as i32, py.round() as i32, qx.round() as i32, qy.round() as i32, rim_in_c, z_wheel);
+        let a3 = (i as f32 + 1.0) * std::f32::consts::TAU / spokes as f32;
+        let (sx, sy) = (cx + a3.cos() * inner, cy + a3.sin() * inner);
+        geom::draw_line(sprite, qx.round() as i32, qy.round() as i32, sx.round() as i32, sy.round() as i32, rim_in_c, z_wheel);
+    }
+    ring(sprite, inner, rim_in_c, 1);
+    ring(sprite, radius, rim_c, thick);
 
-        // Passenger gondola capsule in bright colors
-        let gondola_c = if light.is_night {
+    // The hub: a steel drum.
+    let hr = if big { 5.0 } else { 3.0 };
+    ring(sprite, hr, color::surf(pal::METAL_STEEL_DARK, light, 1.0), hr as i32);
+    sprite.set_pixel(cx.round() as i32, cy.round() as i32, color::surf(pal::METAL_WHITE, light, 1.0), z_wheel + 1);
+
+    // Cabins, one per spoke, hanging below the rim: about 2.5 m (9 px) at the
+    // real scale, a coloured body with a window band.
+    let (gw, gh) = if big { (7, 6) } else { (3, 3) };
+    for i in 0..spokes {
+        let a = (i as f32 + 0.5) * std::f32::consts::TAU / spokes as f32;
+        let (px, py) = (cx + a.cos() * radius, cy + a.sin() * radius);
+        let body = if light.is_night {
             if i % 2 == 0 { color::NEON_CYAN } else { color::NEON_AMBER }
         } else {
             match i % 3 {
@@ -734,19 +810,17 @@ pub fn draw_ferris_wheel(_spec: &BuildingSpec, light: &Light, sprite: &mut Sprit
                 _ => rgb(0xf2, 0xc2, 0x2e),
             }
         };
-        let gx = px.round() as i32;
-        let gy = py.round() as i32;
-        sprite.set_pixel(gx, gy, gondola_c, (hub_z + 2) as u16);
-        sprite.set_pixel(gx, gy + 1, gondola_c, (hub_z + 2) as u16);
-        sprite.set_pixel(gx + 1, gy, gondola_c, (hub_z + 2) as u16);
-    }
-
-    // Outer circular rim ring
-    for deg in 0..180 {
-        let angle = deg as f32 * std::f32::consts::TAU / 180.0;
-        let px = center_sx + angle.cos() * radius;
-        let py = center_sy + angle.sin() * radius;
-        sprite.set_pixel(px.round() as i32, py.round() as i32, rim_c, (hub_z + 2) as u16);
+        let body = if light.is_night { body } else { color::surf(body, light, 1.0) };
+        let win = if light.is_night { color::shade(body, 1.2) } else { color::surf(rgb(0x2a, 0x34, 0x40), light, 1.0) };
+        let (gx, gy) = (px.round() as i32 - gw / 2, py.round() as i32 + 1);
+        for yy in 0..gh {
+            for xx in 0..gw {
+                let c = if big && (yy == 1 || yy == 2) && xx > 0 && xx < gw - 1 { win } else { body };
+                sprite.set_pixel(gx + xx, gy + yy, c, z_wheel + 2);
+            }
+        }
+        // The hanger from the rim.
+        sprite.set_pixel(px.round() as i32, py.round() as i32, rim_c, z_wheel + 2);
     }
 }
 
@@ -803,4 +877,31 @@ pub fn draw_bridge_pylon(_spec: &BuildingSpec, light: &Light, sprite: &mut Sprit
     // Red aircraft warning beacons at pylon summits
     parts::spire_needle(sprite, light, 0.95, 0.35, pylon_h, 8, ox, oy);
     parts::spire_needle(sprite, light, 0.95, d - 0.35, pylon_h, 8, ox, oy);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{BuildingType, Light};
+
+    /// B276 round 7: a lighthouse is one piece. In the product view (real scale) it is drawn stretched 2x in height; its tower was drawn at the
+    /// unstretched height while the gallery and the lantern were projected, so the lantern floated above a half-height tower. The tower's
+    /// own column (the one with the most opaque pixels) must be solid from its base to the lantern's finial.
+    #[test]
+    fn the_lighthouse_lantern_stands_on_its_tower() {
+        render::worldscale::with_scale(render::worldscale::WorldScale::Real, || {
+            for v in 0..4u8 {
+                for night in [false, true] {
+                    let spec = BuildingType::LandmarkLighthouse.default_spec(7, v);
+                    let mut s = crate::types::Sprite::new(1, 1);
+                    crate::draw(&spec, &if night { Light::night() } else { Light::day() }, &mut s);
+                    let col = |x: usize| -> Vec<usize> { (0..s.h).filter(|&y| s.px[y * s.w + x] != 0).collect() };
+                    let axis = (0..s.w).max_by_key(|&x| col(x).len()).unwrap();
+                    let rows = col(axis);
+                    let worst = rows.windows(2).map(|p| p[1] - p[0] - 1).max().unwrap_or(0);
+                    assert!(worst <= 3, "variant {v} night {night}: the tower's column has a {worst}-row hole (a floating lantern)");
+                }
+            }
+        });
+    }
 }

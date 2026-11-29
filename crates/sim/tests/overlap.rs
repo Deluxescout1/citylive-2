@@ -36,7 +36,7 @@ fn grown(seed: u64, biome: Biome, days: f64) -> Sim {
 fn a_grown_city_has_no_overlaps_on_any_land() {
     let mut bad = Vec::new();
     for biome in Biome::LIVE {
-        for seed in [7u64, 12] {
+        for seed in [7u64, 12, 21] {
             let s = grown(seed, biome, 60.0);
             let r = audit(&s);
             assert!(!s.lots.is_empty(), "{} seed {seed} grew no city", biome.name());
@@ -49,8 +49,7 @@ fn a_grown_city_has_no_overlaps_on_any_land() {
             //     in the map and is skipped at draw time;
             //   * TreeRoad — a tree left on a road tile (swamp/islands seed 12)
             //     is skipped at draw time;
-            //   * BuildingRoad — a lot that straddles a road (swamp seed 12) is a
-            //     master siting gap, out of scope for a render-side round.
+            // B169: BuildingRoad is enforced now (a road through a building).
             for w in Overlap::ALL {
                 if matches!(
                     w,
@@ -58,7 +57,6 @@ fn a_grown_city_has_no_overlaps_on_any_land() {
                         | Overlap::NoParking
                         | Overlap::TreeBuilding
                         | Overlap::TreeRoad
-                        | Overlap::BuildingRoad
                 ) {
                     continue;
                 }
@@ -213,4 +211,63 @@ fn the_audit_sees_a_tree_on_a_street() {
         "a tree on the street was not seen: {}",
         r.summary()
     );
+}
+
+
+/// B169: a building stood on the railway or a street (a house on the tracks, a
+/// cabin on a lane) is taken down by the heal, which runs on load and every
+/// hour: the street and the line stay, the lot gives way.
+#[test]
+fn a_building_on_the_line_or_a_street_is_cleared() {
+    let mut s = grown(21, Biome::Temperate, 60.0);
+    assert!(!s.rail.line.is_empty(), "the city has a railway");
+    let (rx, ry) = s.rail.line[s.rail.line.len() / 2];
+    let before = s.lots.len();
+    // A house straight onto the line, and another onto the first street tile.
+    let mut house = s.lots[0].clone();
+    house.kind = sim::LotKind::House;
+    house.x = rx;
+    house.y = ry;
+    house.w = 2;
+    house.h = 1;
+    s.lots.push(house.clone());
+    let lane = (0..s.map.h)
+        .flat_map(|y| (0..s.map.w).map(move |x| (x, y)))
+        .find(|&(x, y)| s.map.at(x, y).kind.is_lane() && !s.on_track_ground(x, y))
+        .expect("a street tile");
+    house.x = lane.0;
+    house.y = lane.1;
+    s.lots.push(house);
+    assert_eq!(audit(&s).count(Overlap::BuildingRail) > 0, true, "the audit sees the house on the line");
+    assert_eq!(audit(&s).count(Overlap::BuildingRoad) > 0, true, "the audit sees the house on the street");
+    // Through a save, as an old city would arrive.
+    let path = std::env::temp_dir().join(format!("b169-heal-{}.sav", std::process::id()));
+    s.save(&path).expect("save");
+    let back = Sim::load(&path).expect("load");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(back.lots.len(), before, "both houses were cleared on load");
+    let r = audit(&back);
+    assert_eq!(r.count(Overlap::BuildingRail), 0);
+    assert_eq!(r.count(Overlap::BuildingRoad), 0);
+}
+
+/// B169: the live order. The viewer plans the railway at the town era and then
+/// calls `plan_rail` every frame while the city grows round it (crossings, the
+/// second track, bigger stations later). At every step the city has no building
+/// on a street or on the railway, because the heal runs when that work lands.
+#[test]
+fn a_city_grown_round_its_railway_never_keeps_a_building_on_a_street_or_the_line() {
+    for biome in [Biome::Temperate, Biome::Tundra, Biome::Savanna] {
+        let vp = map::world_for_viewport(7040, 1440);
+        let focus = map::screen_to_tile(&vp, 3520.0, 720.0);
+        let mut s = Sim::with_focus_in(21, Pace::Month, vp.w, vp.h, focus, Some(biome));
+        s.ending.world_days = 1e9;
+        for day in (5..=60).step_by(5) {
+            s.run_to(day as f64 * 86400.0);
+            s.plan_rail();
+            let r = audit(&s);
+            assert_eq!(r.count(Overlap::BuildingRail), 0, "{} day {day}: building on the railway", biome.name());
+            assert_eq!(r.count(Overlap::BuildingRoad), 0, "{} day {day}: building on a street", biome.name());
+        }
+    }
 }

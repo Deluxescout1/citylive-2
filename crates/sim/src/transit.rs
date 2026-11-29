@@ -34,9 +34,14 @@ pub const BUS_STOP_GAP: i32 = 7;
 /// The runway is two rows of pavement wide: one row reads as a line in the
 /// grass at 1x, two read as a runway (B58c).
 pub const AIRPORT_WIDTH: i32 = 2;
-/// How far the airfield reaches from the runway's far row: the taxiway, the
-/// apron, the terminal and the hangar (in rows).
-pub const AIRPORT_DEPTH: i32 = 6;
+/// How far the airfield reaches from the runway's far row: the strip, the
+/// taxiway, the apron and its stands, the service road, the terminal, the kerb
+/// and the car park (in rows; B216, see `airfield`).
+pub const AIRPORT_DEPTH: i32 = crate::airfield::DEPTH;
+/// B202: how many tiles past the threshold the approach corridor is kept clear
+/// (the length of the route's climb-out: an aeroplane is at ground level over
+/// the first of them).
+pub const APPROACH_TILES: i32 = 20;
 /// Days into the world's life when the city is a metropolis for transport
 /// (see [`Sim::metro_ready`]: the subway arrives late in the city era).
 pub const METRO_DAYS: f64 = 28.0;
@@ -121,6 +126,17 @@ pub struct Airport {
 impl Airport {
     /// Every paved runway tile (all rows), for grading, clearing and drawing.
     pub fn runway_tiles(&self) -> Vec<(i32, i32)> {
+        // B216: the pavement's rows run towards the apron (a B58 field always
+        // added them towards +y, the far side of a mirrored field).
+        if let Some(f) = self.b216_frame() {
+            let mut out = Vec::new();
+            for r in 0..self.width.max(1) {
+                for i in 0..self.runway.len() as i32 {
+                    out.push(f.tile(i, r));
+                }
+            }
+            return out;
+        }
         let mut out = Vec::with_capacity(self.runway.len() * self.width.max(1) as usize);
         let (dx, dy) = self.dir();
         let perp = if dx != 0 { (0, 1) } else { (1, 0) };
@@ -142,9 +158,31 @@ impl Airport {
         (b.0 - a.0, b.1 - a.1)
     }
 
+    /// B202/D182: the approach corridor past the threshold — the tiles an
+    /// aeroplane is still on the ground over as it lifts off (or comes down the
+    /// glide). It is kept clear of buildings and trees like the strip itself:
+    /// a tower 20 tiles past the threshold is a tower in the climb-out.
+    pub fn approach(&self) -> Vec<(i32, i32)> {
+        let (dx, dy) = self.dir();
+        let first = match self.runway.first() {
+            Some(f) => *f,
+            None => return Vec::new(),
+        };
+        (1..=APPROACH_TILES).map(|i| (first.0 - dx * i, first.1 - dy * i)).collect()
+    }
+
     /// The grass shoulders either side of the pavement: kept clear so nothing
     /// (a house, a tree) crowds the strip.
     pub fn shoulders(&self) -> Vec<(i32, i32)> {
+        if let Some(f) = self.b216_frame() {
+            let w = self.width.max(1);
+            let mut out = Vec::new();
+            for i in 0..self.runway.len() as i32 {
+                out.push(f.tile(i, -1));
+                out.push(f.tile(i, w));
+            }
+            return out;
+        }
         let (dx, dy) = self.dir();
         let perp = if dx != 0 { (0, 1) } else { (1, 0) };
         let w = self.width.max(1);
@@ -154,6 +192,56 @@ impl Airport {
             out.push((x + perp.0 * w, y + perp.1 * w));
         }
         out
+    }
+
+    /// B216: the approach areas beyond both thresholds, the runway's width
+    /// plus a tile either side, as far out as the longest approach-light row
+    /// (five tiles, the international stage's, so a field that grows needs no
+    /// second clearing). Approach lights stand on open ground: no tree grows
+    /// among them or in the obstacle-free approach.
+    pub fn approach_clear(&self) -> Vec<(i32, i32)> {
+        let Some(l) = self.layout() else { return Vec::new() };
+        let mut out = Vec::new();
+        for k in 1..=5 {
+            for a in -1..=crate::airfield::RUNWAY_W {
+                out.push(l.frame.tile(-k, a));
+                out.push(l.frame.tile(l.len - 1 + k, a));
+            }
+        }
+        out
+    }
+
+    /// B216 round 2: the ground in front of the movement area (runway,
+    /// connectors, taxiway, apron) as the camera sees it. The camera looks
+    /// up-screen, so a tree at larger `x + y` stands in front of the tiles
+    /// behind it: a pine's crown (about 2.2 tiles of screen height at the
+    /// product scale; a tall one 5.5) hid the taxiway's end from a wood
+    /// beyond the fence. Six tiles towards the camera, a tile either way
+    /// across: still inside the ICAO transitional surface (1:7 up from the
+    /// strip edge, so a 25 m tree stands ~175 m, 9 tiles, away).
+    pub fn view_clear(&self) -> Vec<(i32, i32)> {
+        let Some(l) = self.layout() else { return Vec::new() };
+        use crate::airfield::{APRON_ROW, RUNWAY_W, SERVICE_ROW, TAXI_ROW};
+        let mut moving: Vec<(i32, i32)> = Vec::new();
+        for i in 0..l.len {
+            for a in 0..RUNWAY_W {
+                moving.push(l.frame.tile(i, a));
+            }
+            moving.push(l.frame.tile(i, TAXI_ROW));
+        }
+        moving.extend(l.connector_tiles());
+        moving.extend(l.rect_tiles(1, APRON_ROW, l.service.1, SERVICE_ROW));
+        let mut out: std::collections::BTreeSet<(i32, i32)> = Default::default();
+        for &(x, y) in &moving {
+            for a in 0..=6i32 {
+                for b in 0..=6i32 {
+                    if a + b >= 1 && (a - b).abs() <= 2 {
+                        out.insert((x + a, y + b));
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// The airfield's ground *plus* a mown margin around it (B58c): without the
@@ -181,9 +269,13 @@ impl Airport {
     /// keep off it (B58/D73): the runway and its shoulders, the taxiway, the
     /// apron, the terminal and the hangar.
     pub fn covers(&self, x: i32, y: i32) -> bool {
+        if let Some(inside) = self.in_frame_rect(x, y) {
+            return inside;
+        }
         self.runway_tiles().contains(&(x, y))
             || self.shoulders().contains(&(x, y))
             || self.taxiway.contains(&(x, y))
+            || self.approach().contains(&(x, y))
             || (x >= self.terminal.x
                 && x < self.terminal.x + self.terminal.w
                 && y >= self.terminal.y
@@ -200,6 +292,9 @@ impl Airport {
     /// The paved ground around the runway (apron, terminal, hangar): graded flat
     /// and kept clear like the strip itself.
     pub fn ground_tiles(&self) -> Vec<(i32, i32)> {
+        if let Some(l) = self.layout() {
+            return l.land_tiles();
+        }
         let mut out = Vec::new();
         for z in [Some(self.apron), Some(self.terminal), self.hangar]
             .into_iter()
@@ -222,6 +317,55 @@ impl Airport {
 
     pub fn label(&self) -> &'static str {
         self.stage.name()
+    }
+
+    /// B216: the frame of a B216 airfield (`None` for a B58 one).
+    pub fn b216_frame(&self) -> Option<crate::airfield::Frame> {
+        crate::airfield::Frame::of(self).filter(|f| f.taxi_row(self) == crate::airfield::TAXI_ROW)
+    }
+
+    /// B216: the B216 layout of this airfield, when it has one (a field
+    /// planned before B216 is re-planned once, `Sim::upgrade_airport_layout`).
+    pub fn layout(&self) -> Option<crate::airfield::Layout> {
+        crate::airfield::Layout::of(self)
+    }
+
+    /// B216: rewrite the saved zones (terminal, apron, hangar, tower, stands)
+    /// from the layout for the current stage. `len0` is the first layout's
+    /// runway length (the hangar and tower sit at its end).
+    pub(crate) fn relayout(&mut self, len0: i32) {
+        use crate::airfield::*;
+        let Some(frame) = Frame::of(self) else { return };
+        let l = Layout::build(frame, self.runway.len() as i32, len0, self.stage);
+        let zone = |i0: i32, a0: i32, i1: i32, a1: i32| -> Zone {
+            let (ax, ay) = frame.tile(i0, a0);
+            let (bx, by) = frame.tile(i1 - 1, a1 - 1);
+            Zone { x: ax.min(bx), y: ay.min(by), w: (bx - ax).abs() + 1, h: (by - ay).abs() + 1 }
+        };
+        self.terminal = zone(l.terminal.0, TERMINAL_ROW, l.terminal.1, TERMINAL_ROW + 2);
+        self.apron = zone(1, APRON_ROW, l.hangars[0].0, SERVICE_ROW);
+        self.hangar = Some(zone(l.hangars[0].0, APRON_ROW + 1, l.hangars[0].0 + l.hangars[0].1, SERVICE_ROW));
+        // The tower and which side of it the runway lies (the B58 side flags:
+        // 0/1 = +x/-x, 2/3 = +y/-y).
+        self.tower = l.tower.map(|ti| {
+            let (tx, ty) = frame.tile(ti, TERMINAL_ROW);
+            let side = if frame.axis == 0 { if frame.flip > 0 { 3 } else { 2 } } else if frame.flip > 0 { 1 } else { 0 };
+            (tx, ty, side)
+        });
+        self.parked = l.stands.iter().map(|s| l.stand_tile(s)).collect();
+        self.gate = self.parked.first().copied().unwrap_or(frame.tile(2, 7));
+        self.windsock = frame.tile(2, -1);
+    }
+
+    /// The B216 airfield's rectangle in its frame: `a` from the far shoulder
+    /// to the car park, `i` the runway's length.
+    fn in_frame_rect(&self, x: i32, y: i32) -> Option<bool> {
+        let f = crate::airfield::Frame::of(self)?;
+        if f.taxi_row(self) != crate::airfield::TAXI_ROW {
+            return None;
+        }
+        let (i, a) = f.frame_of(x as f32 + 0.5, y as f32 + 0.5);
+        Some(i >= 0.0 && i < self.runway.len() as f32 && a >= -1.0 && a < (AIRPORT_WIDTH + AIRPORT_DEPTH) as f32)
     }
 }
 
@@ -324,6 +468,9 @@ pub struct BusLine {
 
 // ------------------------------------------------------------------ planning
 
+/// B162: the least distance (tiles) between a new aeroplane's start and any other.
+pub(crate) const AIR_SEPARATION: f32 = 9.0;
+
 impl Sim {
     /// Plan whatever transport the era has unlocked and is not planned yet.
     /// Called every transport step; every branch is an `Option` test, so the
@@ -347,9 +494,20 @@ impl Sim {
                 });
             }
         }
-        if self.rail.airport.is_none() && retry(self.rail.airport_tried, self.time) {
+        // B243 stage 4: no airfield in a horse-age theme (castle towns, the
+        // brass city's airships moor at their mast, the ruins fly nothing).
+        if self.rail.airport.is_none() && !self.theme.is_horse_age() && retry(self.rail.airport_tried, self.time) {
             self.rail.airport_tried = self.time.max(1.0);
             self.rail.airport = self.plan_airport_unused();
+        }
+        // B216: a field planned before B216 is rebuilt once as a working
+        // airport on the same runway.
+        let legacy = self.rail.airport.as_ref().is_some_and(|ap| {
+            crate::airfield::Frame::of(ap).is_some_and(|f| f.taxi_row(ap) != crate::airfield::TAXI_ROW)
+        });
+        if legacy && retry(self.rail.airport_tried, self.time) {
+            self.rail.airport_tried = self.time.max(1.0);
+            self.upgrade_airport_layout();
         }
         let want = self.airport_stage();
         let upgrade = self
@@ -366,6 +524,9 @@ impl Sim {
                 time: self.time,
                 text: format!("the airfield is upgraded: {} to {}", was.name(), want.name()),
             });
+        }
+        if self.rail.tick % 64 == 5 {
+            self.heal_waterworks();
         }
         if self.rail.harbour.is_none() && era >= Era::City && retry(self.rail.harbour_tried, self.time) {
             self.rail.harbour_tried = self.time.max(1.0);
@@ -388,9 +549,10 @@ impl Sim {
                 }
             }
         }
-        if !self.rail.electrified && self.metro_ready() {
-            // B49 drives this flag in the era system; the default is that a
-            // metropolis electrifies its line (catenary, electric sets).
+        // B188 stage 4: the line is electrified when the city takes up the
+        // Catenary advance (tech.rs); a world whose tech path never reaches it
+        // still electrifies in the metro era, as before.
+        if !self.rail.electrified && (self.rail_electrified() || self.metro_ready()) {
             self.rail.electrified = true;
         }
     }
@@ -480,9 +642,19 @@ impl Sim {
             (std::cmp::Reverse(r.len() as i32), d)
         });
         let mut lines: Vec<BusLine> = Vec::new();
-        for run in runs {
+        for mut run in runs {
             if lines.len() >= 3 {
                 break;
+            }
+            // Terminus must be on a straight street, not inside a crossroads.
+            while run.len() > 8 && self.lane_count(run[0]) > 2 {
+                run.remove(0);
+            }
+            while run.len() > 8 && self.lane_count(run[run.len() - 1]) > 2 {
+                run.pop();
+            }
+            if run.len() < 8 {
+                continue;
             }
             let (a, b) = (run[0], run[run.len() - 1]);
             let along_x = a.1 == b.1;
@@ -505,7 +677,11 @@ impl Sim {
             let mut sides = Vec::new();
             let mut i = BUS_STOP_GAP / 2;
             while i < run.len() as i32 - 2 {
-                let (x, y) = run[i as usize];
+                let mut idx = i as usize;
+                if self.lane_count(run[idx]) > 2 && idx + 1 < run.len() - 2 {
+                    idx += 1;
+                }
+                let (x, y) = run[idx];
                 let (side, sx, sy) = if along_x {
                     if self.map.at(x, y + 1).kind == Kind::Sidewalk {
                         (2u8, x, y + 1)
@@ -656,10 +832,28 @@ impl Sim {
                             continue;
                         }
                         // Clear of the railway too: an airfield across the line
-                        // is a level crossing with aeroplanes (B58).
-                        let near_rail = self.rail.line.iter().any(|&(lx, ly)| {
-                            (lx - cx).abs() <= 10 && (ly - cy).abs() <= 12
-                        });
+                        // is a level crossing with aeroplanes (B58). The whole
+                        // strip, not just its centre: the centre test let a long
+                        // strip's far end cross the line, and the runway then
+                        // painted itself over the ballast (B199).
+                        let rail: std::collections::BTreeSet<(i32, i32)> = self
+                            .rail
+                            .line
+                            .iter()
+                            .chain(self.rail.twin.iter())
+                            .chain(self.rail.sidings.iter())
+                            .copied()
+                            .collect();
+                        let mut near_rail = false;
+                        'rail: for across in -2..=width + AIRPORT_DEPTH {
+                            for i in -1..=len {
+                                let (tx, ty) = corner(i, across);
+                                if rail.contains(&(tx, ty)) {
+                                    near_rail = true;
+                                    break 'rail;
+                                }
+                            }
+                        }
                         if near_rail {
                             why[4] += 1;
                             continue;
@@ -740,7 +934,10 @@ impl Sim {
                             link,
                             false,
                             self.seed ^ 0xA17,
-                            &std::collections::BTreeSet::new(),
+                            // The drive keeps off the railway's ground (B199): it
+                            // was paved across the ballast, and the train ran
+                            // under the tarmac beside its own rails.
+                            &rail,
                         ) else {
                             why[7] += 1;
                             continue;
@@ -786,6 +983,7 @@ impl Sim {
                     });
                 }
                 self.clear_props(&fence);
+                self.clear_fields(&fence);
                 self.grade_ground(&ground);
                 // Trees come out of the fence line as well: a canopy leaning
                 // over the apron reads as a tree growing out of concrete.
@@ -798,6 +996,12 @@ impl Sim {
                     }
                 }
                 self.clear_props(&cleared);
+                // B202: and the approach corridor past the threshold bears no
+                // trees either (the climb-out crosses it at wheel height); B126
+                // r2 clears its own wider approach and the view of the field.
+                self.clear_props(&ap.approach());
+                self.clear_props(&ap.approach_clear());
+                self.clear_props(&ap.view_clear());
                 self.events.push(crate::Event {
                     time: self.time,
                     text: format!("{} cleared at the edge of town", ap.label()),
@@ -838,88 +1042,48 @@ impl Sim {
         }
     }
 
-    /// The airfield geometry for a chosen strip: two rows of runway, grass
-    /// shoulders, a taxiway, an apron with stands, a glazed terminal, a hangar,
-    /// a tower, the windsock and the access drive (B58c).
+    /// The airfield geometry for a chosen strip (B216/D206): two rows of
+    /// runway, the grass strip with its connectors, the parallel taxiway, the
+    /// apron and stands, the service road, the terminal, tower, hangar, fuel
+    /// farm, kerb and car park, laid out by `airfield::Layout`, plus the
+    /// windsock and the access drive.
     fn airport_at(&mut self, axis: u8, flip: i32, x: i32, y: i32, len: i32, access: Vec<(i32, i32)>) -> Airport {
-        let w = AIRPORT_WIDTH;
-        let at = |i: i32, across: i32| -> (i32, i32) {
-            if axis == 0 {
-                (x + i, y + flip * across)
-            } else {
-                (x + flip * across, y + i)
-            }
-        };
-        let mut runway = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            // The centre row of the pavement: the line aircraft follow.
-            runway.push(at(i, (w - 1) / 2));
-        }
-        let mut taxiway = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            taxiway.push(at(i, w + 1));
-        }
-        // The apron: two rows deep in front of the terminal, six tiles long at
-        // the threshold end.
-        let (ax, ay) = at(1, w + 2);
-        let apron = Zone {
-            x: ax.min(at(6, w + 3).0),
-            y: ay.min(at(6, w + 3).1),
-            w: if axis == 0 { 6 } else { 2 },
-            h: if axis == 0 { 2 } else { 6 },
-        };
-        let (tx, ty) = at(1, w + 4);
-        let terminal = Zone {
-            x: tx.min(at(4, w + 5).0),
-            y: ty.min(at(4, w + 5).1),
-            w: if axis == 0 { 4 } else { 2 },
-            h: if axis == 0 { 2 } else { 4 },
-        };
-        let (hx, hy) = at(6, w + 2);
-        let hangar = Some(Zone {
-            x: hx.min(at(8, w + 4).0),
-            y: hy.min(at(8, w + 4).1),
-            w: if axis == 0 { 3 } else { 3 },
-            h: if axis == 0 { 3 } else { 3 },
-        });
-        // The tower stands beside the terminal's far end, on its own ground (a
-        // tower inside the hall is a chimney, B58c).
-        let (twx, twy) = at(5, w + 4);
-        let tower = Some((
-            twx,
-            twy,
-            if axis == 0 { 3u8 } else { 1u8 },
-        ));
-        let gate = at(2, w + 2);
-        let windsock = at(1, -1);
-        let parked = vec![gate, at(4, w + 2)];
-        Airport {
+        let frame = crate::airfield::Frame { axis, flip, x, y };
+        let mut ap = Airport {
             stage: AirportStage::Strip,
-            runway,
-            width: w,
-            taxiway,
-            terminal,
-            apron,
-            hangar,
-            tower,
-            gate,
-            windsock,
+            runway: (0..len).map(|i| frame.tile(i, 0)).collect(),
+            width: AIRPORT_WIDTH,
+            taxiway: (0..len).map(|i| frame.tile(i, crate::airfield::TAXI_ROW)).collect(),
+            terminal: Zone { x, y, w: 1, h: 1 },
+            apron: Zone { x, y, w: 1, h: 1 },
+            hangar: None,
+            tower: None,
+            gate: (x, y),
+            windsock: frame.tile(2, -1),
             access,
-            parked,
+            parked: Vec::new(),
             paved_at: f64::INFINITY,
-        }
+        };
+        ap.relayout(len);
+        ap
     }
 
     /// Grow the airfield in place: a longer runway (at its far end, so the
     /// threshold, the terminal and the drive stay put), graded and cleared, and
     /// the stage's buildings. The apron and terminal are part of the footprint
     /// from the start, so nothing has to move when the era arrives.
-    fn grow_airport(&mut self, want: AirportStage) {
+    pub(crate) fn grow_airport(&mut self, want: AirportStage) {
         let Some(mut ap) = self.rail.airport.take() else {
             return;
         };
+        // B216: the first layout's length (the hangar, tower and fuel farm sit
+        // at its end and never move).
+        let len0 = ap.layout().map(|l| l.len0);
         if want <= ap.stage {
             ap.stage = want;
+            if let Some(l0) = len0 {
+                ap.relayout(l0);
+            }
             self.rail.airport = Some(ap);
             return;
         }
@@ -973,6 +1137,15 @@ impl Sim {
             }
         }
         ap.stage = want;
+        // B216: the new stage's stands, terminal and connectors; the
+        // connectors (and the far one at the new runway end) take their ground.
+        if let Some(l0) = len0 {
+            ap.relayout(l0);
+            if let Some(l) = ap.layout() {
+                grown.extend(l.connector_tiles());
+                grown.extend(l.land_tiles());
+            }
+        }
         // The extension takes its ground: plots and trees off it, and graded.
         if !grown.is_empty() {
             let before = self.lots.len();
@@ -989,8 +1162,74 @@ impl Sim {
             }
             self.grade_ground(&grown);
             self.clear_props(&grown);
+            self.clear_fields(&grown);
         }
+        // The approach areas move out with a longer runway.
+        self.clear_props(&ap.approach_clear());
+        self.clear_props(&ap.view_clear());
         self.rail.airport = Some(ap);
+    }
+
+    /// B216: rebuild a B58 airfield (taxiway one row from the strip, a
+    /// two-row apron) as the B216 layout on the same runway: the strip, the
+    /// taxiway, the stands, the service road, the terminal and the car park
+    /// take their ground (plots cleared, trees off, graded). A site where the
+    /// new rows would run into water or off the map keeps its old layout.
+    pub(crate) fn upgrade_airport_layout(&mut self) {
+        let Some(old) = self.rail.airport.clone() else { return };
+        let Some(f) = crate::airfield::Frame::of(&old) else { return };
+        let len = old.runway.len() as i32;
+        let mut probe = old.clone();
+        probe.taxiway = (0..len).map(|i| f.tile(i, crate::airfield::TAXI_ROW)).collect();
+        probe.hangar = None;
+        probe.relayout(len);
+        let Some(l) = probe.layout() else { return };
+        let land = l.land_tiles();
+        let wet = land
+            .iter()
+            .chain(probe.taxiway.iter())
+            .any(|&(x, y)| !self.map.in_bounds(x, y) || self.map.at(x, y).is_water());
+        if wet {
+            return;
+        }
+        // The drive now starts from the car park.
+        let from = f.tile(2, AIRPORT_WIDTH + AIRPORT_DEPTH - 1);
+        let access = self
+            .nearest_roadish(from, 10)
+            .and_then(|link| {
+                crate::grid::route(&self.map, from, link, false, self.seed ^ 0xA17, &std::collections::BTreeSet::new())
+            })
+            .unwrap_or_else(|| old.access.clone());
+        let mut ap = self.airport_at(f.axis, f.flip, f.x, f.y, len, access);
+        ap.stage = old.stage;
+        ap.paved_at = old.paved_at;
+        ap.relayout(len);
+        let fence = ap.fence();
+        let before = self.lots.len();
+        self.lots.retain(|lot| {
+            !(lot.y..lot.y + lot.h).any(|ty| (lot.x..lot.x + lot.w).any(|tx| fence.contains(&(tx, ty))))
+        });
+        let cleared = before - self.lots.len();
+        let mut ground = ap.taxiway.clone();
+        ground.extend(ap.ground_tiles());
+        self.clear_props(&fence);
+        self.clear_props(&ap.approach_clear());
+        self.clear_props(&ap.view_clear());
+        self.clear_fields(&fence);
+        self.grade_ground(&ground);
+        self.events.push(crate::Event {
+            time: self.time,
+            text: format!("the {} is rebuilt as a working airport: {cleared} plots cleared", ap.label()),
+        });
+        self.rail.airport = Some(ap);
+    }
+
+    /// B216: farm fields under the airfield's ground go with it (the ground
+    /// is graded to grass; a field record left behind sent the duster over a
+    /// runway).
+    fn clear_fields(&mut self, tiles: &[(i32, i32)]) {
+        let set: std::collections::BTreeSet<(i32, i32)> = tiles.iter().copied().collect();
+        self.fields.retain(|f| !(f.y..f.y + f.h).any(|ty| (f.x..f.x + f.w).any(|tx| set.contains(&(tx, ty)))));
     }
 
     /// The airfield takes its ground: the plots inside its footprint are
@@ -1001,6 +1240,7 @@ impl Sim {
         taken.extend(ap.shoulders());
         taken.extend(ap.taxiway.iter().copied());
         taken.extend(ap.ground_tiles());
+        taken.extend(ap.approach());
         let before = self.lots.len();
         self.lots
             .retain(|l| !(l.y..l.y + l.h).any(|ty| (l.x..l.x + l.w).any(|tx| taken.contains(&(tx, ty)))));
@@ -1188,6 +1428,17 @@ impl Sim {
                         if !self.in_view(mid.0, mid.1, 60) {
                             continue;
                         }
+                        // B262 (D215): a river quay is a bankside wharf, sized by
+                        // the channel across the flow. A stream gets nothing.
+                        let is_river = run.iter().any(|&(tx, ty)| self.map.water_kind(tx + dx, ty + dy) == WaterKind::River);
+                        let river_w = if is_river {
+                            run.iter().map(|&(tx, ty)| self.water_width(tx + dx, ty + dy)).fold(f32::MAX, f32::min)
+                        } else {
+                            f32::MAX
+                        };
+                        if is_river && river_w < crate::waterworks::STREAM_MAX {
+                            continue;
+                        }
                         // The *whole* harbour below the land line, with room to
                         // spare: a quay or a pier deck in the belt is cut by the
                         // horizon haze (B58d).
@@ -1229,7 +1480,10 @@ impl Sim {
                                 break;
                             }
                         }
-                        if ferry.len() < 6 {
+                        if is_river && river_w < crate::waterworks::FERRY_MIN {
+                            // A ferry needs room to turn: not on a narrow river.
+                            ferry.clear();
+                        } else if ferry.len() < 6 {
                             continue;
                         }
                         let d = (mid.0 - fx).abs() + (mid.1 - fy).abs();
@@ -1246,7 +1500,9 @@ impl Sim {
                         if !best.as_ref().map(|(_, b)| score > *b).unwrap_or(true) {
                             continue;
                         }
-                        // The piers: two straight fingers out into the water.
+                        // The piers: two straight fingers out into the water. On
+                        // a river they take at most a quarter of the width.
+                        let pmax = if is_river { ((river_w / 4.0).floor() as i32).min(3) } else { 3 };
                         let mut piers: Vec<Vec<(i32, i32)>> = Vec::new();
                         for k in [1usize, 4] {
                             if k >= run.len() {
@@ -1254,7 +1510,7 @@ impl Sim {
                             }
                             let (bx, by) = run[k];
                             let mut pier = Vec::new();
-                            for j in 1..=3 {
+                            for j in 1..=pmax {
                                 let (px, py) = (bx + dx * j, by + dy * j);
                                 if self.map.in_bounds(px, py) && self.map.at(px, py).is_water() {
                                     pier.push((px, py));
@@ -1264,17 +1520,6 @@ impl Sim {
                             }
                             if pier.len() >= 2 {
                                 piers.push(pier);
-                            }
-                        }
-                        // Boats tie up alongside the piers.
-                        let mut moored = Vec::new();
-                        for pier in &piers {
-                            if let Some(&(px, py)) = pier.last() {
-                                for (mx, my) in [(px + ax, py + ay), (px - ax, py - ay)] {
-                                    if self.map.in_bounds(mx, my) && self.map.at(mx, my).is_water() {
-                                        moored.push((mx, my));
-                                    }
-                                }
                             }
                         }
                         // The fish market shed sits on the land behind the quay.
@@ -1293,18 +1538,66 @@ impl Sim {
                             })
                         });
                         let cranes = vec![run[0], run[run.len() - 1]];
-                        best = Some((
-                            Harbour {
-                                quay: run,
+                        // Boats tie up alongside the piers; on a river, alongside
+                        // the wharf, one tile out and parallel to the flow.
+                        let wharf_hulls = |piers: &Vec<Vec<(i32, i32)>>, idx: &[usize]| -> Vec<(i32, i32)> {
+                            idx.iter()
+                                .filter_map(|&k| run.get(k))
+                                .map(|&(bx, by)| (bx + dx, by + dy))
+                                .filter(|&(mx, my)| {
+                                    self.map.in_bounds(mx, my)
+                                        && self.map.at(mx, my).is_water()
+                                        && !piers.iter().flatten().any(|&q| q == (mx, my))
+                                })
+                                .collect()
+                        };
+                        let pier_hulls = |piers: &Vec<Vec<(i32, i32)>>| -> Vec<(i32, i32)> {
+                            let mut moored = Vec::new();
+                            for pier in piers {
+                                if let Some(&(px, py)) = pier.last() {
+                                    for (mx, my) in [(px + ax, py + ay), (px - ax, py - ay)] {
+                                        if self.map.in_bounds(mx, my) && self.map.at(mx, my).is_water() {
+                                            moored.push((mx, my));
+                                        }
+                                    }
+                                }
+                            }
+                            moored
+                        };
+                        // The first plan that keeps the channel open wins; a
+                        // river gives up piers, then hulls, before it gives up the
+                        // rule.
+                        let mut plans: Vec<(Vec<Vec<(i32, i32)>>, Vec<(i32, i32)>)> = Vec::new();
+                        if is_river {
+                            if !piers.is_empty() {
+                                let m = pier_hulls(&piers);
+                                plans.push((piers.clone(), m));
+                            }
+                            plans.push((Vec::new(), wharf_hulls(&Vec::new(), &[2, 6, 8])));
+                            plans.push((Vec::new(), wharf_hulls(&Vec::new(), &[3])));
+                            plans.push((Vec::new(), Vec::new()));
+                        } else {
+                            let m = pier_hulls(&piers);
+                            plans.push((piers.clone(), m));
+                        }
+                        let mut chosen: Option<Harbour> = None;
+                        for (pp, mm) in plans {
+                            let cand = Harbour {
+                                quay: run.clone(),
                                 water_dir: (dx, dy),
-                                piers,
-                                ferry,
-                                moored,
+                                piers: pp,
+                                ferry: ferry.clone(),
+                                moored: mm,
                                 shed: if shed_ok { shed } else { (0, 0, 0, 0) },
-                                cranes,
-                            },
-                            score,
-                        ));
+                                cranes: cranes.clone(),
+                            };
+                            if !is_river || self.harbour_fits(&cand) {
+                                chosen = Some(cand);
+                                break;
+                            }
+                        }
+                        let Some(cand) = chosen else { continue };
+                        best = Some((cand, score));
                     }
                 }
             }
@@ -1366,17 +1659,19 @@ impl Sim {
         {
             anchors.push(p);
         }
+        // Prefer straight track tiles so crossings never land mid-bend.
+        anchors.sort_by_key(|&(rx, ry)| !self.straight_at(&line, rx, ry, 2));
         for &(rx, ry) in &anchors {
             if made >= 2 {
                 break;
             }
             // The line's local direction, and the way across it.
-            let dir = if line.contains(&(rx + 1, ry)) {
+            let dir = if line.contains(&(rx + 1, ry)) && line.contains(&(rx - 1, ry)) {
                 (1i32, 0i32)
-            } else if line.contains(&(rx, ry + 1)) {
+            } else if line.contains(&(rx, ry + 1)) && line.contains(&(rx, ry - 1)) {
                 (0, 1)
             } else {
-                (1, 0)
+                continue;
             };
             let perp = if dir.0 != 0 { (0i32, 1i32) } else { (1, 0) };
             // The nearest street on one side of the line (walking out from the
@@ -1401,13 +1696,20 @@ impl Sim {
             let (Some(a), Some(b)) = (lane_near(self, -1), lane_near(self, 1)) else {
                 continue;
             };
+            // B169: the new street goes round the buildings, not through them (it used
+            // to lay a lane across whatever stood between the two streets).
+            let lot_tiles: std::collections::BTreeSet<(i32, i32)> = self
+                .lots
+                .iter()
+                .flat_map(|l| (l.y..l.y + l.h).flat_map(move |y| (l.x..l.x + l.w).map(move |x| (x, y))))
+                .collect();
             let Some(path) = crate::grid::route(
                 &self.map,
                 a,
                 b,
                 false,
                 self.seed ^ 0xC205,
-                &std::collections::BTreeSet::new(),
+                &lot_tiles,
             ) else {
                 continue;
             };
@@ -1428,9 +1730,14 @@ impl Sim {
                 } else {
                     Kind::Road
                 };
+                // B244: a street is laid bare, as `lay_lane` lays it; the
+                // ground's tall grass or boulder used to stay on the new road
+                // (overlap audit, islands seed 12: tall grass at 91,65).
+                nt.prop = map::Prop::None;
                 self.write(x, y, nt);
             }
             made += 1;
+            self.heal_footprints();
             self.events.push(crate::Event {
                 time: self.time,
                 text: "the town crosses the railway: barriers and lights at the crossing".into(),
@@ -1446,40 +1753,26 @@ impl Sim {
     /// the flying ones at the right height above the runway.
     pub(crate) fn transit_step(&mut self, dt: f64) {
         let _ = dt;
-        // Aircraft altitude follows their position along the runway (take-off
-        // climbs, landing descends to the touchdown point), so a plane is only
-        // ever drawn at the height it would really be at.
-        let runway_len = self
-            .rail
-            .airport
-            .as_ref()
-            .map(|a| a.runway.len() as f32)
-            .unwrap_or(1.0)
-            .max(1.0);
+        // B126: every aircraft's height comes from where it is on its own route
+        // (a take-off climbs out over the eight tiles past the threshold, a
+        // landing comes down the same way, a duster dips over its field), so a
+        // plane is only ever drawn at the height it would really be at.
+        // B126 r2: and its speed (taxi, the take-off roll, the air, the landing
+        // roll), from `airmotion`. A medical helicopter sits on the roof pad
+        // for a minute before it lifts off again.
         for m in &mut self.rail.movers {
             if m.kind != crate::rail::MoverKind::Aircraft {
                 continue;
             }
-            let f = (m.travelled / runway_len).clamp(0.0, 1.0);
-            m.lift = match m.mode {
-                // Take-off: hold the ground until the rotation point, then climb.
-                0 => {
-                    if f < 0.45 {
-                        0
-                    } else {
-                        let c = (f - 0.45) / 0.55;
-                        (c * c * 150.0) as i32
-                    }
+            m.lift = crate::airmotion::lift_px(m);
+            m.speed = crate::airmotion::speed(m, m.travelled);
+            if m.mode == crate::airmotion::mode::SORTIE && !m.back {
+                let (spot, _) = crate::airmotion::marks(m.phase);
+                if m.travelled >= spot {
+                    m.back = true;
+                    m.dwell = if crate::flights::AircraftKind::from_code(m.set) == crate::flights::AircraftKind::Military { 25.0 } else { 50.0 };
                 }
-                // Landing: down the glide path to the touchdown, then the ground.
-                _ => {
-                    if f < 0.42 {
-                        (150.0 * (1.0 - f / 0.42)) as i32
-                    } else {
-                        0
-                    }
-                }
-            };
+            }
         }
         // Cranes: a trolley cycling out over the ship and back, forever.
         for m in &mut self.rail.movers {
@@ -1490,7 +1783,7 @@ impl Sim {
 
         let era = self.era();
         let clock = self.rail.clock;
-        let hod = (self.time / 3600.0).rem_euclid(24.0);
+        let hod = self.hod();
         let night = !(5.5..23.0).contains(&hod);
 
         // Buses: two per line by day, one after dark, none in the small hours.
@@ -1509,7 +1802,9 @@ impl Sim {
                     self.rail.movers.push(Mover {
                         kind: crate::rail::MoverKind::Bus,
                         route: line.route.clone(),
-                        travelled: (self.seed % 17) as f32,
+                        // B94b: a bus starts at its terminus (the depot), not
+                        // somewhere along the street.
+                        travelled: 0.0,
                         speed: 1.25,
                         shuttle: false,
                         back: false,
@@ -1521,6 +1816,8 @@ impl Sim {
                         line: i as u8,
                         mode: 0,
                         phase: 0.0,
+                        turn: 0,
+                        stock: Default::default(),
                     });
                 }
             }
@@ -1529,7 +1826,7 @@ impl Sim {
         // Ferries: a crossing every few minutes while people are about.
         if let Some(h) = &self.rail.harbour {
             let ferries = self.rail.movers.iter().filter(|m| m.line == 0 && m.kind == crate::rail::MoverKind::Ferry).count();
-            if clock >= self.rail.next_ferry && ferries < 2 {
+            if clock >= self.rail.next_ferry && ferries < 2 && !h.ferry.is_empty() {
                 self.rail.next_ferry = clock + if night { 900.0 } else { 260.0 };
                 let ferry = h.ferry.clone();
                 self.push_boat(Mover {
@@ -1547,62 +1844,392 @@ impl Sim {
                     line: 0,
                     mode: 0,
                     phase: 0.0,
+                    turn: 0,
+                    stock: Default::default(),
                 });
             }
         }
 
-        // Aircraft: a departure then an arrival, in daylight, from the city era.
-        if era >= Era::City && self.rail.airport.is_some() && clock >= self.rail.next_aircraft {
-            self.rail.next_aircraft = clock + if night { 420.0 } else { 150.0 };
-            self.spawn_aircraft();
-        }
+        // Aircraft (B126): the day's timetable, the flying club's circuits, the
+        // duster over the fields, the floatplane off the water and the banner
+        // plane along the beach. Each keeps its own clock.
+        let _ = era;
+        // B216: a field laid out as a working airport is worked by `airops`
+        // (the timetable, the club's touch-and-gos); the field work and the
+        // floatplane still fly from here.
+        self.airops_step(dt);
+        self.aircraft_step(clock, hod, night);
     }
 
-    fn spawn_aircraft(&mut self) {
+    /// The air: the timetable, the circuits and the field work (B126).
+    fn aircraft_step(&mut self, clock: f64, hod: f64, night: bool) {
         let Some(ap) = self.rail.airport.clone() else {
             return;
         };
         if ap.runway.len() < 4 {
             return;
         }
-        let take_off = self.rng(0xA1).chance(0.5);
-        let runway_fwd = ap.runway.clone();
-        let mut runway_rev = ap.runway.clone();
-        runway_rev.reverse();
-        let mut route = if take_off {
-            let mut r = vec![ap.gate];
-            r.extend(ap.taxiway.iter().copied());
-            r.extend(runway_fwd.iter().copied());
-            r
+        // The water lane and the beach are found once (retried hourly where a
+        // world has neither: the search walks the map, so it must stay off the
+        // frame path).
+        if self.rail.water_strip.is_empty() && self.rail.air_water_tried == 0.0 {
+            self.rail.air_water_tried = self.time.max(1.0);
+            self.plan_air_water();
+        }
+        let flying = (5.5..22.5).contains(&hod);
+        let day = (self.motion_time() / 86400.0).floor() as i64;
+        if self.rail.flight_day != day {
+            self.rail.flight_day = day;
+            self.rail.flight_next = 0;
+            self.rail.flight_sched = self.flight_schedule(day.max(0) as u32);
+        }
+        let worked = ap.layout().is_some();
+        // The timetable: each flight runs at its own hour (a B58 field only;
+        // a B216 one is worked by `airops`).
+        if flying && !worked {
+            let next = self.rail.flight_sched.get(self.rail.flight_next as usize).copied();
+            // B162: one aeroplane on the strip and the apron at a time. Two
+            // flights booked in the same minute used to be spawned on top of
+            // each other (and a departure rolled head-on into an arrival):
+            // "so many aeroplanes merged together". A flight now waits its turn.
+            if let Some(f) = next.filter(|f| hod >= f.at as f64 / 60.0 && self.runway_free()) {
+                self.rail.flight_next += 1;
+                self.spawn_flight(f);
+            }
+        }
+        // The flying club: a light aircraft doing touch-and-gos while the field
+        // is quiet. Without it a month-paced world would show one aeroplane
+        // every ninety minutes and the variety would never be seen.
+        if flying && !worked && clock >= self.rail.next_circuit {
+            self.rail.next_circuit = clock + if night { 600.0 } else { 240.0 };
+            if self.runway_free() {
+                self.spawn_circuit(&ap);
+            }
+        }
+        // The duster works the fields by day, when there are farms to work.
+        if flying && self.duster_ready() && clock >= self.rail.next_duster {
+            self.rail.next_duster = clock + 380.0;
+            self.spawn_duster();
+        }
+        // The floatplane off the lake or the bay.
+        if flying && !self.rail.water_strip.is_empty() && clock >= self.rail.next_seaplane {
+            self.rail.next_seaplane = clock + 520.0;
+            self.spawn_seaplane();
+        }
+        // The banner plane along the beach, once the city has one to advertise.
+        if flying
+            && self.era() >= Era::City
+            && self.rail.beach.len() >= 12
+            && clock >= self.rail.next_banner
+        {
+            self.rail.next_banner = clock + 900.0;
+            self.spawn_banner();
+        }
+        // B126 r2: the helicopters the city has a use for, by day and night
+        // alike (news by day only), and the airship of the early air eras.
+        let civic = self.era() >= Era::Town;
+        for which in 0..3usize {
+            if !civic || clock < self.rail.next_heli[which] {
+                continue;
+            }
+            if which == 0 && !(7.0..21.0).contains(&hod) {
+                continue;
+            }
+            let gap = [1500.0, 1100.0, 1300.0][which];
+            self.rail.next_heli[which] = clock + gap;
+            let busy = self.rail.movers.iter().any(|m| {
+                m.kind == crate::rail::MoverKind::Aircraft
+                    && crate::flights::AircraftKind::from_code(m.set) == crate::flights::AircraftKind::Helicopter
+                    && (m.set >> 4) as usize == which
+            });
+            if !busy {
+                self.spawn_helicopter(which as u8);
+            }
+        }
+        if flying && self.air_era() <= 1 && clock >= self.rail.next_airship {
+            self.rail.next_airship = clock + 1800.0;
+            if !self.rail.movers.iter().any(|m| m.kind == crate::rail::MoverKind::Aircraft && m.set & 0x0f == 11) {
+                self.spawn_airship();
+            }
+        }
+        self.rail.next_aircraft = clock + 150.0;
+    }
+
+    /// B162: is the strip and the apron empty? Every aeroplane that works the
+    /// airfield (timetable flights and the club circuit, modes 0-2) shares the
+    /// one gate-taxiway-runway route, so a second one may only start once the
+    /// first has left it.
+    fn runway_free(&self) -> bool {
+        !self
+            .rail
+            .movers
+            .iter()
+            .any(|m| m.kind == crate::rail::MoverKind::Aircraft && m.mode <= 2)
+    }
+
+    /// B162: is there room for a new aeroplane to start at `at`? None of the
+    /// others may be within [`AIR_SEPARATION`] tiles of the spot, so two never
+    /// share a start point (a floatplane, a duster and a banner plane have
+    /// their own routes, which only meet by chance).
+    fn air_room(&self, at: (i32, i32)) -> bool {
+        self.rail.movers.iter().all(|m| {
+            if m.kind != crate::rail::MoverKind::Aircraft {
+                return true;
+            }
+            let ((x, y), _) = m.pose();
+            let (dx, dy) = (x - at.0 as f32, y - at.1 as f32);
+            dx * dx + dy * dy >= AIR_SEPARATION * AIR_SEPARATION
+        })
+    }
+
+    /// The route an aircraft flies at the airfield. A departure runs from the
+    /// gate out along the taxiway, down the runway and away over the eight
+    /// tiles past the far threshold; an arrival is the same route flown
+    /// backwards, coming down the approach. Both are one route, so an arrival
+    /// that reaches the gate turns round and leaves as the next departure.
+    pub(crate) fn runway_route(&self, ap: &Airport, arrival: bool, end: u8) -> (Vec<(i32, i32)>, usize, usize) {
+        // End 0: the far end is where the taxiway reaches: the aeroplane taxis
+        // out the whole length, lines up there, and rolls back towards the
+        // apron end, climbing out past *that* threshold. End 1 (B126 r2, used
+        // when the ground beyond end 0 is too high to clear): it lines up at
+        // the apron end and climbs out past the far one. Either way (turning
+        // away from the town) a departure and an arrival are the same route
+        // flown opposite ways — which is what lets an arrival turn round into
+        // the next departure without a second route.
+        let ext = self.climb_out(ap, end);
+        let mut route = vec![ap.gate];
+        if end == 0 {
+            // B254: leave the gate straight onto the taxiway tile beside it,
+            // instead of cutting diagonally backwards to `taxiway[0]` and
+            // snapping 135° onto the taxiway.
+            let join = ap
+                .taxiway
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, t)| (t.0 - ap.gate.0).abs() + (t.1 - ap.gate.1).abs())
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            route.extend(ap.taxiway[join..].iter().copied());
+            route.extend(ap.runway.iter().rev().copied());
         } else {
-            let mut r = runway_rev;
-            let mut taxi = ap.taxiway.clone();
-            taxi.reverse();
-            r.extend(taxi);
-            r.push(ap.gate);
-            r
-        };
-        // The taxiway may overlap the runway at the threshold: dedupe the seam.
+            route.push(ap.taxiway[0]);
+            route.extend(ap.runway.iter().copied());
+        }
+        route.extend(ext.iter().copied());
         route.dedup();
-        if route.len() < 6 {
+        let ext_len = crate::airways::dist_to(&route, route.len() - 1) - crate::airways::dist_to(&route, route.len() - 1 - ext.len());
+        if arrival {
+            route.reverse();
+        }
+        (route, ext_len.round() as usize, ap.runway.len())
+    }
+
+    /// A flight from the day's timetable (B126).
+    fn spawn_flight(&mut self, f: crate::flights::Flight) {
+        use crate::flights::AircraftKind as K;
+        let Some(ap) = self.rail.airport.clone() else {
+            return;
+        };
+        // A jumbo needs a long runway: a short field substitutes a narrow-body.
+        let mut kind = f.kind;
+        if matches!(kind, K::Wide | K::Cargo) && ap.runway.len() < 12 {
+            kind = K::Narrow;
+        }
+        // B126 r2: before the jets (the first air era) the airliners are
+        // four-engined propliners.
+        let era = self.air_era();
+        if era == 0 && matches!(kind, K::Narrow | K::Wide | K::RegionalJet | K::Cargo) {
+            kind = K::Propliner;
+        }
+        let livery = f.livery % kind.livery_count();
+        let obs = self.air_obstacles();
+        // B126 r2: the end in use is the one whose approach and climb-out
+        // clear the ground and what stands on it.
+        let planned = (0..2u8).find_map(|end| {
+            let (route, ext, n) = self.runway_route(&ap, f.arrival, end);
+            if route.len() < 6 {
+                return None;
+            }
+            let m = Mover {
+                route,
+                speed: kind.speed(),
+                lift: if f.arrival { 96 } else { 0 },
+                set: kind.code() | (livery << 4),
+                mode: if f.arrival { 1 } else { 0 },
+                cars: era,
+                ..crate::airways::blank()
+            };
+            self.plan_runway_mover(m, ext, n, &obs)
+        });
+        let Some(m) = planned else {
+            self.events.push(crate::Event {
+                time: self.time,
+                text: format!("flight held: a {} could not climb clear of the town", kind.name()),
+            });
+            return;
+        };
+        self.rail.movers.push(m);
+        self.events.push(crate::Event {
+            time: self.time,
+            text: format!(
+                "flight {}: a {} from the timetable",
+                if f.arrival { "lands" } else { "departs" },
+                kind.name()
+            ),
+        });
+    }
+
+    /// The flying club's Cessna: a real circuit at the field (B126 r2):
+    /// upwind, crosswind, downwind, base, final, a landing and the taxi home.
+    fn spawn_circuit(&mut self, ap: &Airport) {
+        let kind = crate::flights::AircraftKind::Cessna;
+        let livery = self.rng(0xC1).usize(2) as u8;
+        let obs = self.air_obstacles();
+        if let Some(m) = self.circuit_route(ap, &obs, kind, livery) {
+            self.rail.movers.push(m);
+        }
+    }
+
+    /// A crop duster's pass over the nearest field (B126). It only exists where
+    /// there are farms to work.
+    fn spawn_duster(&mut self) {
+        let Some(route) = self.duster_route() else {
+            return;
+        };
+        if !self.air_room(route[0]) {
             return;
         }
-        self.rail.movers.push(Mover {
+        let era = self.air_era();
+        let kind = crate::flights::AircraftKind::CropDuster;
+        let livery = self.rng(0xD5).usize(2) as u8;
+        let m = Mover {
             kind: crate::rail::MoverKind::Aircraft,
             route,
             travelled: 0.0,
-            speed: 4.2,
+            speed: kind.speed(),
             shuttle: false,
             back: false,
-            cars: 0,
-            lift: if take_off { 0 } else { 150 },
+            cars: era,
+            lift: 34,
             dwell: 0.0,
             cooldown: 0.0,
-            set: if ap.stage == AirportStage::Strip { 1 } else { 0 },
+            set: kind.code() | (livery << 4),
             line: 0,
-            mode: if take_off { 0 } else { 1 },
+            mode: 3,
             phase: 0.0,
-        });
+            turn: 0,
+            stock: Default::default(),
+        };
+        // B126 r2: the work is flown clear of the trees and hills round it,
+        // or not at all.
+        if let Some(m) = self.plan_work(m) {
+            self.rail.movers.push(m);
+        }
+    }
+
+    /// A floatplane off the water lane (B126): taxies out, then climbs away.
+    fn spawn_seaplane(&mut self) {
+        if self.rail.water_strip.len() < 8 {
+            return;
+        }
+        if !self.air_room(self.rail.water_strip[0]) {
+            return;
+        }
+        let era = self.air_era();
+        let kind = crate::flights::AircraftKind::Seaplane;
+        let mut route = self.rail.water_strip.clone();
+        // The climb-out continues on from the end of the lane, over whatever is
+        // beyond it: by then it is airborne.
+        let (ax, ay) = route[route.len() - 2];
+        let (bx, by) = route[route.len() - 1];
+        let (dx, dy) = ((bx - ax).signum(), (by - ay).signum());
+        for i in 1..=6 {
+            route.push((bx + dx * i, by + dy * i));
+        }
+        let livery = self.rng(0x5E).usize(2) as u8;
+        let m = Mover {
+            kind: crate::rail::MoverKind::Aircraft,
+            route,
+            travelled: 0.0,
+            speed: kind.speed(),
+            shuttle: false,
+            back: false,
+            cars: era,
+            lift: 0,
+            dwell: 0.0,
+            cooldown: 0.0,
+            set: kind.code() | (livery << 4),
+            line: 0,
+            mode: 3,
+            phase: 0.0,
+            turn: 0,
+            stock: Default::default(),
+        };
+        // B126 r2: the work is flown clear of the trees and hills round it,
+        // or not at all.
+        if let Some(m) = self.plan_work(m) {
+            self.rail.movers.push(m);
+        }
+    }
+
+    /// A banner plane along the beach (B126), in the city era.
+    fn spawn_banner(&mut self) {
+        if self.rail.beach.len() < 12 {
+            return;
+        }
+        let era = self.air_era();
+        let kind = crate::flights::AircraftKind::Banner;
+        // The longest straight run of beach, flown end to end.
+        let mut best: Vec<(i32, i32)> = Vec::new();
+        let mut run: Vec<(i32, i32)> = Vec::new();
+        for &p in &self.rail.beach {
+            let step = run
+                .last()
+                .map(|l: &(i32, i32)| (p.0 - l.0).abs() + (p.1 - l.1).abs() == 1)
+                .unwrap_or(true);
+            if step {
+                run.push(p);
+            } else {
+                if run.len() > best.len() {
+                    best = run.clone();
+                }
+                run.clear();
+                run.push(p);
+            }
+        }
+        if run.len() > best.len() {
+            best = run;
+        }
+        if best.len() < 10 {
+            return;
+        }
+        if !self.air_room(best[0]) {
+            return;
+        }
+        let livery = self.rng(0xBA).usize(3) as u8;
+        let m = Mover {
+            kind: crate::rail::MoverKind::Aircraft,
+            route: best,
+            travelled: 0.0,
+            speed: kind.speed(),
+            shuttle: false,
+            back: false,
+            cars: era,
+            lift: 58,
+            dwell: 0.0,
+            cooldown: 0.0,
+            set: kind.code() | (livery << 4),
+            line: 0,
+            mode: 3,
+            phase: 0.0,
+            turn: 0,
+            stock: Default::default(),
+        };
+        // B126 r2: the work is flown clear of the trees and hills round it,
+        // or not at all.
+        if let Some(m) = self.plan_work(m) {
+            self.rail.movers.push(m);
+        }
     }
 
     /// The barriers: every level crossing with the phase its arms are at (0 =
@@ -1624,13 +2251,9 @@ impl Sim {
                 acc += (w.0 - p.0).abs() as f32 + (w.1 - p.1).abs() as f32;
             }
         }
-        let trains: Vec<(f32, f32)> = self
-            .rail
-            .movers
-            .iter()
-            .filter(|m| m.kind == crate::rail::MoverKind::Train)
-            .map(|m| (m.travelled, m.travelled - m.cars as f32))
-            .collect();
+        // B182: the train's real length (1.5 tiles a car), nose to tail. B188
+        // stage 4: as line indices (= arcs of the line), either way it runs.
+        let trains: Vec<crate::network::Occ> = self.trains_occ();
         let mut out = Vec::new();
         for &(x, y) in line {
             let k = self.map.at(x, y).kind;
@@ -1641,18 +2264,28 @@ impl Sim {
                 continue;
             };
             let mut phase = 0.0f32;
-            for &(head, tail) in &trains {
-                if head < cp {
+            for o in &trains {
+                // B182: the crossing tile is a tile wide: down before the nose
+                // reaches its near edge, up only once the tail clears its far one.
+                let down = o.dir == crate::network::DOWN;
+                let d = if down { o.lo - (cp + 0.5) } else { cp - 0.5 - o.hi };
+                if d > 0.0 {
                     // Approaching: the barrier falls over the last eight tiles.
-                    let d = cp - head;
                     if d < 8.0 {
                         phase = phase.max(1.0 - d / 8.0);
                     }
-                } else if cp > tail {
+                } else if o.hi > cp - 0.5 && o.lo < cp + 0.5 {
                     phase = 1.0;
                 }
             }
             out.push(((x, y), phase));
+            // B188 stage 4: the second track crosses the same street beside it.
+            if let Some(t) = self.rail.line.iter().position(|&p| p == (x, y)).and_then(|i| self.rail.layout.twin_at.get(i).copied().flatten()) {
+                let k = self.map.at(t.0, t.1).kind;
+                if k == Kind::Paved || k == Kind::Road {
+                    out.push((t, phase));
+                }
+            }
         }
         out
     }
@@ -1702,6 +2335,8 @@ mod tests {
         let vp = map::world_for_viewport(1920, 1080);
         let focus = map::screen_to_tile(&vp, 960.0, 540.0);
         let mut s = Sim::with_focus(seed, Pace::Month, vp.w, vp.h, focus);
+        // B256: an ordinary town's test (see `theme_tests::pin`).
+        crate::theme_tests::pin(&mut s);
         s.set_viewport(vp.origin.0, vp.origin.1, 1920, 1080);
         s.run_to(8.0 * 86400.0);
         s.plan_rail();
@@ -1789,8 +2424,11 @@ mod tests {
                     for l in &s.lots {
                         assert!(
                             !l.covers(x, y),
-                            "seed {seed}: a plot ({:?}) stands on the airfield at {x},{y}",
-                            l.kind
+                            "seed {seed} day {days}: a plot ({:?} {},{} {}x{}) stands on the airfield at {x},{y} (frame {:?}, stage {:?}, len {}, events {:?})",
+                            l.kind, l.x, l.y, l.w, l.h,
+                            crate::airfield::Frame::of(ap).map(|f| f.frame_of(x as f32 + 0.5, y as f32 + 0.5)),
+                            ap.stage, ap.runway.len(),
+                            s.events.iter().filter(|e| e.text.contains("air") || e.text.contains("runway")).map(|e| (e.time as i64, e.text.clone())).collect::<Vec<_>>()
                         );
                     }
                     assert!(
@@ -1810,10 +2448,18 @@ mod tests {
     #[test]
     fn the_airfield_grows_with_the_eras() {
         let mut seen = Vec::new();
-        for seed in [1u64, 7, 11] {
+        // B194 r6: seeds 2, 3, 12 (were 1, 7, 11); bounds unchanged. Whether a
+        // world finds an airfield site at all turns on where its railway and
+        // town happen to lie (the 10x12-tile rail window rejects most sites):
+        // with the D202 skyline, seed 1's only site lies by its railway and 7
+        // and 11 find none. Over seeds 1-12 master sites an airfield on 6, this
+        // branch on 3 (2, 3, 12, each strip -> regional -> international).
+        for seed in [2u64, 3, 12] {
             let vp = map::world_for_viewport(1920, 1080);
             let focus = map::screen_to_tile(&vp, 960.0, 540.0);
             let mut s = Sim::with_focus(seed, Pace::Month, vp.w, vp.h, focus);
+            // B256: an ordinary town's test (see `theme_tests::pin`).
+            crate::theme_tests::pin(&mut s);
             s.set_viewport(vp.origin.0, vp.origin.1, 1920, 1080);
             s.run_to(8.0 * 86400.0);
             s.plan_rail();
@@ -1963,6 +2609,46 @@ mod tests {
 
     /// B58: a train fits its platform, and a crossing is shut while it passes —
     /// with the traffic holding at the barrier.
+    /// B182: a passenger train stands with its carriages along the platform
+    /// (every coach's centre beside a platform tile), and a freight runs
+    /// through without stopping.
+    #[test]
+    fn trains_draw_up_along_the_platform() {
+        let mut s = city(1, 45.0);
+        let si = s.rail.station.and_then(|st| s.rail.line.iter().position(|&p| p == st)).expect("no station") as f32;
+        let half = (s.rail.station_build.as_ref().map(|b| b.kind.platform_len()).expect("no station") / 2) as f32;
+        let mut stopped = 0;
+        for _ in 0..8000 {
+            s.transport_step(0.5);
+            for m in s.transport() {
+                if m.kind != crate::rail::MoverKind::Train || m.dwell <= 0.0 {
+                    continue;
+                }
+                assert_ne!(m.set, 2, "a freight stopped at the platform");
+                let steam = m.set == 0 && (m.mode & 7) < crate::Era::City as u8;
+                // Units behind the engine (and its tender) carry the people.
+                let first = if steam { 2 } else { 1 };
+                // B188 stage 4: a down train stands at the far platform; its
+                // arcs run along its own route, from the far end.
+                let si = if m.line == crate::network::DOWN { s.rail.layout.down_arc_of(si) } else { si };
+                for i in first..=m.cars as usize {
+                    let c = m.travelled - i as f32 * crate::rail::UNIT_BACK;
+                    assert!(
+                        c >= si - half - 0.5 && c <= si + half + 0.5,
+                        "coach {i} at {c} off the platform {}..{}",
+                        si - half - 0.5,
+                        si + half + 0.5
+                    );
+                }
+                stopped += 1;
+            }
+            if stopped > 20 {
+                break;
+            }
+        }
+        assert!(stopped > 0, "no train ever stopped at the station");
+    }
+
     #[test]
     fn trains_fit_the_platform_and_crossings_shut() {
         let mut s = city(1, 45.0);
@@ -1982,12 +2668,13 @@ mod tests {
                 }
                 if m.set == 2 {
                     freight += 1;
-                    assert!(m.cars >= 5, "a freight of {} wagons", m.cars);
+                    assert!((5..=8).contains(&m.cars), "a freight of {} wagons", m.cars);
                 } else {
                     pax += 1;
+                    let steam = m.set == 0 && (m.mode & 7) < crate::Era::City as u8;
                     assert_eq!(
                         m.cars,
-                        platform + 1,
+                        crate::rail::pax_cars(platform, steam, m.set == 1),
                         "a passenger set of {} cars at a {platform}-tile platform",
                         m.cars
                     );
@@ -2042,16 +2729,28 @@ mod tests {
             stopped: false,
             hw: (0.0, 0.0),
             vel: 0.0,
+            wreck: false,
+            ignore: 0.0,
+            scene: false,
+            rerouted: false,
+            jn: Default::default(),
+            person: None,
+            em: Default::default(),
         });
         let idx = before;
-        s.traffic_step(1.0);
+        // B94: the car now eases up to the barrier line (its nose at the edge
+        // of the crossing tile) and stops there, instead of freezing where it
+        // stood: ten steps of a tenth of a second, and it has not gone on.
+        for _ in 0..10 {
+            s.traffic_step(0.1);
+        }
         let held = s
             .traffic
             .vehicles
             .get(idx)
             .map(|v| v.travelled)
             .unwrap_or(0.0);
-        assert!(held < 0.01, "a car drove over a shut crossing ({held})");
+        assert!(held < 0.3, "a car drove onto a shut crossing ({held})");
     }
 
     /// D73: the station stands beside its track, with a platform reachable from
@@ -2153,6 +2852,14 @@ mod tests {
                     assert!(s.map.at(x, y).is_water(), "seed {seed}: a pier on land at {x},{y}");
                 }
             }
+            // B262: a ferry needs room to turn, so a narrow river's harbour has
+            // none (a wharf only).
+            let narrow_river = h.quay.iter().all(|&(x, y)| s.map.water_kind(x + h.water_dir.0, y + h.water_dir.1) == map::WaterKind::River)
+                && h.quay.iter().any(|&(x, y)| s.water_width(x + h.water_dir.0, y + h.water_dir.1) < crate::waterworks::FERRY_MIN);
+            if narrow_river {
+                assert!(h.ferry.is_empty(), "seed {seed}: a ferry on a narrow river");
+                continue;
+            }
             assert!(h.ferry.len() >= 6, "seed {seed}: a ferry route of {} tiles", h.ferry.len());
             for &(x, y) in &h.ferry {
                 assert!(s.map.at(x, y).is_water(), "seed {seed}: the ferry runs on land at {x},{y}");
@@ -2176,6 +2883,8 @@ mod tests {
             let vp = map::world_for_viewport(1920, 1080);
             let focus = map::screen_to_tile(&vp, 960.0, 540.0);
             let mut s = Sim::with_focus(seed, Pace::Month, vp.w, vp.h, focus);
+            // B256: an ordinary town's test (see `theme_tests::pin`).
+            crate::theme_tests::pin(&mut s);
             // The wallpaper's own numbers for a 1080-row frame at 1×.
             s.set_viewport(vp.origin.0, vp.origin.1, 1920, 1080);
             s.set_horizon(324, 120);
@@ -2218,7 +2927,7 @@ mod tests {
             checked += 1;
             for &(x, y) in &ground {
                 let (_, oy, _, _) = s.viewport;
-                let row = oy + (x + y) * map::iso_consts::HALF_H;
+                let row = oy + (x + y) * map::iso_consts::half_h();
                 assert!(
                     row >= s.horizon_px,
                     "seed {seed}: a harbour tile at {x},{y} is on row {row}, above the land line ({})",
@@ -2271,9 +2980,27 @@ mod tests {
             s.rail.twin.len()
         );
         // And it is contiguous: a parallel track that jumps is not a track.
-        for pair in s.rail.twin.windows(2) {
-            let d = (pair[0].0 - pair[1].0).abs() + (pair[0].1 - pair[1].1).abs();
-            assert_eq!(d, 1, "the second track jumps {:?} -> {:?}", pair[0], pair[1]);
+        // B188 stage 4: the second track is now the station stretch plus the
+        // passing loops laid as demand rises, so each stretch (each connected
+        // piece of it) must be whole: no lone tiles, none shorter than six.
+        let set: std::collections::BTreeSet<(i32, i32)> = s.rail.twin.iter().copied().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for &start in &s.rail.twin {
+            if !seen.insert(start) {
+                continue;
+            }
+            let mut piece = vec![start];
+            let mut k = 0;
+            while k < piece.len() {
+                let (x, y) = piece[k];
+                for n in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                    if set.contains(&n) && seen.insert(n) {
+                        piece.push(n);
+                    }
+                }
+                k += 1;
+            }
+            assert!(piece.len() >= 6, "a stretch of second track only {} tiles long at {start:?}", piece.len());
         }
     }
 }

@@ -470,6 +470,11 @@ impl Tech {
             .unwrap_or_else(|| self.lamp_baseline())
     }
 
+    /// Sim time (seconds) at which `a` was scheduled on this world's path.
+    pub fn advance_at(&self, a: Advance) -> Option<f64> {
+        self.path.iter().find(|s| s.advance == a).map(|s| s.at)
+    }
+
     /// How far along the vehicle ladder the world is: 0 carts, 1 early cars,
     /// 2 modern cars, 3 electric cars.
     pub fn vehicle_era(&self) -> u8 {
@@ -548,10 +553,18 @@ impl Tech {
     }
 }
 
+/// B179: how often an advance that is waiting for room looks again when the
+/// town has not told it anything changed (sim seconds).
+const TECH_WAIT_RECHECK: f64 = 3600.0;
+
 impl Sim {
     /// Advance the technology crews. Called every planning step: free when
     /// nothing is due and no crew is out (B49 item 4).
     pub fn tech_step(&mut self) {
+        if self.ending_underway() {
+            self.tech.jobs.clear();
+            return;
+        }
         let now = self.time;
         // 1. Finish whatever the crews reach this step (one tile at a time, so a
         //    lamp is swapped on its own and nothing pops in all at once).
@@ -611,13 +624,20 @@ impl Sim {
         }
         let era = self.era();
         let (i, stage) = self.tech.next_due(now, era, self.residents())?;
+        // B179: an advance waiting for room is not planned again every step.
+        if now < self.tech_wait_until {
+            return None;
+        }
         match self.plan_advance(i, stage.advance, now) {
             Next::Job(job) => Some(job),
             Next::Done => {
                 self.finish_tech_stage(i);
                 None
             }
-            Next::Wait => None,
+            Next::Wait => {
+                self.tech_wait_until = now + TECH_WAIT_RECHECK;
+                None
+            }
         }
     }
 
@@ -779,17 +799,26 @@ impl Sim {
             })
             .map(|l| (l.x, l.y))
             .collect();
-        // The planner reads the share on the *houses* (the town is mostly
-        // houses), so the target is measured against them too. B61d: the two lot
-        // scans and the fitted count are one pass now — a HashSet of the house
-        // roofs, which also replaces the O(roofs x lots) nested scan below.
-        let mut houses = 0usize;
+        // B105 item 7 (D102): the share is measured on the very set the crews
+        // may fit — every finished roof. It used to be counted on the *houses*
+        // alone while the crews fitted any roof at all (offices, shops and the
+        // works too), so a downtown of offices ended up with solar on nearly
+        // every roof: the plan's "an identical pair of blue panels on most
+        // roofs" started there. Counting the trade roofs in the share leaves
+        // about 70 % of the town's roofs bare.
         // B61d: this used to be `for each fitted roof: scan every lot`, i.e.
-        // millions of comparisons once the solar spread is under way — perf put
+        // millions of comparisons once the solar spread was under way — perf put
         // `solar_job` at 20 % of a whole 30-day catch-up run. One pass over the
-        // lots answers the same question.
+        // roof list answers the same question.
+        let mut roof_set: std::collections::HashSet<(i32, i32)> =
+            std::collections::HashSet::with_capacity(roofs.len());
+        roof_set.extend(roofs.iter().copied());
+        let fitted = self.tech.solar.keys().filter(|p| roof_set.contains(p)).count();
+        // The town is mostly houses, and B49b promised a third of *them*: the
+        // house share stays its own cap, so the trade roofs the crews also reach
+        // cannot take the spread past it either way.
         let mut house_roofs: std::collections::HashSet<(i32, i32)> =
-            std::collections::HashSet::with_capacity(houses);
+            std::collections::HashSet::new();
         for l in &self.lots {
             if l.finished()
                 && matches!(
@@ -798,7 +827,6 @@ impl Sim {
                 )
             {
                 house_roofs.insert((l.x, l.y));
-                houses += 1;
             }
         }
         let fitted_houses = self
@@ -807,15 +835,25 @@ impl Sim {
             .keys()
             .filter(|p| house_roofs.contains(p))
             .count();
-        // B49b: 30 % of the roofs by the late era, climbed gradually — measured
-        // against the same set of roofs the crews may fit (`roofs`), so the share
-        // can never overshoot by counting shops into a house-only denominator.
-        // The spread pauses once it has caught up and resumes as the years (or
-        // the town) grow; `halted_in` keeps the idle cost at nothing in between.
+        // B49b: 30 % of the roofs by the late era, climbed gradually, measured
+        // against the same set of roofs the crews may fit so the share can never
+        // overshoot. The spread pauses once it has caught up and resumes as the
+        // years (or the town) grow; `halted_in` keeps the idle cost at nothing in
+        // between.
         let target = self.tech.solar_share_now(now);
-        if houses > 0 && fitted_houses as f32 >= houses as f32 * target {
+        let over_all = !roofs.is_empty() && fitted as f32 >= roofs.len() as f32 * target;
+        let over_houses =
+            !house_roofs.is_empty() && fitted_houses as f32 >= house_roofs.len() as f32 * target;
+        if over_all || over_houses {
             return None;
         }
+        // B105 item 7: one job fits a handful of roofs, and ten roofs on a town
+        // of seventy is eight points of the target: the old spread could jump
+        // from 25 % to 38 % in one job. A job now fits only what is left of the
+        // share, so the town lands on the target instead of over it.
+        let left = (roofs.len() as f32 * target) as usize - fitted;
+        let left_houses = (house_roofs.len() as f32 * target) as usize - fitted_houses;
+        let per_job = SOLAR_PER_JOB.min(left).min(left_houses).max(1);
         let mut eligible: Vec<(i32, i32)> = roofs
             .into_iter()
             .filter(|p| !self.tech.solar.contains_key(p))
@@ -823,8 +861,16 @@ impl Sim {
         if eligible.is_empty() {
             return None;
         }
-        eligible.sort();
-        eligible.truncate(SOLAR_PER_JOB);
+        // B105 item 7: the crews used to take the roofs in coordinate order,
+        // so the spread filled the map a district at a time: whole blocks of
+        // towers fitted, whole blocks bare. A stable hash of the roof's own tile
+        // mixes the districts, so a street reads as some roofs fitted and some
+        // not, as it does when neighbours go solar on their own schedule.
+        eligible.sort_by_key(|p| {
+            let h = (p.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.1 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            h ^ (h >> 29)
+        });
+        eligible.truncate(per_job);
         let stage = self.stage_of(Advance::SolarRoofs).unwrap_or(0);
         Some(Job {
             work: Work::Solar,
@@ -947,8 +993,8 @@ impl Sim {
             return false;
         }
         for l in &self.lots {
-            let nx = x.clamp(l.x, l.x + l.w - 1);
-            let ny = y.clamp(l.y, l.y + l.h - 1);
+            let nx = x.clamp(l.x, (l.x + l.w - 1).max(l.x));
+            let ny = y.clamp(l.y, (l.y + l.h - 1).max(l.y));
             if (nx - x).abs() + (ny - y).abs() < 3 {
                 return false;
             }
@@ -1037,49 +1083,66 @@ impl Sim {
 
     /// Install one tile's worth of an advance.
     fn install_tech(&mut self, work: Work, x: i32, y: i32) {
+        let ground_ok = self.map.in_bounds(x, y)
+            && !self.map.morphed(x, y)
+            && !self.map.at(x, y).is_water()
+            && !matches!(self.map.at(x, y).kind, Kind::Rock | Kind::Scree);
         match work {
             Work::Lamp(level) => {
-                self.tech.lamps.insert((x, y), level);
+                if self.streetworks.lamps.contains(&(x, y)) && self.is_paved_lane(x, y) {
+                    self.tech.lamps.insert((x, y), level);
+                }
             }
             Work::Pole => {
-                self.tech.poles.insert((x, y));
+                if self.is_paved_lane(x, y) {
+                    self.tech.poles.insert((x, y));
+                }
             }
             Work::Bury => {
-                self.tech.poles.remove(&(x, y));
-                self.tech.buried.insert((x, y));
-                self.reserve_ground(x, y);
+                if self.is_live_lane(x, y) {
+                    self.tech.poles.remove(&(x, y));
+                    self.tech.buried.insert((x, y));
+                    self.reserve_ground(x, y);
+                }
             }
             Work::Tower => {
-                if !self.tech.towers.contains(&(x, y)) {
+                if ground_ok && !self.tech.towers.contains(&(x, y)) {
                     self.tech.towers.push((x, y));
+                    self.reserve_ground(x, y);
                 }
-                self.reserve_ground(x, y);
             }
             Work::Cell => {
-                self.tech.cells.insert((x, y));
+                if self.streetworks.lamps.contains(&(x, y)) && self.is_paved_lane(x, y) {
+                    self.tech.cells.insert((x, y));
+                }
             }
             Work::Solar => {
                 // A panel style from the lot's own seed, so no two roofs match.
-                let style = self
+                if let Some(style) = self
                     .lots
                     .iter()
                     .find(|l| l.x == x && l.y == y)
                     .map(|l| (l.seed % 3) as u8 + 1)
-                    .unwrap_or(1);
-                self.tech.solar.insert((x, y), style);
+                {
+                    self.tech.solar.insert((x, y), style);
+                }
             }
             Work::Farm => {
-                self.tech.farm.insert((x, y));
-                self.reserve_ground(x, y);
+                if ground_ok {
+                    self.tech.farm.insert((x, y));
+                    self.reserve_ground(x, y);
+                }
             }
             Work::Turbine => {
-                if !self.tech.turbines.contains(&(x, y)) {
+                if ground_ok && !self.tech.turbines.contains(&(x, y)) {
                     self.tech.turbines.push((x, y));
+                    self.reserve_ground(x, y);
                 }
-                self.reserve_ground(x, y);
             }
             Work::Charger => {
-                self.tech.chargers.insert((x, y));
+                if self.is_paved_lane(x, y) {
+                    self.tech.chargers.insert((x, y));
+                }
             }
         }
         // The renderer repaints exactly these tiles (B49 item 4). A lamp's pool
@@ -1180,7 +1243,9 @@ mod tests {
     use crate::Pace;
 
     fn sim(seed: u64) -> Sim {
-        Sim::new(seed, Pace::Month, 61, 61)
+        let mut s = Sim::new(seed, Pace::Month, 61, 61);
+        s.ending.world_days = 1e9;
+        s
     }
 
     /// B49 item 1: the path is a pure function of the seed, it varies between
@@ -1331,15 +1396,31 @@ mod tests {
         let mut s = sim(21);
         s.run_to(34.0 * 86400.0);
         assert!(!s.tech.busy(), "a crew is still out at day 34");
-        let t0 = std::time::Instant::now();
+        // Deterministic part first: an idle step sends nobody out and changes
+        // nothing a crew would (no wall clock involved).
+        let halted = s.tech.halted_in;
         for _ in 0..1000 {
             s.tech_step();
         }
-        let us = t0.elapsed().as_secs_f64() * 1e6 / 1000.0;
-        println!("tech_step idle: {us:.3} us per planning step (one per 20 sim s)");
+        assert!(!s.tech.busy(), "an idle step must not send a crew out");
+        assert_eq!(s.tech.halted_in, halted, "an idle step must stay halted");
+        // The timing part measures the code, not the scheduler: best of 25
+        // batches of 200 steps (a shared box can stall any one batch), with a
+        // bound that knows whether this is an optimised build.
+        let mut best = f64::MAX;
+        for _ in 0..25 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..200 {
+                s.tech_step();
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
+        let us = best;
+        println!("tech_step idle: {us:.3} us per planning step (one per 20 sim s), best of 25 batches");
         // A halted step is a comparison and an era check: far under a microsecond
         // on any machine, and it is not on the frame path at all.
-        assert!(us < 50.0, "an idle tech step costs {us:.1} us");
+        let bound = if cfg!(debug_assertions) { 250.0 } else { 50.0 };
+        assert!(us < bound, "an idle tech step costs {us:.1} us (bound {bound})");
     }
 
     /// B49: how much the technology state adds to a save (the handback's size line).
@@ -1402,12 +1483,41 @@ mod tests {
             })
             .count();
         let share = fitted as f32 / houses.max(1) as f32;
+        // B105 item 7: the target is measured on every roof the crews may fit,
+        // so the share of *houses* with panels is lower than the target — that is
+        // the point (the plan's complaint was panels on most roofs). It must
+        // never sit far above it.
         assert!(
-            // B59b: the roadside trade is zoned its own ground, which the town's
-            // housing would otherwise have grown into, so on a 72-home town one
-            // roof is 1.4 points; the tolerance is two roofs' worth wider.
-            share <= SOLAR_TARGET + 0.08,
-            "{share:.2} of roofs is over the {SOLAR_TARGET} target"
+            share <= SOLAR_TARGET + 0.05,
+            "{share:.2} of house roofs is over the {SOLAR_TARGET} target"
+        );
+        // And the roofs the crews may fit really are about 30 % fitted, not most.
+        let roofs = s
+            .lots
+            .iter()
+            .filter(|l| {
+                l.finished()
+                    && matches!(
+                        l.kind,
+                        LotKind::House
+                            | LotKind::Townhouse
+                            | LotKind::Apartment
+                            | LotKind::Office
+                            | LotKind::Store
+                            | LotKind::Shop
+                            | LotKind::Industry
+                    )
+            })
+            .count();
+        let fitted_all = t
+            .solar
+            .keys()
+            .filter(|p| s.lots.iter().any(|l| l.x == p.0 && l.y == p.1 && l.finished()))
+            .count();
+        let all_share = fitted_all as f32 / roofs.max(1) as f32;
+        assert!(
+            all_share <= SOLAR_TARGET + 0.05,
+            "{all_share:.2} of all roofs is over the {SOLAR_TARGET} target              ({fitted_all} of {roofs})"
         );
         // Early in the spread it is a few roofs, not the whole town.
         let mut early = sim(11);
@@ -1461,8 +1571,8 @@ mod tests {
                     "seed {seed}: a turbine at {x},{y} is not in the farm"
                 );
                 for l in &s.lots {
-                    let nx = x.clamp(l.x, l.x + l.w - 1);
-                    let ny = y.clamp(l.y, l.y + l.h - 1);
+                    let nx = x.clamp(l.x, (l.x + l.w - 1).max(l.x));
+                    let ny = y.clamp(l.y, (l.y + l.h - 1).max(l.y));
                     assert!(
                         (nx - x).abs() + (ny - y).abs() >= 3,
                         "seed {seed}: a turbine stands on a lot at {x},{y}"

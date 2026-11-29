@@ -9,7 +9,7 @@
 //! integer compares per frame.
 
 use render::civic::{CivicDyn, CivicLook, CivicProp, CivicStatic, FireLook, PropKind, Stack};
-use render::people::{Figure, POSE_PLAY, POSE_SIT, POSE_STAND, POSE_WAVE, POSE_WORK, PROP_CONFETTI, PROP_NONE};
+use render::people::{Figure, Gait, POSE_PLAY, POSE_SIT, POSE_STAND, POSE_WAVE, POSE_WORK, PROP_CONFETTI, PROP_NONE};
 use sim::civics::{FireStage, Phase};
 use sim::landmarks::LandmarkKind;
 use sim::streetlife::LifeKind;
@@ -23,7 +23,7 @@ pub struct Tracker {
 }
 
 fn fig(x: f32, y: f32, pose: u8, tone: u8, child: bool, dir: u8) -> Figure {
-    Figure { x, y, pose, tone, child, prop: PROP_NONE, dir, open: true, lift: 0, frame: 0 }
+    Figure { x, y, pose, tone, child, prop: PROP_NONE, dir, open: true, lift: 0, frame: 0, gait: Gait::NONE }
 }
 
 fn hs(seed: u32, n: u32) -> f32 {
@@ -52,6 +52,12 @@ fn lane_near(s: &Sim, at: (i32, i32)) -> Option<(f32, f32)> {
     None
 }
 
+/// Is the works' shift in? A working day, between the early shift and the end of
+/// the late one.
+pub fn works_running(hour: f32, weekday: f64) -> bool {
+    (5.5..20.5).contains(&hour) && weekday != 0.0 && weekday != 6.0
+}
+
 fn obj_of<'a>(objs: &'a [render::CityObj], x: i32, y: i32) -> Option<&'a render::CityObj> {
     objs.iter().find(|o| o.x == x && o.y == y)
 }
@@ -60,7 +66,10 @@ fn obj_of<'a>(objs: &'a [render::CityObj], x: i32, y: i32) -> Option<&'a render:
 pub fn look(s: &Sim, objs: &[render::CityObj]) -> CivicLook {
     let mut stat = CivicStatic::default();
     let mut dy = CivicDyn::default();
-    let hour = (s.time / 3600.0).rem_euclid(24.0) as f32;
+    // B241: the hour the civic look draws by is the day's own clock (the real
+    // hour under D100), not the growth calendar the events themselves are
+    // scheduled on — so a shift change happens when the sky says it does.
+    let hour = s.hod() as f32;
     let seed = s.seed as u32;
 
     // --- the blackout's dark zone and its crew ------------------------------
@@ -142,37 +151,107 @@ pub fn look(s: &Sim, objs: &[render::CityObj]) -> CivicLook {
     }
 
     // --- fire --------------------------------------------------------------
-    if let Some((f, st)) = s.fire_stage() {
-        if let Some(l) = s.lots.iter().find(|l| l.x == f.x && l.y == f.y) {
-            let wall = obj_of(objs, f.x, f.y).map_or(24, |o| o.wall_height());
-            let (stage, u) = match st {
-                FireStage::Smoke(u) => (0, u),
-                FireStage::Burning(u) => (1, u),
-                FireStage::Aftermath(u) => (2, u),
-            };
-            dy.fires.push(FireLook { x: l.x, y: l.y, w: l.w, h: l.h, level: l.level, wall, stage, u });
-            let door = sim::people::door_tile(l);
-            if let Some((ex, ey)) = lane_near(s, door) {
-                let along_x = !matches!(l.front % 4, 0 | 2);
-                if stage == 1 && s.time - f.t0 > 1500.0 {
-                    dy.props.push(CivicProp { x: ex, y: ey, kind: PropKind::Engine, v: 0, dir: if along_x { 0 } else { 1 }, lift: 0 });
-                    // Firefighters at the hose.
-                    dy.figures.push(fig(ex + 0.2, ey - 0.7, POSE_WORK, 8, false, 1));
-                    dy.figures.push(fig(ex + 0.9, ey - 0.8, POSE_WORK, 9, false, 1));
-                } else if stage == 2 {
-                    dy.props.push(CivicProp { x: ex, y: ey, kind: PropKind::Truck, v: 0, dir: if along_x { 0 } else { 1 }, lift: 0 });
-                    dy.props.push(CivicProp { x: door.0 as f32 + 0.5, y: door.1 as f32 + 0.7, kind: PropKind::Barrier, v: 0, dir: 0, lift: 0 });
-                    dy.figures.push(fig(door.0 as f32 - 0.3, door.1 as f32 + 0.4, POSE_WORK, 8, false, 1));
-                    dy.figures.push(fig(door.0 as f32 + 1.3, door.1 as f32 + 0.5, POSE_STAND, 9, false, 3));
+    // B123 stage 2: every lot in a fire, each on its own clock (the call's
+    // building and every neighbour that caught), the burnt-down shells
+    // smouldering, then the excavator clearing them. The engines, crews,
+    // hoses and water are the real response (`sim::emergency`, B123 stage 1);
+    // after the fire the repair crew's truck and barrier stand at a saved
+    // building's door.
+    let now = s.time;
+    for b in s.burns() {
+        let Some(l) = s.lots.iter().find(|l| l.x == b.x && l.y == b.y) else { continue };
+        let wall = obj_of(objs, l.x, l.y).map_or(24, |o| o.wall_height());
+        let look = |stage: u8, u: f32| FireLook { x: l.x, y: l.y, w: l.w, h: l.h, level: l.level, wall, storeys: l.storeys, stage, u };
+        match b.stage(now) {
+            Some(st) => {
+                let (stage, u) = match st {
+                    FireStage::Smoke(u) => (0, u),
+                    FireStage::Burning(u) => (1, u),
+                    FireStage::Aftermath(u) => (2, u),
+                };
+                dy.fires.push(look(stage, u));
+                if stage == 2 {
+                    let door = sim::people::door_tile(l);
+                    if let Some((ex, ey)) = lane_near(s, door) {
+                        let along_x = !matches!(l.front % 4, 0 | 2);
+                        dy.props.push(CivicProp { x: ex, y: ey, kind: PropKind::Truck, v: 0, dir: if along_x { 0 } else { 1 }, lift: 0 });
+                        dy.props.push(CivicProp { x: door.0 as f32 + 0.5, y: door.1 as f32 + 0.7, kind: PropKind::Barrier, v: 0, dir: 0, lift: 0 });
+                        dy.figures.push(fig(door.0 as f32 - 0.3, door.1 as f32 + 0.4, POSE_WORK, 8, false, 1));
+                        dy.figures.push(fig(door.0 as f32 + 1.3, door.1 as f32 + 0.5, POSE_STAND, 9, false, 3));
+                    }
                 }
             }
+            None if b.fate == sim::firespread::FATE_FELL => {
+                let (cs, ce) = b.clearing();
+                if now < cs {
+                    // The shell smoulders while it stands.
+                    let u = ((now - b.fell_at()) / (cs - b.fell_at())) as f32;
+                    dy.fires.push(look(3, u.clamp(0.0, 1.0)));
+                } else if now < ce {
+                    // The excavator works the heap from the seen side.
+                    let site = s.fire_site(l);
+                    let (dir, at) = match site {
+                        Some((tx, ty)) if tx >= l.x + l.w => (0u8, (l.x as f32 + l.w as f32 - 0.45, ty as f32 + 0.5)),
+                        Some((tx, _)) => (1u8, (tx as f32 + 0.5, l.y as f32 + l.h as f32 - 0.45)),
+                        None => (0u8, (l.x as f32 + l.w as f32 - 0.45, l.y as f32 + l.h as f32 * 0.5)),
+                    };
+                    let v = (((now - cs) / (ce - cs)) * 255.0) as u8;
+                    dy.props.push(CivicProp { x: at.0, y: at.1, kind: PropKind::Excavator, v, dir, lift: 0 });
+                    // The crew's skip truck at the kerb and a man with a hose
+                    // damping the dust.
+                    if let Some((sx, sy)) = site {
+                        let along_x = dir == 1;
+                        dy.props.push(CivicProp { x: sx as f32 + 0.5, y: sy as f32 + 0.5, kind: PropKind::Truck, v: 0, dir: if along_x { 0 } else { 1 }, lift: 0 });
+                        dy.figures.push(fig(at.0 + if dir == 0 { 0.5 } else { 0.6 }, at.1 + if dir == 0 { 0.7 } else { 0.5 }, POSE_WORK, 8, false, if dir == 0 { 2 } else { 3 }));
+                    }
+                }
+            }
+            None => {}
         }
     }
 
-    // --- the police car and the post van ----------------------------------------
+    // --- the world's ending: every lot the sim has set alight (B161). The
+    // flames, the roof's fall and the burn-out follow the sim's own burn.
+    //
+    // A whole quarter can be alight at once, and every blaze repaints its own
+    // box every frame: only the `MAX_BLAZES` nearest the middle of the screen
+    // burn live; the rest stand charred (their sprite) and smoke. The choice is
+    // by each lot's own hash, so a fire never swaps places with another.
+    let mut ablaze: Vec<(f32, FireLook)> = Vec::new();
+    for (i, l) in s.lots.iter().enumerate() {
+        let Some(b) = s.burn_of(i) else { continue };
+        let wall = obj_of(objs, l.x, l.y).map_or(24, |o| o.wall_height());
+        let (stage, u) = if b >= 0.999 { (2, 0.3) } else { (1, b) };
+        let rank = hs(seed, (l.x * 131 + l.y) as u32);
+        ablaze.push((rank, FireLook { x: l.x, y: l.y, w: l.w, h: l.h, level: l.level, wall, storeys: l.storeys, stage, u }));
+    }
+    ablaze.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cap = max_blazes();
+    dy.fires.extend(ablaze.into_iter().take(cap).map(|(_, f)| f));
+
+    // --- the post van; the constable's blue lamp ------------------------------------
+    // (B124: the precinct's squad cars are real cars now, parked in its yard
+    // by the sim's `yard_cars` and drawn with the traffic; the old painted
+    // police car stood on the street in front of the station.)
+    if let Some(p) = s.precinct().filter(|p| p.constable) {
+        // Beside the door, on the lot's edge.
+        let (ox, oy) = match p.front % 4 {
+            0 => (-0.35, -0.55),
+            1 => (-0.55, -0.35),
+            2 => (0.35, -0.55),
+            _ => (-0.55, 0.35),
+        };
+        dy.props.push(CivicProp {
+            x: p.door.0 as f32 + 0.5 + ox,
+            y: p.door.1 as f32 + 0.5 + oy,
+            kind: PropKind::BlueLamp,
+            v: 0,
+            dir: 0,
+            lift: 0,
+        });
+    }
     for l in s.lots.iter().filter(|l| l.finished()) {
         let (kind, from, to) = match l.kind {
-            LotKind::Landmark(LandmarkKind::PoliceStation) => (PropKind::PoliceCar, 0.0, 24.0),
             LotKind::Landmark(LandmarkKind::PostOffice) => (PropKind::PostVan, 7.0, 17.0),
             _ => continue,
         };
@@ -206,15 +285,23 @@ pub fn look(s: &Sim, objs: &[render::CityObj]) -> CivicLook {
         dy.smog_at = (cx / pool.len() as f32, cy / pool.len() as f32);
         dy.smog = s.smog();
         // The works smoke while the shift is in.
-        if (5.5..20.5).contains(&hour) {
+        // B165: only a works that has a chimney (the building art draws it from the
+        // same `works_stack` answer) and is running smokes: the shift is in on a
+        // working day, and the works is finished with people to staff it.
+        if works_running(hour, s.weekday()) {
             let scrubbed = s.civics.cleanups & sim::civics::CLEAN_SCRUBBERS != 0;
-            for l in works.iter().take(8) {
-                let wall = obj_of(objs, l.x, l.y).map_or(20, |o| o.wall_height());
+            for l in works.iter().filter(|l| render::industry::works_stack(l.seed, l.x, l.y) > 0).take(12) {
+                let code = render::industry::works_stack(l.seed, l.x, l.y);
+                let wall = obj_of(objs, l.x, l.y).map_or(20, |o| o.wall_height())
+                    + render::worldscale::vy(render::industry::stack_height(code));
                 dy.stacks.push(Stack {
-                    x: l.x as f32 + l.w as f32 * 0.8,
-                    y: l.y as f32 + l.h as f32 * 0.3,
+                    ax: l.x,
+                    ay: l.y,
+                    at: None,
+                    x: l.x as f32 + l.w as f32 * 0.82,
+                    y: l.y as f32 + l.h as f32 * 0.16,
                     level: l.level,
-                    wall,
+                    wall: wall - 12,
                     strength: (0.25 + s.smog() * 0.75).min(1.0),
                     scrubbed,
                 });
@@ -296,6 +383,13 @@ fn crowd(v: &mut Vec<Figure>, sq: &render::spectacle::Square, att: f32, seed: u3
     }
 }
 
+/// How many of the world-ending's blazes burn live at once (the cost of fire
+/// is per blaze; `CITYLIVE_BLAZES` overrides it for the cost tables).
+pub fn max_blazes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("CITYLIVE_BLAZES").ok().and_then(|v| v.parse().ok()).unwrap_or(24))
+}
+
 /// Is a fresh look due? (Ten sim minutes on, or the civic epoch moved.) Cheap:
 /// the wallpaper asks every frame and only builds the city's objects when yes.
 pub fn due(s: &Sim, tr: &Tracker) -> bool {
@@ -314,4 +408,33 @@ pub fn sync(scene: &mut render::Scene, s: &Sim, objs: &[render::CityObj], tr: &m
     scene.set_civic(look(s, objs));
     scene.civic_tick();
     rebuild
+}
+
+#[cfg(test)]
+mod b165_tests {
+    use super::*;
+
+    #[test]
+    fn the_works_run_on_working_days_in_shift_hours_only() {
+        assert!(works_running(10.0, 2.0));
+        assert!(!works_running(10.0, 0.0), "Sunday");
+        assert!(!works_running(10.0, 6.0), "Saturday");
+        assert!(!works_running(23.0, 2.0), "night");
+        assert!(!works_running(4.0, 2.0), "before the early shift");
+    }
+
+    #[test]
+    fn only_works_with_a_chimney_smoke() {
+        // The plume's rule and the art's rule are one function: no stack, no plume.
+        let mut with = 0;
+        let mut none = 0;
+        for i in 0..400u32 {
+            match render::industry::works_stack(i.wrapping_mul(2654435761), (i % 40) as i32, (i / 40) as i32) {
+                0 => none += 1,
+                _ => with += 1,
+            }
+        }
+        assert!(none > with, "most works have no chimney ({none} none, {with} with)");
+        assert!(with > 60, "but some do ({with})");
+    }
 }

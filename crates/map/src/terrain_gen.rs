@@ -24,6 +24,8 @@ use crate::rng::{Rng, fbm, hash2};
 use crate::tiles::{Lake, Ocean, River, TileMap, WaterKind};
 use crate::types::{Dir, Edge, Kind, Prop, Tile, TreeSpecies, WaterLayout};
 
+mod landgen;
+
 const EDGES: [Edge; 4] = Edge::ALL;
 
 /// The smallest side a world can be generated at. Below this the terrain
@@ -62,6 +64,40 @@ pub fn generate(seed: u64, w: i32, h: i32) -> TileMap {
     try_generate_with(seed, w, h, None).expect("world size")
 }
 
+/// B302 item 5 switch (B307 r7, supervisor Q6 = c): whether a *new* world
+/// mixes its land into the terrain seed. Off for v0.4.0: new worlds get the
+/// pre-B302 ground (`recipe.land_seed` 0), so generation and every seed-pinned
+/// test stay as they were. The mix code, the recipe byte and saves that carry
+/// `land_seed` 1 all keep working; turning this on later needs the ~20 sim
+/// tests re-pinned on the new ground (see H307 round 6).
+pub const MIX_LAND: bool = false;
+
+/// B302: the number mixed into the terrain seed for a land, so one seed does
+/// not give the same river and hills on every land (seed 222 used to run the
+/// same river through temperate, highlands, savanna, tropical and alpine).
+///
+/// Temperate keeps 0, so a temperate world is byte for byte what it was before
+/// this change; every other land gets its own odd constant. The constants are
+/// fixed forever: a world's terrain is part of its save.
+pub fn land_mix(biome: Biome) -> u64 {
+    match biome {
+        Biome::Temperate => 0x0000_0000_0000_0000,
+        Biome::Desert => 0xB302_0000_0000_0001,
+        Biome::Tundra => 0xB302_0000_0000_0002,
+        Biome::Tropical => 0xB302_0000_0000_0003,
+        Biome::Alpine => 0xB302_0000_0000_0004,
+        Biome::Savanna => 0xB302_0000_0000_0005,
+        Biome::Swamp => 0xB302_0000_0000_0006,
+        Biome::Lagoon => 0xB302_0000_0000_0007,
+        Biome::Islands => 0xB302_0000_0000_0008,
+        Biome::Highlands => 0xB302_0000_0000_0009,
+        Biome::Mediterranean => 0xB302_0000_0000_000A,
+        Biome::Volcanic => 0xB302_0000_0000_000B,
+        Biome::Bamboo => 0xB302_0000_0000_000C,
+        Biome::Steppe => 0xB302_0000_0000_000D,
+    }
+}
+
 /// Generate the world for a chosen land (D66), or say why it cannot be done.
 /// `biome` overrides the land the seed would roll (`--biome desert` for a spike
 /// or a wallpaper test, or a loaded save); a stub land falls back to temperate.
@@ -72,17 +108,49 @@ pub fn try_generate_with(seed: u64, w: i32, h: i32, biome: Option<Biome>) -> Res
     if w < MIN_SIDE || h < MIN_SIDE {
         return Err(MapError::TooSmall { w, h });
     }
-    Ok(generate_checked(seed, w, h, biome, true))
+    Ok(generate_checked(seed, w, h, biome, true, MIX_LAND))
 }
 
 /// The world as it was before landforms: no footprint is marked and no massif is
 /// planned. A loaded save uses it to give a massif back its own ground when a
 /// city already stands there.
+/// B302: this is the *old* terrain seed (the land is not mixed in), because it
+/// exists to re-derive the ground a world was generated with.
 pub fn try_generate_unmarked(seed: u64, w: i32, h: i32, biome: Option<Biome>) -> Result<TileMap, MapError> {
     if w < MIN_SIDE || h < MIN_SIDE {
         return Err(MapError::TooSmall { w, h });
     }
-    Ok(generate_checked(seed, w, h, biome, false))
+    Ok(generate_checked(seed, w, h, biome, false, false))
+}
+
+/// B223: generate the world a recipe describes. A legacy recipe (version 0, every
+/// world from before B223) runs the old pipeline exactly, so its tiles are byte
+/// for byte what they were; a rolled recipe runs the landform generator.
+/// `mark_landforms` false is the unmarked world a save reload compares against
+/// (see [`try_generate_unmarked`]).
+pub fn try_generate_recipe(
+    seed: u64,
+    w: i32,
+    h: i32,
+    recipe: &crate::recipe::WorldRecipe,
+    mark_landforms: bool,
+) -> Result<TileMap, MapError> {
+    if w <= 0 || h <= 0 {
+        return Err(MapError::BadSize { w, h });
+    }
+    if w < MIN_SIDE || h < MIN_SIDE {
+        return Err(MapError::TooSmall { w, h });
+    }
+    if recipe.is_legacy() || !recipe.landform.is_built() {
+        let mut m = generate_checked(seed, w, h, Some(recipe.land), mark_landforms, recipe.land_seed != 0);
+        if !recipe.is_legacy() {
+            // A recipe this build cannot shape yet (a later stage's landform):
+            // the old land, but the world keeps its recipe.
+            m.recipe = recipe.clone();
+        }
+        return Ok(m);
+    }
+    Ok(landgen::generate(seed, w, h, recipe, mark_landforms))
 }
 
 /// `generate_with` as callers have always used it, except that a world too small
@@ -97,11 +165,25 @@ pub fn generate_with(
 }
 
 /// The generator proper; `try_generate_with` has already checked the size.
-fn generate_checked(seed: u64, w: i32, h: i32, biome: Option<Biome>, mark_landforms: bool) -> TileMap {
+/// `mix_land` (B302) mixes the land into the terrain seed, so one seed gives a
+/// different river and hills on every land; `false` regenerates the pre-B302
+/// terrain (the ground every world built before it stands on).
+fn generate_checked(
+    seed: u64,
+    w: i32,
+    h: i32,
+    biome: Option<Biome>,
+    mark_landforms: bool,
+    mix_land: bool,
+) -> TileMap {
     let biome = match biome {
         Some(b) if b.is_live() => b,
         _ => Biome::pick(seed),
     };
+    // B302: everything that *shapes the ground* reads this seed; the map keeps
+    // the world's own `seed`, and the rng below keeps its own sequence, so a
+    // land's layout and plant decisions stay as they were.
+    let terrain_seed = if mix_land { seed ^ land_mix(biome) } else { seed };
     let neighbour = biome.neighbour(seed);
     let blend_edge = Biome::blend_edge(seed);
     let mut rng = Rng::new(seed ^ 0x4261_7365_0000_0001);
@@ -109,7 +191,8 @@ fn generate_checked(seed: u64, w: i32, h: i32, biome: Option<Biome>, mark_landfo
     let vh = h + 1;
 
     // --- 1. elevation on the vertex grid ---------------------------------
-    let (mut verts, hills) = elevation(&mut rng, seed, w, h, biome);
+    let land = if mix_land { land_mix(biome) } else { 0 };
+    let (mut verts, hills) = elevation(&mut rng, w, h, biome, land);
 
     // --- 2. smoothing -----------------------------------------------------
     clamp_vertices(&mut verts, vw, vh, 2);
@@ -145,7 +228,7 @@ fn generate_checked(seed: u64, w: i32, h: i32, biome: Option<Biome>, mark_landfo
 
     // D66: the land's own shape. A desert is dunes and flat-topped mesas, a
     // tundra is higher and sharper, a jungle is low and rolling.
-    shape_for_biome(&mut verts, vw, vh, biome, seed);
+    shape_for_biome(&mut verts, vw, vh, biome, terrain_seed);
     clamp_low_ground(&mut verts, vw, vh, 6);
 
     // --- 3. which water the seed asked for (D44) ---------------------------
@@ -289,6 +372,9 @@ fn generate_checked(seed: u64, w: i32, h: i32, biome: Option<Biome>, mark_landfo
         landforms: Vec::new(),
         hills: Vec::new(),
         soft: Default::default(),
+        recipe: crate::recipe::WorldRecipe::legacy(biome),
+        tributaries: Vec::new(),
+        features: Vec::new(),
     };
 
     shape_water(&mut map, &surface_of);
@@ -297,11 +383,14 @@ fn generate_checked(seed: u64, w: i32, h: i32, biome: Option<Biome>, mark_landfo
     // band, which is where the distant ridges and the sun live.
     level_back_edge(&mut map);
     assign_materials(&mut map, rng.next_u64(), &beach_of);
-    plant(&mut rng, &mut map, seed);
+    plant(&mut rng, &mut map, terrain_seed);
     // B46d: the big landforms are sprites; nothing is built or planted under one.
     if mark_landforms {
         crate::massif::plan(&mut map);
     }
+    map.recipe = crate::recipe::WorldRecipe::describe_legacy(&map);
+    // B302: record which terrain seed built this world, so a save regenerates it.
+    map.recipe.land_seed = u8::from(mix_land);
     map
 }
 
@@ -505,11 +594,15 @@ fn idx(w: i32, x: i32, y: i32) -> usize {
 /// sit toward an edge of the *frame*.
 type Hill = (f32, f32, f32, f32, f32);
 
-fn elevation(rng: &mut Rng, seed: u64, w: i32, h: i32, biome: Biome) -> (Vec<f32>, Vec<Hill>) {
+fn elevation(rng: &mut Rng, w: i32, h: i32, biome: Biome, land: u64) -> (Vec<f32>, Vec<Hill>) {
     let vw = w + 1;
     let vh = h + 1;
-    let base_seed = rng.next_u64();
-    let ridge_seed = rng.next_u64();
+    // B302: the noise fields carry the land, so one seed's hills are not every
+    // land's hills. The rng's own draws (the zones' places) stay as they were,
+    // so a land's layout is not re-rolled by this. `land` is 0 for a world
+    // generated before this change (its ground must come back unchanged).
+    let base_seed = rng.next_u64() ^ land;
+    let ridge_seed = rng.next_u64() ^ land.rotate_left(17);
 
     // Hill masses, placed in screen space: p = x - y (horizontal), q = x + y
     // (vertical). Scene-diagonal units: the frame's diamond reaches about
@@ -646,7 +739,6 @@ fn elevation(rng: &mut Rng, seed: u64, w: i32, h: i32, biome: Biome) -> (Vec<f32
             v[idx(vw, x, y)] = e;
         }
     }
-    let _ = seed;
     (v, hills)
 }
 
@@ -820,7 +912,7 @@ fn carve_channel(
     vw: i32,
     surface_of: &mut [u8],
     class_of: &mut [u8],
-    path: &[(i32, i32)],
+    path: &[(f32, f32)],
     halfw: &[f32],
     levels: &[u8],
     class: WaterKind,
@@ -832,7 +924,7 @@ fn carve_channel(
             let mut best = f32::MAX;
             let mut best_i = 0usize;
             for (i, &(px, py)) in path.iter().enumerate() {
-                let d = (cx - px as f32).hypot(cy - py as f32);
+                let d = (cx - px).hypot(cy - py);
                 if d < best {
                     best = d;
                     best_i = i;
@@ -1270,6 +1362,7 @@ fn carve_delta(
             .map(|i| 0.55 + 0.18 * ((i as f32 * 0.3 + wob).sin().abs()))
             .collect();
         let levels = vec![level; branch.len()];
+        let branch_f: Vec<(f32, f32)> = branch.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
         carve_channel(
             verts,
             w,
@@ -1277,12 +1370,27 @@ fn carve_delta(
             vw,
             surface_of,
             class_of,
-            &branch,
+            &branch_f,
             &halfw,
             &levels,
             WaterKind::River,
         );
     }
+}
+
+/// How far below the lowest ground of its footprint a pond or lake may sit.
+/// A tarn in alpine or highland ground used to be clamped to level 4 whatever
+/// the land was (level 10 on a plateau): a six-level pit whose far wall stood
+/// ~100 px tall at the back of the picture, a dark slab across the horizon
+/// (B187). The water now sits at most this far under its own ground, so the
+/// banks are slopes and low cuts, not a gorge.
+const MAX_WATER_CUT: u8 = 1;
+
+/// The surface level of a pond or lake whose footprint's lowest ground is
+/// `floor`: the old low-basin rule (1..=4), but never deeper than
+/// [`MAX_WATER_CUT`] under the ground it is cut into.
+fn still_water_level(floor: u8) -> u8 {
+    floor.clamp(1, 4).max(floor.saturating_sub(MAX_WATER_CUT))
 }
 
 /// Two to four small round ponds in low ground away from the centre.
@@ -1327,7 +1435,7 @@ fn carve_ponds(
                     level = level.min(verts[idx(vw, x, y)] as u8);
                 }
             }
-            let level = level.clamp(1, 4);
+            let level = still_water_level(level);
             let mut tiles = 0usize;
             for dy in -radius..=radius {
                 for dx in -radius..=radius {
@@ -1474,6 +1582,122 @@ fn trace_river(
         path.push(pos);
     }
     path
+}
+
+/// B171 (design switch, off): cut the river channel along a smoothed centre
+/// line (curved banks, real bends, wider downstream) instead of the tile
+/// staircase the trace walked. It looks far better (see H171) but it changes
+/// every seeded world's tiles, so the sim's seed-pinned tests (carculture,
+/// landmarks, people, traffic, jobs, tech) must be re-pinned with it. The
+/// supervisor decides; the drawing code works with either.
+pub const RIVER_MEANDER: bool = true;
+
+/// B171: a river's centre line with the tile staircase ironed out: a few passes
+/// of a triangular moving average (the two ends stay where they are), so the
+/// channel cut along it bends in long curves.
+fn smooth_path(path: &[(i32, i32)]) -> Vec<(f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = path.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+    let n = pts.len();
+    if n < 5 {
+        return pts;
+    }
+    const R: i32 = 4;
+    for _ in 0..3 {
+        let src = pts.clone();
+        for i in 1..n - 1 {
+            let (mut sx, mut sy, mut sw) = (0.0f32, 0.0f32, 0.0f32);
+            for k in -R..=R {
+                let j = (i as i32 + k).clamp(0, n as i32 - 1) as usize;
+                let wgt = (R + 1 - k.abs()) as f32;
+                sx += src[j].0 * wgt;
+                sy += src[j].1 * wgt;
+                sw += wgt;
+            }
+            pts[i] = (sx / sw, sy / sw);
+        }
+    }
+    pts
+}
+
+/// B171: a sandbar (one or two tiles of low land flush with the water) in the
+/// widest stretch of a meandering river, where every neighbour of the tile is
+/// water so the channel still runs all round it. Deterministic: the first fit
+/// from 55 % of the way down.
+fn add_sandbar(w: i32, h: i32, path: &[(i32, i32)], halfw: &[f32], surface_of: &mut [u8], class_of: &mut [u8]) {
+    let n = path.len();
+    let wet = |s: &[u8], c: &[u8], x: i32, y: i32| -> bool {
+        x >= 0 && y >= 0 && x < w && y < h && s[(y * w + x) as usize] > 0 && c[(y * w + x) as usize] == WaterKind::River.code()
+    };
+    let ring = |s: &[u8], c: &[u8], x: i32, y: i32, skip: Option<(i32, i32)>| -> bool {
+        (-1..=1).all(|dy| {
+            (-1..=1).all(|dx| {
+                let q = (x + dx, y + dy);
+                Some(q) == skip || wet(s, c, q.0, q.1)
+            })
+        })
+    };
+    for i in (n * 55 / 100)..n.saturating_sub(4) {
+        if halfw[i.min(halfw.len() - 1)] < 1.5 {
+            continue;
+        }
+        let (px, py) = path[i];
+        for (x, y) in [(px, py), (px - 1, py), (px, py - 1), (px - 1, py - 1)] {
+            if !ring(surface_of, class_of, x, y, None) {
+                continue;
+            }
+            let idx_a = (y * w + x) as usize;
+            let level = surface_of[idx_a];
+            surface_of[idx_a] = 0;
+            class_of[idx_a] = 0;
+            // A second tile along the stream, when it is as well surrounded.
+            let (nx, ny) = (path[(i + 3).min(n - 1)].0 - px, path[(i + 3).min(n - 1)].1 - py);
+            let step = if nx.abs() >= ny.abs() { (nx.signum(), 0) } else { (0, ny.signum()) };
+            let b = (x + step.0, y + step.1);
+            if step != (0, 0) && ring(surface_of, class_of, b.0, b.1, Some((x, y))) {
+                let idx_b = (b.1 * w + b.0) as usize;
+                surface_of[idx_b] = 0;
+                class_of[idx_b] = 0;
+            }
+            let _ = level;
+            return;
+        }
+    }
+}
+
+/// B171: the current of a river over the map: for every tile near the centre
+/// line, the downstream direction (the line's tangent over a few points) and a
+/// speed that is 1 in mid-channel and falls toward the banks.
+fn river_flow_grid(w: i32, h: i32, line: &[(f32, f32)], smooth: &[(f32, f32)], halfw: &[f32]) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; (w * h) as usize];
+    let n = line.len();
+    if n < 2 {
+        return out;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut best = f32::MAX;
+            let mut bi = 0usize;
+            for (i, &(px, py)) in line.iter().enumerate() {
+                let d = (cx - px).hypot(cy - py);
+                if d < best {
+                    best = d;
+                    bi = i;
+                }
+            }
+            let hw = halfw[bi.min(halfw.len() - 1)];
+            if best > hw * 1.5 + 1.0 {
+                continue;
+            }
+            let (a, b) = (smooth[bi.saturating_sub(3)], smooth[(bi + 3).min(n - 1)]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = dx.hypot(dy).max(1e-3);
+            let t = (best / (hw * 1.1)).clamp(0.0, 1.0);
+            let speed = (1.0 - t * t).clamp(0.22, 1.0);
+            out[(y * w + x) as usize] = [dx / len, dy / len, speed];
+        }
+    }
+    out
 }
 
 /// Trace and carve the river. Returns the record plus, per tile, the water
@@ -1635,9 +1859,23 @@ fn carve_river(
 
     let base_half = rng.range_f32(0.85, 1.45);
     let widen = rng.range_f32(0.0, TAU);
+    let n_path = path.len().max(2) as f32;
     let halfw: Vec<f32> = (0..path.len())
-        .map(|i| base_half * (1.0 + 0.18 * (i as f32 * 0.16 + widen).sin()))
+        .map(|i| {
+            let w0 = base_half * (1.0 + 0.18 * (i as f32 * 0.16 + widen).sin());
+            // Meandering rivers also widen downstream.
+            if RIVER_MEANDER { w0 * (1.0 + 0.32 * (i as f32 / (n_path - 1.0))) } else { w0 }
+        })
         .collect();
+    // B171: the *current* is worked out along a smoothed centre line so the
+    // drawing can bend with the channel. With `RIVER_MEANDER` the channel itself
+    // is cut along that line too (see the const).
+    let smooth = smooth_path(&path);
+    let path_f: Vec<(f32, f32)> = if RIVER_MEANDER {
+        smooth.clone()
+    } else {
+        path.iter().map(|&(x, y)| (x as f32, y as f32)).collect()
+    };
 
     // Mark water tiles and pull the vertex field down along the channel so land
     // slopes into it (a tile is water when its centre is in the channel).
@@ -1648,13 +1886,18 @@ fn carve_river(
         vw,
         surface_of,
         class_of,
-        &path,
+        &path_f,
         &halfw,
         &surface,
         WaterKind::River,
     );
 
+    if RIVER_MEANDER {
+        add_sandbar(w, h, &path, &halfw, surface_of, class_of);
+    }
+    let flow = river_flow_grid(w, h, &path_f, &smooth, &halfw);
     River {
+        flow,
         entry: path[0],
         exit: *path.last().unwrap(),
         entry_edge: from,
@@ -1680,7 +1923,10 @@ fn maybe_lake(
     if !force && !rng.chance(0.25) {
         return None;
     }
-    let radius = rng.range(4, 7);
+    // B178: drawn first so the stream is unchanged, then capped so the centre
+    // range `[radius + 2, side - radius - 3]` is never empty (a 16-tile world,
+    // as the rebirth's throwaway scene makes, used to invert it and wrap).
+    let radius = rng.range(4, 7).min((w.min(h) - 5) / 2);
     let mut best: Option<((i32, i32), f32)> = None;
     for _ in 0..64 {
         let cx = rng.range(radius + 2, w - radius - 3);
@@ -1718,7 +1964,7 @@ fn maybe_lake(
             }
         }
     }
-    let level = level.clamp(1, 4);
+    let level = still_water_level(level);
 
     let mut tiles = 0usize;
     for dy in -radius..=radius {
@@ -2101,44 +2347,89 @@ fn assign_materials(map: &mut TileMap, dry_seed: u64, beach_of: &[bool]) {
     }
     for (x, y) in demote {
         let hi = map.at(x, y).max_level();
-        let biome = map.biome_at(x, y);
-        let k = match biome {
-            Biome::Desert => {
-                if hi >= 7 {
-                    Kind::DryGrass
-                } else {
-                    Kind::Sand
-                }
-            }
-            Biome::Tundra | Biome::Tropical => {
-                if hi >= 9 {
-                    Kind::Upland
-                } else {
-                    Kind::Meadow
-                }
-            }
-            Biome::Alpine => {
-                if hi >= 15 {
-                    Kind::Upland
-                } else if hi >= 6 {
-                    Kind::Meadow
-                } else {
-                    Kind::Grass
-                }
-            }
-            _ => {
-                if hi >= 9 {
-                    Kind::Upland
-                } else {
-                    Kind::Meadow
-                }
-            }
-        };
+        let k = soft_ground_for(map.biome_at(x, y), hi);
         map.with_tile_mut(x, y, |t| t.kind = k);
     }
     // A scree tile that was the only grey neighbour of a rock leaves it alone in
     // the grass: the same speck rule runs again after the talus thinning.
     demote_isolated_specks(map);
+    demote_snow_islets(map);
+}
+
+/// B201: an alpine land's snow is the `Upland` ramp above the treeline. A snow
+/// patch only a few tiles across, sitting against scree or a meadow, is not a
+/// snowfield: it drew as bright white diamonds with hard outlines on the grass.
+/// Every alpine Upland group smaller than `SNOW_MIN_TILES` (4-connected) goes
+/// back to the meadow; real caps and fields stay.
+const SNOW_MIN_TILES: usize = 12;
+
+fn demote_snow_islets(map: &mut TileMap) {
+    let (w, h) = (map.w, map.h);
+    let n = (w * h) as usize;
+    let snow = |m: &TileMap, x: i32, y: i32| {
+        x >= 0 && y >= 0 && x < w && y < h && m.at(x, y).kind == Kind::Upland && m.biome_at(x, y) == Biome::Alpine
+    };
+    let mut seen = vec![false; n];
+    for y0 in 0..h {
+        for x0 in 0..w {
+            let i0 = (y0 * w + x0) as usize;
+            if seen[i0] || !snow(map, x0, y0) {
+                continue;
+            }
+            let mut group = vec![(x0, y0)];
+            seen[i0] = true;
+            let mut k = 0;
+            while k < group.len() {
+                let (x, y) = group[k];
+                k += 1;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if snow(map, nx, ny) && !seen[(ny * w + nx) as usize] {
+                        seen[(ny * w + nx) as usize] = true;
+                        group.push((nx, ny));
+                    }
+                }
+            }
+            if group.len() < SNOW_MIN_TILES {
+                for (x, y) in group {
+                    map.with_tile_mut(x, y, |t| t.kind = Kind::Meadow);
+                }
+            }
+        }
+    }
+}
+
+/// B201: the soft ground a demoted rock or scree tile goes back to. It follows
+/// the generator's own height bands per land: Upland wears the *snow* ramp in an
+/// alpine land (only above the treeline, 15 levels), so a stray low tile must
+/// never become Upland there (it drew as a white diamond on a meadow).
+fn soft_ground_for(biome: Biome, hi: u8) -> Kind {
+    match biome {
+        // A stray red boulder on sand is still desert, not meadow.
+        Biome::Desert => {
+            if hi >= 7 {
+                Kind::DryGrass
+            } else {
+                Kind::Sand
+            }
+        }
+        Biome::Alpine => {
+            if hi >= 15 {
+                Kind::Upland
+            } else if hi >= 6 {
+                Kind::Meadow
+            } else {
+                Kind::Grass
+            }
+        }
+        _ => {
+            if hi >= 9 {
+                Kind::Upland
+            } else {
+                Kind::Meadow
+            }
+        }
+    }
 }
 
 /// Anything grey with no grey neighbour is a speck, not a cliff: demote it to
@@ -2165,23 +2456,7 @@ fn demote_isolated_specks(map: &mut TileMap) {
         }
         for (x, y) in demote {
             let hi = map.at(x, y).max_level();
-            let k = match map.biome_at(x, y) {
-                // A stray red boulder on sand is still desert, not meadow.
-                Biome::Desert => {
-                    if hi >= 7 {
-                        Kind::DryGrass
-                    } else {
-                        Kind::Sand
-                    }
-                }
-                _ => {
-                    if hi >= 9 {
-                        Kind::Upland
-                    } else {
-                        Kind::Meadow
-                    }
-                }
-            };
+            let k = soft_ground_for(map.biome_at(x, y), hi);
             map.with_tile_mut(x, y, |t| t.kind = k);
         }
     }
@@ -2667,6 +2942,98 @@ fn pick_species(map: &TileMap, seed: u64, x: i32, y: i32, hi: u8, fine: f32) -> 
 mod tests {
     use super::*;
 
+    /// B302: one seed is not every land's ground. Seed 222 used to run the same
+    /// river and the same hills through temperate, highlands, savanna, tropical
+    /// and alpine; the land is mixed into the terrain seed now.
+    #[test]
+    fn a_seed_is_not_the_same_river_on_every_land() {
+        let lands = [Biome::Temperate, Biome::Highlands, Biome::Savanna, Biome::Tropical, Biome::Alpine];
+        let ms: Vec<(Biome, TileMap)> =
+            // B307 r7: the mixed generator itself, whether or not new worlds use it.
+            lands.iter().map(|&b| (b, generate_checked(222, 107, 107, Some(b), true, true))).collect();
+        // Temperate keeps the mix 0, so the old temperate worlds are unchanged.
+        assert_eq!(land_mix(Biome::Temperate), 0);
+        for i in 0..ms.len() {
+            for j in i + 1..ms.len() {
+                let wet = |m: &TileMap| -> Vec<(i32, i32)> {
+                    let mut v = Vec::new();
+                    for y in 0..m.h {
+                        for x in 0..m.w {
+                            if m.at(x, y).is_water() {
+                                v.push((x, y));
+                            }
+                        }
+                    }
+                    v
+                };
+                let (a, b) = (wet(&ms[i].1), wet(&ms[j].1));
+                assert!(!a.is_empty() && !b.is_empty(), "both lands must have water to compare");
+                assert_ne!(
+                    a, b,
+                    "seed 222 runs the same river through {:?} and {:?}",
+                    ms[i].0, ms[j].0
+                );
+            }
+        }
+    }
+
+    /// B187: a pond or lake is cut at most [`MAX_WATER_CUT`] under its footprint's
+    /// lowest ground, and the old low-basin levels (1..=4) are untouched.
+    #[test]
+    fn still_water_is_not_cut_into_a_gorge() {
+        for floor in 0u8..=MAX_LEVEL {
+            let level = still_water_level(floor);
+            assert!(level >= floor.clamp(1, 4), "floor {floor}: {level} is below the old level");
+            assert!(floor.saturating_sub(level) <= MAX_WATER_CUT, "floor {floor}: pit of {}", floor - level);
+            if floor <= 4 {
+                assert_eq!(level, floor.clamp(1, 4), "a low basin keeps its level");
+            }
+        }
+        // The alpine plateau case from the B187 shot: ground 10, water was 4.
+        assert_eq!(still_water_level(10), 10 - MAX_WATER_CUT);
+    }
+
+    /// B187: in the high lands (alpine, highlands) a pond or lake is not a gorge:
+    /// the typical bank around the water stands only a few levels over it. A
+    /// six-level pit's far wall at the back of the picture was a dark slab across
+    /// the horizon. (The median bank, not the tallest: a peak may rise behind a
+    /// lake.)
+    #[test]
+    fn high_land_ponds_have_no_gorge_walls() {
+        // The wallpaper's own map size (the 7040x1440 union).
+        let vp = crate::world_for_viewport(7040, 1440);
+        let mut worst_median = 0i32;
+        for biome in [Biome::Alpine, Biome::Highlands] {
+            for seed in 1..=64u64 {
+                let m = generate_with(seed, vp.w, vp.h, Some(biome)).unwrap();
+                let mut banks: Vec<i32> = Vec::new();
+                for y in 0..m.h {
+                    for x in 0..m.w {
+                        let t = m.at(x, y);
+                        if !t.is_water() || !matches!(m.water_kind(x, y), WaterKind::Pond | WaterKind::Lake) {
+                            continue;
+                        }
+                        let surface = t.corner[0] as i32;
+                        for d in Dir::ALL {
+                            let (dx, dy) = d.delta();
+                            let n = m.at(x + dx, y + dy);
+                            if !n.is_water() {
+                                banks.push(n.corner.iter().copied().max().unwrap() as i32 - surface);
+                            }
+                        }
+                    }
+                }
+                if banks.is_empty() {
+                    continue;
+                }
+                banks.sort_unstable();
+                worst_median = worst_median.max(banks[banks.len() / 2]);
+            }
+        }
+        eprintln!("worst median bank {worst_median}");
+        assert!(worst_median <= 4, "a pond's typical bank stands {worst_median} levels over the water");
+    }
+
     /// B61 item 4: a world smaller than the generator can make is an error, not
     /// an assert that takes the process down (the spike used to panic on
     /// `--sim --w 40 --h 40`, where the map is sized from the framebuffer).
@@ -3108,6 +3475,99 @@ mod tests {
                 "seed {seed}: only {:.1}% central flat-buildable",
                 cf * 100.0
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod b178_sweep {
+    use super::*;
+
+    fn kinds() -> [Biome; 10] {
+        [
+            Biome::Highlands,
+            Biome::Temperate,
+            Biome::Desert,
+            Biome::Tundra,
+            Biome::Alpine,
+            Biome::Savanna,
+            Biome::Swamp,
+            Biome::Tropical,
+            Biome::Lagoon,
+            Biome::Islands,
+        ]
+    }
+
+    fn sweep(seeds: u64, sizes: &[i32]) {
+        // One thread per land; a panic in any of them fails the test.
+        let hs: Vec<_> = kinds()
+            .into_iter()
+            .map(|b| {
+                let sizes = sizes.to_vec();
+                std::thread::spawn(move || {
+                    for &n in &sizes {
+                        for k in 0..seeds {
+                            let seed = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xB178;
+                            let r = generate_with(seed, n, n, Some(b));
+                            assert!(r.is_ok(), "{} {n}x{n} seed {seed}", b.name());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().expect("a land panicked: see the message above");
+        }
+    }
+
+    #[test]
+    fn b178_nick_seed_and_small_worlds() {
+        for n in [16, 17, 18, 162] {
+            generate_with(15074383575420592619, n, n, Some(Biome::Highlands)).unwrap();
+        }
+        sweep(50, &[16, 39, 65]);
+    }
+
+    #[test]
+    #[ignore]
+    fn b178_sweep_2000_seeds_every_land_and_size() {
+        sweep(2000, &[16, 17, 20, 39, 65, 71, 85, 122, 129, 162]);
+    }
+
+    /// B201: snow (the alpine Upland ramp) is only a real snowfield: no alpine
+    /// land has a small group of Upland tiles, and a demoted rock tile on low
+    /// alpine ground goes to meadow, never to snow.
+    #[test]
+    fn b201_alpine_snow_is_never_a_small_patch() {
+        assert_eq!(soft_ground_for(Biome::Alpine, 12), Kind::Meadow);
+        assert_eq!(soft_ground_for(Biome::Alpine, 5), Kind::Grass);
+        assert_eq!(soft_ground_for(Biome::Alpine, 16), Kind::Upland);
+        for seed in [5u64, 7, 11, 13, 21, 34] {
+            let m = generate_with(seed, 140, 140, Some(Biome::Alpine)).unwrap();
+            let mut seen = vec![false; (m.w * m.h) as usize];
+            for y0 in 0..m.h {
+                for x0 in 0..m.w {
+                    let up = |x: i32, y: i32| x >= 0 && y >= 0 && x < m.w && y < m.h && m.at(x, y).kind == Kind::Upland && m.biome_at(x, y) == Biome::Alpine;
+                    if seen[(y0 * m.w + x0) as usize] || !up(x0, y0) {
+                        continue;
+                    }
+                    let mut g = vec![(x0, y0)];
+                    seen[(y0 * m.w + x0) as usize] = true;
+                    let mut k = 0;
+                    while k < g.len() {
+                        let (x, y) = g[k];
+                        k += 1;
+                        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let (nx, ny) = (x + dx, y + dy);
+                            if up(nx, ny) && !seen[(ny * m.w + nx) as usize] {
+                                seen[(ny * m.w + nx) as usize] = true;
+                                g.push((nx, ny));
+                            }
+                        }
+                    }
+                    assert!(g.len() >= SNOW_MIN_TILES, "seed {seed}: {} snow tiles at {x0},{y0}", g.len());
+                }
+            }
         }
     }
 }

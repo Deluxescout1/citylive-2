@@ -26,7 +26,49 @@ fn lot_centre(l: &Lot) -> (f32, f32) {
     (l.x as f32 + l.w as f32 * 0.5, l.y as f32 + l.h as f32 * 0.5)
 }
 
+/// The order the flood's water arrives in (0 at the sea .. 1 at the farthest
+/// reach); shared by the drowning (slot 1) and the recession (slot 2) and by
+/// the renderer's wet-ground pass.
+pub fn flood_t(s: f32, x: i32, y: i32, dl: f32, seed: u64) -> f32 {
+    ((s + 3.2) / (dl + 7.2)).clamp(0.0, 1.0) * 0.97 + h01(seed ^ 0xF1, x, y) * 0.03
+}
+
+/// Tiles of the flood list below this are the sea and its shore band, which
+/// the recession leaves as they were; above it is drowned land.
+pub const FLOOD_LAND_T: f32 = 0.035;
+
+/// How long a building burns, in ending progress (`u`, one phase = 1), before
+/// each lot's own spread of up to twice that.
+pub const FIRE_LENGTH: f32 = 0.9;
+/// How far through its burn the roof falls in and the charred shell shows.
+pub const FIRE_COLLAPSE: f32 = 0.5;
 const METEOR_R: f32 = 11.0;
+
+// B246: the nuke's stages, as fractions of the city's radius (`aux[1]`).
+/// Ground zero: the land itself burnt bare.
+pub const NUKE_CORE: f32 = 0.2;
+/// Inside this, buildings collapse to rubble.
+pub const NUKE_RUBBLE: f32 = 0.35;
+/// Inside this, their walls are stripped off (and a ring of them burns).
+pub const NUKE_STRIP: f32 = 0.65;
+/// Inside this, every window is blown in.
+pub const NUKE_GLASS: f32 = 1.05;
+/// Trees inside this are laid flat.
+pub const NUKE_TREES: f32 = 1.25;
+/// A felled tree is `Prop::Log(NUKE_LOG + dir)`, `dir` 0..16 the direction it
+/// points in tile space (`nuke_dir16`).
+pub const NUKE_LOG: u8 = 100;
+
+/// The direction of `(dx, dy)` (tile space) in sixteenths of a turn.
+pub fn nuke_dir16(dx: f32, dy: f32) -> u8 {
+    let a = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+    ((a / std::f32::consts::TAU * 16.0).round() as i32).rem_euclid(16) as u8
+}
+
+/// How far the nuke's land edit reaches (tiles): where the trees stop falling.
+fn nuke_land_reach(st: &State) -> f32 {
+    (st.aux[1].max(6.0) * NUKE_TREES).min(st.aux[2].max(10.0)).max(4.0)
+}
 const MOON_R: f32 = 17.0;
 const CONE_R: f32 = 10.0;
 const CONE_PEAK: f32 = 8.0;
@@ -47,6 +89,13 @@ impl Sim {
             Ending::Decline => ramp(u, 0.2, 2.6),
             Ending::Smog => ramp(u, 0.0, 1.5),
             Ending::Sunset => ramp(u, 0.0, 2.0),
+            // B246: how far the shockwave has run, 0..1.
+            Ending::Nuke => {
+                let st = &self.ending;
+                let rmax = st.aux[2].max(10.0);
+                let secs = (u - 1.0).max(0.0) * st.kind.timing().spec as f32;
+                if u < 1.0 { 0.0 } else { map::endgeo::nuke_ring(secs, rmax) / rmax }
+            }
         }
     }
 
@@ -64,12 +113,14 @@ impl Sim {
                 | (Ending::Volcano, 1)
                 | (Ending::Flood, 0)
                 | (Ending::Flood, 1)
+                | (Ending::Flood, 2)
                 | (Ending::Kaiju, 0)
                 | (Ending::Aliens, 0)
                 | (Ending::AiTakeover, 0)
                 | (Ending::RedGiant, 0)
                 | (Ending::IceAge, 0)
                 | (Ending::Decline, 0)
+                | (Ending::Nuke, 0)
                 | (_, 3)
         )
     }
@@ -208,7 +259,20 @@ impl Sim {
                 for y in 1..h - 1 {
                     for x in 1..w - 1 {
                         let s = self.inland(&o, x as f32 + 0.5, y as f32 + 0.5);
-                        if slot == 0 {
+                        if slot == 2 {
+                            // B106 item 10 (D104): the recession. The flood's own
+                            // reach, taken in the opposite order: the water leaves
+                            // the farthest ground first and the front walks back
+                            // to the sea. The open sea stays where it was.
+                            let n = map::rng::fbm(x as f32 / 6.0, y as f32 / 6.0, seed ^ 0xF7, 3);
+                            let reach = dl * (0.84 + 0.32 * n);
+                            if s <= reach {
+                                let t = flood_t(s, x, y, dl, seed);
+                                if t >= FLOOD_LAND_T {
+                                    v.push((x, y, 1.0 - t));
+                                }
+                            }
+                        } else if slot == 0 {
                             // The sea draws back first: a band of wet sand where
                             // the water stood.
                             if (-3.2..=0.2).contains(&s) {
@@ -231,8 +295,7 @@ impl Sim {
                                 // scattered through the middle of the lagoon, so
                                 // the flood came out as a speckle instead of a
                                 // body of water (B99c).
-                                let t = ((s + 3.2) / (dl + 7.2)).clamp(0.0, 1.0) * 0.97
-                                    + h01(seed ^ 0xF1, x, y) * 0.03;
+                                let t = flood_t(s, x, y, dl, seed);
                                 v.push((x, y, t));
                             }
                         }
@@ -311,6 +374,19 @@ impl Sim {
                     }
                 }
             }
+            (Ending::Nuke, 0) => {
+                // Every tile the shockwave reaches, in the order it reaches
+                // them (distance over the reach): the cursor follows the ring.
+                let rl = nuke_land_reach(st);
+                for y in 0..h {
+                    for x in 0..w {
+                        let d = dist((x as f32 + 0.5, y as f32 + 0.5), (sx, sy));
+                        if d <= rl {
+                            v.push((x, y, d / rl));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         v
@@ -319,6 +395,13 @@ impl Sim {
     /// Apply a slot's edits up to `frac` (0..1).
     fn run_edit(&mut self, slot: usize, frac: f32) {
         self.ensure_list(slot);
+        // B256: a world loaded in its morph has had every edit but the morph's
+        // own (they end before it). The lists are built again from the land as
+        // it is now, its landforms released: the volcano's came out longer than
+        // the one that was run, and lava went over ground already turned.
+        if slot != 3 && self.ending.edits_done {
+            return;
+        }
         let Some(list) = self.ending.lists[slot].take() else { return };
         let n = list.partition_point(|e| e.2 <= frac);
         let mut cur = self.ending.cur[slot] as usize;
@@ -346,23 +429,32 @@ impl Sim {
             Ending::Flood => {
                 self.run_edit(0, ramp(u, 0.5, 0.95));
                 self.run_edit(1, ramp(u, 1.0, 1.55));
+                // B106 item 10 (D104): then the water draws back over the
+                // aftermath, leaving wet ground; the morph takes it from there.
+                self.run_edit(2, ramp(u, 2.08, 2.7));
             }
             Ending::Kaiju => self.run_edit(0, ramp(u, 0.95, 1.98)),
             Ending::Aliens => self.run_edit(0, ramp(u, 1.3, 1.8)),
             Ending::RedGiant => self.run_edit(0, ramp(u, 0.5, 2.2)),
             Ending::Decline => self.run_edit(0, ramp(u, 0.4, 2.7)),
+            Ending::Nuke => {
+                // The land edit follows the ring exactly: a tile is scorched or
+                // its trees laid flat the moment the shockwave passes it.
+                let st = &self.ending;
+                let rmax = st.aux[2].max(10.0);
+                let rl = nuke_land_reach(st);
+                let secs = (u - 1.0).max(0.0) * st.kind.timing().spec as f32;
+                let frac = if u < 1.0 { -1.0 } else { map::endgeo::nuke_ring(secs, rmax) / rl };
+                if frac >= 0.0 {
+                    self.run_edit(0, frac);
+                }
+            }
             _ => {}
         }
         // The morph: the land turns into the next one.
         if ph >= Phase::Morph {
             if self.ending.next_map.is_none() {
-                let m = map::generate_with(
-                    self.ending.next_seed,
-                    self.map.w,
-                    self.map.h,
-                    Some(self.ending.next_biome),
-                )
-                .ok();
+                let m = crate::next_world_map(self.ending.next_seed, self.map.w, self.map.h, self.ending.next_biome);
                 self.ending.next_map = m.map(Box::new);
                 self.restore_morph_mask();
             }
@@ -437,6 +529,7 @@ impl Sim {
             let class = nm.water_class[(y * self.map.w + x) as usize];
             self.put_tile(x, y, nt, Some(class));
             self.map.morph_tile(x, y);
+            self.prune_tile_furniture(x, y);
             self.map.wear[(y * self.map.w + x) as usize] = 0;
             self.ending.pending_flips.push((x, y));
             self.fields.retain(|f| !(x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h));
@@ -562,6 +655,23 @@ impl Sim {
                     );
                 }
             }
+            (Ending::Flood, 2) => {
+                // The water leaves this tile as the front passes it, except in
+                // the pond's hollow. What is left is flat, wet sand.
+                if !t.is_water() {
+                    return;
+                }
+                let (px, py, pr) = (self.ending.aux[3], self.ending.aux[4], self.ending.aux[5]);
+                if pr > 0.0 && dist((x as f32 + 0.5, y as f32 + 0.5), (px, py)) <= pr * (0.75 + 0.5 * h01(seed ^ 0xB1, x, y)) {
+                    return;
+                }
+                self.put_tile(
+                    x,
+                    y,
+                    Tile { corner: flat(t.corner[0]), kind: Kind::Sand, prop: Prop::None, aux: 0 },
+                    Some(0),
+                );
+            }
             (Ending::Flood, 1) => {
                 let Some(o) = self.map.ocean.clone() else { return };
                 if t.max_level() > o.level.saturating_add(14) && !t.is_water() {
@@ -610,6 +720,50 @@ impl Sim {
                 }
                 if nt != t {
                     self.put_tile(x, y, nt, None);
+                }
+            }
+            (Ending::Nuke, 0) => {
+                if t.is_water() {
+                    return;
+                }
+                let rad = self.ending.aux[1].max(6.0);
+                let (sx, sy) = self.ending.site;
+                let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
+                let f = (dx * dx + dy * dy).sqrt() / rad;
+                let mut nt = t;
+                // Ground zero is burnt bare: scorched earth and ash.
+                if f < NUKE_CORE && !lane && !t.kind.is_worked() {
+                    nt.kind = if h01(seed ^ 0x46A1, x, y) < 0.45 { Kind::Scree } else { Kind::DryGrass };
+                    nt.prop = Prop::None;
+                } else if f < 0.55 && !lane && !t.kind.is_worked() && matches!(t.kind, Kind::Grass | Kind::Meadow | Kind::Upland) {
+                    nt.kind = Kind::DryGrass;
+                }
+                match t.prop {
+                    Prop::Tree { .. } => {
+                        if f < 0.3 {
+                            // Gone in the heat.
+                            nt.prop = Prop::None;
+                        } else if f < 0.9 || h01(seed ^ 0x46A2, x, y) < 1.0 - (f - 0.9) / (NUKE_TREES - 0.9) {
+                            // Laid flat, pointing away from the blast (the
+                            // renderer's fallen tree, `Prop::Log(100 + dir)`).
+                            // A little scatter in the way each one lies.
+                            let j = (h01(seed ^ 0x46A3, x, y) * 3.0) as i32 - 1;
+                            nt.prop = Prop::Log(NUKE_LOG + ((nuke_dir16(dx, dy) as i32 + j).rem_euclid(16)) as u8);
+                        }
+                    }
+                    Prop::Bush(_) | Prop::TallGrass(_) | Prop::Meadow(_) | Prop::Reeds(_) if f < 0.6 => {
+                        nt.prop = Prop::None;
+                    }
+                    _ => {}
+                }
+                if nt != t {
+                    self.put_tile(x, y, nt, None);
+                }
+                // The street lamps, signals and signs go down with the wind.
+                if f < NUKE_GLASS {
+                    self.streetworks.lamps.remove(&(x, y));
+                    self.streetworks.lights.remove(&(x, y));
+                    self.streetworks.signs.retain(|s| (s.0, s.1) != (x, y));
                 }
             }
             (Ending::Decline, 0) => {
@@ -668,15 +822,10 @@ impl Sim {
                 self.map.water_class[i] = map::WaterKind::Lagoon.code();
             }
         }
-        let (ph, _) = self.locate(self.time);
+        let (ph, _) = self.locate(self.ending.real_secs);
+        self.ending.edits_done = self.ending.site_set && ph >= Phase::Morph;
         if self.ending.site_set && ph >= Phase::Morph && self.ending.next_map.is_none() {
-            let m = map::generate_with(
-                self.ending.next_seed,
-                self.map.w,
-                self.map.h,
-                Some(self.ending.next_biome),
-            )
-            .ok();
+            let m = crate::next_world_map(self.ending.next_seed, self.map.w, self.map.h, self.ending.next_biome);
             self.ending.next_map = m.map(Box::new);
             self.restore_morph_mask();
         }
@@ -686,21 +835,10 @@ impl Sim {
         self.ending.neighbour_told = true;
     }
 
-    /// Lamps, signs, lights and lane paint stand on lanes: where the ending
-    /// has taken the lane away (a crater, lava, water) they go too.
+    /// Lamps, signs, lights, lane paint, signals, bus/tram stops and catenary
+    /// stand on lanes or live ground: drop anything whose street or ground is gone.
     pub(crate) fn clear_dead_furniture(&mut self) {
-        let m = &self.map;
-        // (Lamps stand on verges as well as lanes, so only what the ending has
-        // made impossible goes: water, and the bare rock of crater and lava.)
-        let on_street = |x: i32, y: i32| {
-            let t = m.at(x, y);
-            !(t.is_water() || matches!(t.kind, Kind::Rock | Kind::Scree))
-        };
-        let sw = &mut self.streetworks;
-        sw.lamps.retain(|&(x, y)| on_street(x, y));
-        sw.paint.retain(|&(x, y)| on_street(x, y));
-        sw.lights.retain(|&(x, y)| on_street(x, y));
-        sw.signs.retain(|&(x, y, _)| on_street(x, y));
+        self.heal_furniture();
     }
 
     /// Props the ending put on tiles survive a save.
@@ -735,32 +873,96 @@ impl Sim {
     // -----------------------------------------------------------------------
 
     pub(crate) fn refresh_ruins(&mut self, u: f32, ph: Phase) {
+        self.ending.fire_rank = self.ignition_set();
         let mut codes: Vec<u8> = Vec::with_capacity(self.lots.len());
+        let mut burns: Vec<f32> = Vec::with_capacity(self.lots.len());
         for l in &self.lots {
-            codes.push(self.ruin_for(l, u, ph));
+            let (code, burn) = self.ruin_burn(l, u, ph);
+            codes.push(code);
+            burns.push(burn);
         }
         if codes.contains(&R_GONE) {
+            let keep: Vec<bool> = codes.iter().map(|c| *c != R_GONE).collect();
             let mut i = 0;
             self.lots.retain(|_| {
-                let keep = codes[i] != R_GONE;
                 i += 1;
-                keep
+                keep[i - 1]
             });
-            codes.retain(|c| *c != R_GONE);
+            let mut i = 0;
+            codes.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
+            let mut i = 0;
+            burns.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
             self.ending.overlay_epoch += 0;
         }
-        if codes != self.ending.ruin {
+        // How far each burning lot has burnt (0 first flames .. 1 burnt out).
+        // Not part of the ruin signature: it moves every step, and only the
+        // fire layer reads it.
+        self.ending.burn_by_lot = self
+            .lots
+            .iter()
+            .zip(burns.iter())
+            .filter(|(_, b)| **b >= 0.0)
+            .map(|(l, b)| ((l.x, l.y), *b))
+            .collect();
+        let by_lot: std::collections::HashMap<(i32, i32), u8> = self
+            .lots
+            .iter()
+            .zip(codes.iter())
+            .filter(|(_, c)| **c != 0)
+            .map(|(l, c)| ((l.x, l.y), *c))
+            .collect();
+        if codes != self.ending.ruin || by_lot != self.ending.ruin_by_lot {
             self.ending.ruin = codes;
+            self.ending.ruin_by_lot = by_lot;
             self.ending.ruin_epoch += 1;
         }
-        self.ending.ruin_time = self.time;
+        self.ending.ruin_time = self.ending.real_secs;
     }
 
     fn lava_at(&self, x: i32, y: i32) -> Option<f32> {
         self.ending.lookup.as_ref().and_then(|m| m.get(&(x, y)).copied())
     }
 
-    fn ruin_for(&self, l: &Lot, u: f32, ph: Phase) -> u8 {
+    /// The lots a strike sets alight: the nearest few outside the rubble heap
+    /// (about nine for a meteor, twelve for the moon), each with its place in the
+    /// order the fire reaches it. The rest of the town is shaken, not burning.
+    fn ignition_set(&self) -> HashMap<(i32, i32), f32> {
+        let st = &self.ending;
+        let (rs, heap, n) = match st.kind {
+            Ending::Meteor => ((st.aux[1].max(6.0) * 1.15).clamp(12.0, 26.0), 0.45, 9usize),
+            Ending::FallingMoon => ((st.aux[1].max(6.0) * 1.7 + 8.0).clamp(26.0, 44.0), 0.4, 12usize),
+            // B246: a ring of fires among the stripped frames, outside the heap.
+            Ending::Nuke => (st.aux[1].max(6.0) * NUKE_STRIP, NUKE_RUBBLE / NUKE_STRIP, 18usize),
+            _ => return HashMap::new(),
+        };
+        let mut ring: Vec<(f32, (i32, i32))> = self
+            .lots
+            .iter()
+            .filter(|l| !matches!(l.kind, LotKind::Park | LotKind::Cemetery))
+            .map(|l| (dist(lot_centre(l), st.site), (l.x, l.y)))
+            .filter(|(d, _)| *d >= heap * rs && *d <= rs)
+            .collect();
+        ring.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ring.truncate(n);
+        let m = ring.len().max(1) as f32;
+        ring.into_iter().enumerate().map(|(i, (_, k))| (k, i as f32 / m)).collect()
+    }
+
+    /// A lot's ruin code and, when it is on fire, how far the fire has got
+    /// (`-1` when it is not): the burn is the sim's own clock, so the picture's
+    /// flames spread, the roof falls in and the fire dies down with it.
+    fn ruin_burn(&self, l: &Lot, u: f32, ph: Phase) -> (u8, f32) {
+        let (code, burn) = self.ruin_for(l, u, ph);
+        (code, burn)
+    }
+
+    fn ruin_for(&self, l: &Lot, u: f32, ph: Phase) -> (u8, f32) {
         let st = &self.ending;
         let c = lot_centre(l);
         let hs = h01(self.seed ^ l.seed as u64, l.x, l.y);
@@ -781,13 +983,15 @@ impl Sim {
                 let shock = ramp(u, 1.36, 1.95) * rs;
                 if u >= 1.36 {
                     if d < 5.2 {
-                        return R_GONE;
+                        return (R_GONE, -1.0);
                     }
                     if d <= shock {
                         t0 = 1.36 + (d / rs) * 0.6;
                         base = if d < 0.45 * rs {
                             R_RUBBLE
-                        } else if d < 0.8 * rs || hs < 0.6 {
+                        } else if let Some(&rk) = st.fire_rank.get(&(l.x, l.y)) {
+                            // A few near the heap catch, one after another.
+                            t0 = 1.40 + 0.6 * rk;
                             R_FIRE
                         } else {
                             R_OK
@@ -800,11 +1004,18 @@ impl Sim {
                 let shock = ramp(u, 1.7, 1.98) * rs;
                 if u >= 1.7 {
                     if d < 7.0 {
-                        return R_GONE;
+                        return (R_GONE, -1.0);
                     }
                     if d <= shock {
                         t0 = 1.7 + (d / rs) * 0.3;
-                        base = if d < 0.4 * rs { R_RUBBLE } else if hs < 0.9 { R_FIRE } else { R_OK };
+                        base = if d < 0.4 * rs {
+                            R_RUBBLE
+                        } else if let Some(&rk) = st.fire_rank.get(&(l.x, l.y)) {
+                            t0 = 1.75 + 0.2 * rk;
+                            R_FIRE
+                        } else {
+                            R_OK
+                        };
                     }
                 }
             }
@@ -824,7 +1035,7 @@ impl Sim {
                                 if th <= frac {
                                     let on = tx >= l.x && tx < l.x + l.w && ty >= l.y && ty < l.y + l.h;
                                     if on {
-                                        return R_GONE;
+                                        return (R_GONE, -1.0);
                                     }
                                     near = true;
                                     break 'o;
@@ -861,7 +1072,7 @@ impl Sim {
                             base = R_RUBBLE;
                             t0 = 1.2;
                         } else {
-                            return R_GONE;
+                            return (R_GONE, -1.0);
                         }
                     }
                 }
@@ -958,14 +1169,61 @@ impl Sim {
                     base = R_ABANDONED;
                 }
             }
+            Ending::Nuke => {
+                // B246: by distance, as the shockwave reaches each lot: heaps
+                // near ground zero, stripped frames (some burning) next, every
+                // window blown in beyond that, and past the reach of the damage
+                // the town only goes dark.
+                let rmax = st.aux[2].max(10.0);
+                let spec = st.kind.timing().spec as f32;
+                if u >= 1.0 {
+                    let secs = (u - 1.0) * spec;
+                    if d <= map::endgeo::nuke_ring(secs, rmax) {
+                        let hit = 1.0 + map::endgeo::nuke_ring_secs(d, rmax).unwrap_or(0.0) / spec;
+                        let f = d / rad;
+                        t0 = hit;
+                        // A ragged edge between the stages, not a ruled circle.
+                        let f = f + (hs2 - 0.5) * 0.12;
+                        base = if f < NUKE_RUBBLE {
+                            R_RUBBLE
+                        } else if let Some(&rk) = st.fire_rank.get(&(l.x, l.y)) {
+                            // They catch one after another, into the aftermath.
+                            t0 = hit + 0.05 + 0.9 * rk;
+                            R_FIRE
+                        } else if f < NUKE_STRIP {
+                            R_BLAST_STRIP
+                        } else if f < NUKE_GLASS {
+                            R_BLAST_GLASS
+                        } else {
+                            R_OK
+                        };
+                    }
+                }
+            }
         }
         let mut code = base;
-        // Fires burn down.
-        if code == R_FIRE && u > t0 + 0.9 + hs * 0.9 && u >= 2.0 {
-            code = R_RUBBLE;
+        let mut burn = -1.0f32;
+        // Fires burn down: first flames in the windows, the roof catches and
+        // falls in (the bitten, charred shell), the flames die back, and the
+        // shell slumps to rubble.
+        if code == R_FIRE && u < t0 {
+            // Not yet: the fire has not reached this one.
+            code = if st.kind == Ending::Nuke { R_BLAST_STRIP } else { R_OK };
+        } else if code == R_FIRE {
+            let dur = FIRE_LENGTH + hs * FIRE_LENGTH;
+            if u > t0 + dur && u >= 2.0 {
+                code = R_RUBBLE;
+            } else {
+                burn = ((u - t0) / dur).clamp(0.0, 1.0);
+                if burn < FIRE_COLLAPSE {
+                    // The roof is still on: the building stands, and burns.
+                    // (After a blast it stands with its windows blown in.)
+                    code = if st.kind == Ending::Nuke { R_BLAST_GLASS } else { R_OK };
+                }
+            }
         }
         // Whatever is left empty goes dark once the people have gone.
-        if code == R_OK && u > 2.0 + 0.6 * hs && st.kind != Ending::Sunset {
+        if code == R_OK && burn < 0.0 && u > 2.0 + 0.6 * hs && st.kind != Ending::Sunset {
             code = R_DARK;
         }
         // Everything weathers in the morph, before the front takes it.
@@ -973,12 +1231,20 @@ impl Sim {
             code = R_OVERGROWN;
         }
         if ph >= Phase::Morph && self.map.morphed(l.x, l.y) {
-            return R_GONE;
+            return (R_GONE, -1.0);
+        }
+        if park && st.kind == Ending::Nuke && base != R_OK && code != R_OVERGROWN && code != R_GONE {
+            // B246: a park's trees are scorched by the blast, and torn near
+            // ground zero; a park does not burn down to a heap.
+            return (if base == R_RUBBLE { R_BLAST_STRIP } else { R_BLAST_GLASS }, -1.0);
         }
         if park && code != R_OVERGROWN && code != R_GONE {
-            return R_OK;
+            return (R_OK, -1.0);
         }
-        code
+        if code == R_OVERGROWN || code == R_GONE {
+            burn = -1.0;
+        }
+        (code, burn)
     }
 
     // -----------------------------------------------------------------------
@@ -1000,7 +1266,12 @@ impl Sim {
             Ending::Decline => (0.55, 0.85),
             Ending::Smog => (0.5, 0.85),
             Ending::Sunset => (0.1, 0.5),
+            Ending::Nuke => (0.6, 1.0),
         };
+        if self.ending.kind == Ending::Nuke && ph >= Phase::Spectacle {
+            // B246: whoever had not left is simply gone in the flash.
+            return 1.0;
+        }
         match ph {
             Phase::Living => 0.0,
             Phase::Warning => ramp(p, 0.3, 1.0) * w_end,
@@ -1028,11 +1299,17 @@ impl Sim {
         }
         if changed {
             self.people.recount();
+            // B247: who drives is derived from the roster; a load rebuilds it,
+            // so rebuild it here too, or a save made before the hourly sync
+            // reloads into a world whose fares (and hash) differ.
+            let (_, jobs) = self.people_slots();
+            self.set_car_mode(&jobs);
         }
     }
 
     pub(crate) fn thin_the_streets(&mut self, ph: Phase) {
-        if ph >= Phase::Aftermath {
+        // B246: nothing drives after the flash (the renderer lays the wrecks).
+        if ph >= Phase::Aftermath || (self.ending.kind == Ending::Nuke && ph >= Phase::Spectacle) {
             self.traffic.vehicles.clear();
             // Buses are transit movers since B58, not a traffic list.
             self.rail.movers.retain(|m| {
@@ -1048,7 +1325,7 @@ impl Sim {
     /// who has been converted. Posed over the normal day's figures.
     pub(crate) fn ending_adjust_figures(&self, out: &mut Vec<crate::people::Figure>) {
         use crate::people::Pose;
-        let t = self.smooth_time();
+        let t = self.smooth_ending_time();
         let (ph, p) = self.locate(t);
         if ph == Phase::Living || ph >= Phase::Morph || !self.ending.site_set {
             return;
@@ -1058,6 +1335,12 @@ impl Sim {
         let (sx, sy) = st.site;
         let seed = self.seed;
         let kind = st.kind;
+        // B246: after the flash there is nobody in the streets. Never a body:
+        // they left during the warning, or they are simply gone.
+        if kind == Ending::Nuke && ph >= Phase::Spectacle {
+            out.clear();
+            return;
+        }
         let facing = |x: f32, y: f32, tx: f32, ty: f32| -> u8 {
             let (dx, dy) = (tx - x, ty - y);
             if dx.abs() > dy.abs() {

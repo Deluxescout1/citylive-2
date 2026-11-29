@@ -7,7 +7,7 @@
 //! nothing is simulated that could never be seen.
 
 use crate::MAX_LEVEL;
-use crate::iso_consts::{HALF_H, HALF_W, HEIGHT_UNIT};
+use crate::iso_consts::{half_h, half_w, height_unit};
 
 /// The tile rectangle that fills a framebuffer, plus the screen position of
 /// tile `(0, 0)`'s top corner (the camera origin).
@@ -42,16 +42,16 @@ impl Viewport {
 /// bottom of the screen would need tiles beyond the world's far corner.
 pub fn world_for_viewport(fb_w: i32, fb_h: i32) -> Viewport {
     let w = fb_w.max(16);
-    let h = (fb_h.max(16)) + MAX_LEVEL as i32 * HEIGHT_UNIT;
+    let h = (fb_h.max(16)) + MAX_LEVEL as i32 * height_unit();
     let ox = w / 2;
     let oy = -(w / 4);
 
     // The framebuffer rect in tile space, as an affine map of its corners.
     let inv_x = |sx: f32, sy: f32| {
-        (sx - ox as f32) / (2.0 * HALF_W as f32) + (sy - oy as f32) / (2.0 * HALF_H as f32)
+        (sx - ox as f32) / (2.0 * half_w() as f32) + (sy - oy as f32) / (2.0 * half_h() as f32)
     };
     let inv_y = |sx: f32, sy: f32| {
-        (sy - oy as f32) / (2.0 * HALF_H as f32) - (sx - ox as f32) / (2.0 * HALF_W as f32)
+        (sy - oy as f32) / (2.0 * half_h() as f32) - (sx - ox as f32) / (2.0 * half_w() as f32)
     };
 
     let corners = [
@@ -89,7 +89,7 @@ pub fn world_for_viewport(fb_w: i32, fb_h: i32) -> Viewport {
     // Re-base the world's tile (0,0) onto the bbox corner, keeping the same
     // screen placement.
     Viewport {
-        origin: (ox + (tx0 - ty0) * HALF_W, oy + (tx0 + ty0) * HALF_H),
+        origin: (ox + (tx0 - ty0) * half_w(), oy + (tx0 + ty0) * half_h()),
         w: tw,
         h: th,
     }
@@ -101,8 +101,8 @@ pub fn screen_to_tile(vp: &Viewport, sx: f32, sy: f32) -> (f32, f32) {
     let dx = sx - vp.origin.0 as f32;
     let dy = sy - vp.origin.1 as f32;
     (
-        dx / (2.0 * HALF_W as f32) + dy / (2.0 * HALF_H as f32),
-        dy / (2.0 * HALF_H as f32) - dx / (2.0 * HALF_W as f32),
+        dx / (2.0 * half_w() as f32) + dy / (2.0 * half_h() as f32),
+        dy / (2.0 * half_h() as f32) - dx / (2.0 * half_w() as f32),
     )
 }
 
@@ -112,7 +112,13 @@ pub fn pick_scale(out_w: i32, out_h: i32) -> (u32, i32, i32) {
     // D61: the art is 64-px tiles drawn at 1× on a 1440-row monitor, so
     // `s = max(1, round(H / 1440))` — 1440p and 1080p → 1×, 2160p → 2×.
     let s = ((out_h as f32 / 1440.0).round() as i32).max(1) as u32;
-    (s, out_w / s as i32, out_h / s as i32)
+    // D174: in the 90 % product view the framebuffer is 10/9 of the screen.
+    let z = crate::iso_consts::view_zoom();
+    (
+        s,
+        crate::iso_consts::screen_to_fb_z(out_w, s, z),
+        crate::iso_consts::screen_to_fb_z(out_h, s, z),
+    )
 }
 
 #[cfg(test)]
@@ -125,12 +131,12 @@ mod tests {
     fn coverage(fb_w: i32, fb_h: i32) {
         let vp = world_for_viewport(fb_w, fb_h);
         let inv_x = |sx: f32, sy: f32| {
-            (sx - vp.origin.0 as f32) / (2.0 * HALF_W as f32)
-                + (sy - vp.origin.1 as f32) / (2.0 * HALF_H as f32)
+            (sx - vp.origin.0 as f32) / (2.0 * half_w() as f32)
+                + (sy - vp.origin.1 as f32) / (2.0 * half_h() as f32)
         };
         let inv_y = |sx: f32, sy: f32| {
-            (sy - vp.origin.1 as f32) / (2.0 * HALF_H as f32)
-                - (sx - vp.origin.0 as f32) / (2.0 * HALF_W as f32)
+            (sy - vp.origin.1 as f32) / (2.0 * half_h() as f32)
+                - (sx - vp.origin.0 as f32) / (2.0 * half_w() as f32)
         };
         for sy in 0..fb_h {
             for sx in 0..fb_w {
@@ -169,8 +175,8 @@ mod tests {
         assert_eq!((s, w, h), (1, 7040, 1440));
         // The visible span in tiles is identical to the 32-px engine's
         // 3520x720 internal framebuffer at 2x (110 x 45 tiles of land).
-        assert_eq!(w / crate::iso_consts::TILE_W, 3520 / 32);
-        assert_eq!(h / crate::iso_consts::TILE_H, 720 / 16);
+        assert_eq!(w / crate::iso_consts::tile_w(), 3520 / 32);
+        assert_eq!(h / crate::iso_consts::tile_h(), 720 / 16);
         // ...and so is the whole tile rectangle the world is generated for:
         // 162x162, measured from the 32-px engine before this change (the lift
         // margin doubles with the tile, so it costs the same in tiles).
@@ -198,8 +204,8 @@ mod tests {
         let vp = world_for_viewport(960, 540);
         for (sx, sy) in [(480.0, 270.0), (0.0, 0.0), (959.0, 539.0)] {
             let (tx, ty) = screen_to_tile(&vp, sx, sy);
-            let bx = vp.origin.0 as f32 + (tx - ty) * HALF_W as f32;
-            let by = vp.origin.1 as f32 + (tx + ty) * HALF_H as f32;
+            let bx = vp.origin.0 as f32 + (tx - ty) * half_w() as f32;
+            let by = vp.origin.1 as f32 + (tx + ty) * half_h() as f32;
             assert!((bx - sx).abs() < 0.01 && (by - sy).abs() < 0.01);
         }
         // The middle of the frame must land inside the world.

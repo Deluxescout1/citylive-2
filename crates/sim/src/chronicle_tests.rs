@@ -52,6 +52,7 @@ fn an_older_save_loads_and_backfills_its_chronicle() {
     }
     bytes.truncate(bytes.len() - block);
     bytes[4..8].copy_from_slice(&15u32.to_le_bytes());
+    crate::save::drop_recipe_block(&mut bytes);
     std::fs::write(&p, &bytes).unwrap();
     let b = Sim::load(&p).expect("a v15 save still loads");
     assert!(!b.chronicle.entries.is_empty(), "the chronicle is rebuilt from the feed");
@@ -190,4 +191,190 @@ fn the_chronicle_counts_days_like_the_tray() {
         "the ending list should say day {}: {md}",
         day_number(last.time)
     );
+}
+
+// --- D117: the reader counts people, the sim counts residents ---------------
+
+/// One resident stands for a hundred people, in one place.
+#[test]
+fn display_population_is_a_hundred_people_per_resident() {
+    assert_eq!(crate::PEOPLE_PER_RESIDENT, 100);
+    assert_eq!(crate::display_population(0), 0);
+    assert_eq!(crate::display_population(1), 100);
+    assert_eq!(crate::display_population(50), 5_000);
+    assert_eq!(crate::display_population(4_700), 470_000);
+    assert_eq!(crate::display_population(20_000), 2_000_000);
+}
+
+/// D117: every milestone, said at the display scale, in the chronicle's words.
+#[test]
+fn count_words_says_every_scaled_milestone() {
+    let want: [(u32, &str); 10] = [
+        (50, "five thousand"),
+        (100, "ten thousand"),
+        (250, "twenty-five thousand"),
+        (500, "fifty thousand"),
+        (1000, "a hundred thousand"),
+        (2500, "two hundred and fifty thousand"),
+        (5000, "five hundred thousand"),
+        (10_000, "a million"),
+        (15_000, "one and a half million"),
+        (20_000, "two million"),
+    ];
+    assert_eq!(want.len(), Sim::MILESTONES.len());
+    for (i, &m) in Sim::MILESTONES.iter().enumerate() {
+        assert_eq!(m, want[i].0, "the milestones and the words disagree at {i}");
+        let w = count_words(crate::display_population(m) as i32);
+        assert_eq!(w, want[i].1, "{m} residents should read as {} people", m as u64 * 100);
+        assert!(!w.chars().any(|c| c.is_ascii_digit()), "{w:?} should be words");
+    }
+    // The sim-scale phrasings still read as they did (nothing else moves).
+    assert_eq!(count_words(50), "fifty");
+    assert_eq!(count_words(100), "one hundred");
+    assert_eq!(count_words(250), "two hundred and fifty");
+    assert_eq!(count_words(500), "five hundred");
+    assert_eq!(count_words(1000), "a thousand");
+    assert_eq!(count_words(2500), "twenty-five hundred");
+    assert_eq!(count_words(5000), "five thousand");
+    assert_eq!(count_words(10_000), "ten thousand");
+    assert_eq!(count_words(15_000), "fifteen thousand");
+    assert_eq!(count_words(20_000), "twenty thousand");
+    // Anything between the marks still reads as words, never digits.
+    assert_eq!(count_words(470_000), "four hundred and seventy thousand");
+    assert_eq!(count_words(1_234_567), "one million two hundred and thirty-four thousand five hundred and sixty-seven");
+    assert_eq!(count_words(12_000), "twelve thousand");
+}
+
+/// D117: a rendered chronicle counts people — the census, the chapter
+/// headcounts and the totals — while the named individuals read as before.
+#[test]
+fn a_chronicle_counts_people_not_residents() {
+    let s = world(11, 12.0);
+    let md = s.chronicle_markdown();
+
+    // The ledger's last count: the living roster at the display scale.
+    let alive = s.people.list.iter().filter(|p| p.alive()).count() as u32;
+    let ledger = format!("{} residents at the last count", crate::format_people(crate::display_population(alive)));
+    assert!(md.contains(&ledger), "the ledger should say {ledger}:\n{md}");
+
+    // Every census line in the history speaks in scaled words.
+    let mut censuses = 0;
+    for e in s.chronicle.entries.iter().filter(|e| e.topic == Topic::Population) {
+        let w = count_words(crate::display_population(e.n.max(0) as u32) as i32);
+        assert!(md.contains(&w), "{w} missing for the {} mark:\n{md}", e.n);
+        censuses += 1;
+    }
+    assert!(censuses > 0, "a 12-day world has crossed at least the first mark");
+
+    // The chapter headcounts (the era intros' "(N people)") are scaled too.
+    let mut intros = 0;
+    let mut rest = md.as_str();
+    while let Some(i) = rest.find(" (") {
+        let tail = &rest[i + 2..];
+        let Some(j) = tail.find(" people)") else { break };
+        let n: u64 = tail[..j].replace(',', "").parse().expect("an era intro's headcount is a number");
+        assert_eq!(
+            n % crate::PEOPLE_PER_RESIDENT as u64,
+            0,
+            "an unscaled era headcount: {n}"
+        );
+        intros += 1;
+        rest = &tail[j..];
+    }
+    assert!(intros > 0, "the chronicle has no era headcount to check:\n{md}");
+
+    // The totals in the people section add up at the same scale.
+    let list = &s.people.list;
+    let born = list.iter().filter(|p| p.born >= 0).count() as u32;
+    let dead = list.iter().filter(|p| p.life == crate::people::Life::Dead).count() as u32;
+    let away = list.iter().filter(|p| p.life == crate::people::Life::Away).count() as u32;
+    let totals = format!(
+        "In all, {} people called {} home; {} were born here, {} were laid to rest and {} moved away.",
+        crate::format_people(crate::display_population(list.len() as u32)),
+        s.city_name,
+        crate::format_people(crate::display_population(born)),
+        crate::format_people(crate::display_population(dead)),
+        crate::format_people(crate::display_population(away))
+    );
+    assert!(md.contains(&totals), "the people section should say {totals}:\n{md}");
+
+    // A named life is not a statistic: the oldest resident keeps their own age.
+    if let Some(p) = list
+        .iter()
+        .filter(|p| p.alive())
+        .max_by_key(|p| (p.age, std::cmp::Reverse(p.born)))
+    {
+        let line = format!("The oldest resident is {}, aged {}.", p.name(), p.age);
+        assert!(md.contains(&line), "the oldest resident should read unchanged: {line}");
+    }
+}
+
+/// D117: counts read with thousands separators; a named family is not scaled.
+#[test]
+fn people_counts_have_separators_and_families_stay_people() {
+    assert_eq!(crate::format_people(0), "0");
+    assert_eq!(crate::format_people(999), "999");
+    assert_eq!(crate::format_people(78_400), "78,400");
+    assert_eq!(crate::format_people(2_000_000), "2,000,000");
+    let md = world(11, 12.0).chronicle_markdown();
+    if let Some(i) = md.find("The founding generation counted ") {
+        let rest = &md[i..];
+        assert!(!rest[..rest.find(" of the ").unwrap()].contains("thousand"), "a family of thousands: {rest}");
+    }
+}
+
+/// D117: the tray's headcount is people, on the same ×100 census and with the
+/// same wording as the stats page's header ("N people · city"), so the tray and
+/// T21 can never disagree (B147 round 2).
+#[test]
+fn the_tray_shows_people_not_residents() {
+    let s = world(11, 10.0);
+    let st = s.tray_status("", false);
+    let want = format!("{} people · ", crate::format_people(crate::display_population(s.population())));
+    assert!(st.line.starts_with(&want), "{:?} should start with {want:?}", st.line);
+    // The tally itself is the sim's, scaled once: what the stats page (B128,
+    // T21) prints for the same census.
+    assert_eq!(crate::display_population(s.population()), s.population() as u64 * 100);
+}
+
+/// B207 r3: the winter play and a strike on the tallest roof make the feed,
+/// each told once (a snowfall, three hours), naming the street.
+#[test]
+fn snowmen_sledging_and_a_tower_strike_are_told_once() {
+    let mut s = Sim::new(11, Pace::Month, 71, 71);
+    s.run_to(2.0 * 86400.0);
+    let weather = |s: &Sim| s.chronicle.entries.iter().filter(|e| matches!(e.topic, Topic::Weather)).count();
+    let before = weather(&s);
+    s.set_snow_depth(14.0);
+    s.note_snow_play(5, Some((30, 30)), Some((20, 25)));
+    assert_eq!(weather(&s), before + 2, "snowmen and sledging are two lines");
+    s.note_snow_play(6, Some((31, 30)), Some((20, 25)));
+    assert_eq!(weather(&s), before + 2, "told once a snowfall");
+    // The snow goes, the next snowfall is told again.
+    s.set_snow_depth(0.0);
+    s.note_snow_play(0, None, None);
+    s.set_snow_depth(9.0);
+    s.note_snow_play(3, Some((30, 30)), None);
+    assert_eq!(weather(&s), before + 3);
+    let last = &s.chronicle.entries.last().unwrap().text;
+    assert!(last.contains("snowm"), "{last}");
+    // One snowman is no story.
+    s.set_snow_depth(0.0);
+    s.note_snow_play(0, None, None);
+    s.set_snow_depth(9.0);
+    s.note_snow_play(1, Some((30, 30)), None);
+    assert_eq!(weather(&s), before + 3);
+    // The tower strike: once in three hours.
+    s.note_lightning_strike((35, 35));
+    s.note_lightning_strike((35, 35));
+    assert_eq!(weather(&s), before + 4);
+    let last = &s.chronicle.entries.last().unwrap().text;
+    assert!(last.contains("tower") && !last.contains("{street}"), "{last}");
+    let n = weather(&s);
+    let t = s.time;
+    s.run_to(t + 4.0 * 3600.0);
+    // (Running on may add the sim's own weather lines.)
+    let n2 = weather(&s);
+    s.note_lightning_strike((35, 35));
+    assert_eq!(weather(&s), n2 + 1, "a later storm is told again (was {n})");
 }

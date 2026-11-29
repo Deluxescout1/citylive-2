@@ -19,6 +19,11 @@
 
 use crate::model::Date;
 
+/// B207 r2: days the early bloomers (magnolia, plum, almond) lead the cherry.
+pub const EARLY_DAYS: f32 = 7.0;
+/// B207 r2: days the apple trails the cherry.
+pub const LATE_DAYS: f32 = 10.0;
+
 /// Everything the renderer reads about the season in one struct.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeasonLook {
@@ -49,6 +54,15 @@ pub struct SeasonLook {
     /// spring/summer green. `[light, mid, dark]` each.
     pub green: [[u8; 3]; 3],
     pub turn: [[u8; 3]; 3],
+    /// B207: the same quantities for species that run ahead of or behind the
+    /// cherry. Magnolia and plum flower ~12 days early, apple ~12 days late,
+    /// oak and beech turn and drop ~14 days after the maples and birches.
+    pub blossom_early: f32,
+    pub blossom_late: f32,
+    pub autumn_late: f32,
+    pub bareness_late: f32,
+    /// B207: fallen blossom on paths and water, 0..1.
+    pub petals: f32,
 }
 
 impl Default for SeasonLook {
@@ -143,7 +157,43 @@ impl SeasonLook {
             light_warmth,
             green: [[0x5a, 0xb4, 0x46], [0x3f, 0x94, 0x3c], [0x27, 0x69, 0x30]],
             turn: [[0xd8, 0xb0, 0x3a], [0xc8, 0x6e, 0x2c], [0x9a, 0x3a, 0x2c]],
+            blossom_early: blossom,
+            blossom_late: blossom,
+            autumn_late: autumn,
+            bareness_late: bareness,
+            petals: 0.0,
         }
+    }
+
+    /// B207: the season at a *place*, from climate normals (see
+    /// [`crate::phenology`]): blossom, leaf, colour and litter follow the
+    /// location's own dates (Tokyo's cherries open in late March, Buffalo's in
+    /// May, Sydney's in September, Singapore has no season). `anomaly_c` is the
+    /// recent temperature minus the normal (0 when offline).
+    pub fn at_place(date: &Date, lat: f64, lon: f64, anomaly_c: f32) -> Self {
+        let mut s = Self::at(date, lat);
+        let ph = crate::phenology::Phenology::with_anomaly(lat, lon, anomaly_c.clamp(-6.0, 6.0));
+        let doy = crate::phenology::doy_of(date);
+        let st = ph.state(doy);
+        s.bareness = st.bareness;
+        s.autumn = st.autumn;
+        s.blossom = st.blossom;
+        s.fresh = st.fresh;
+        s.litter = st.litter;
+        s.petals = st.petals;
+        // B207 r2: magnolia, plum and almond open about a week ahead of the
+        // cherry (RHS / Nature's Calendar order), apple about ten days behind.
+        // The offsets stay inside the flowering window: at 12 days (stage 1)
+        // the early trees had already gone over on the cherry's peak day.
+        s.blossom_early = ph.state(doy + EARLY_DAYS).blossom;
+        s.blossom_late = ph.state(doy - LATE_DAYS).blossom;
+        let late = ph.state(doy - 14.0);
+        s.autumn_late = late.autumn;
+        s.bareness_late = late.bareness;
+        if !ph.seasonal {
+            s.grass_dry = 0.0;
+        }
+        s
     }
 
     /// The turn for one tree: each tree is offset in the season by its own hash,
@@ -169,7 +219,7 @@ fn year_phase(date: &Date, lat: f64) -> f32 {
 }
 
 /// Smoothstep on 0..1 (clamped).
-fn smooth01(x: f32) -> f32 {
+pub(crate) fn smooth01(x: f32) -> f32 {
     let t = x.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

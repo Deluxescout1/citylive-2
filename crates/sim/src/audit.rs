@@ -338,6 +338,7 @@ pub fn audit_with(sim: &Sim, occ: &Occupancy, r: &mut Report) {
     building_vs_building(sim, r);
     for (i, l) in sim.lots.iter().enumerate() {
         lot_against_ground(map, l, i as u16, r);
+        lot_against_rail(sim, l, i as u16, r);
     }
 
     // --- what is planted or lying about ---------------------------------
@@ -388,6 +389,22 @@ fn building_vs_building(sim: &Sim, r: &mut Report) {
                     y0,
                     (Some(i as u16), Some(j as u16)),
                 );
+            }
+        }
+    }
+}
+
+/// B169: a lot's tiles against the railway's own ground (the line, the second
+/// track, the sidings, the platforms and the forecourt).
+fn lot_against_rail(sim: &Sim, l: &Lot, i: u16, r: &mut Report) {
+    // A plaza or a park is ground, not a building: it may meet the forecourt.
+    if !has_walls(l.kind) {
+        return;
+    }
+    for ty in l.y..l.y + l.h {
+        for tx in l.x..l.x + l.w {
+            if sim.on_track_ground(tx, ty) {
+                r.add(Overlap::BuildingRail, tx, ty, (Some(i), None));
             }
         }
     }

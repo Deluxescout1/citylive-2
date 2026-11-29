@@ -11,17 +11,21 @@
 //! eaves, because at 1× a flat box reads as a dark slab.
 
 use crate::framebuffer::Framebuffer;
-use crate::iso::{Camera, HEIGHT_UNIT, Pt};
+use crate::iso::{Camera, height_unit, Pt};
 use crate::palette::{self, Color, pal};
 use crate::tex;
 
+mod bigpark;
 mod places;
 mod site;
 
 pub use places::casters as place_casters;
 
 /// Art detail multiplier (2 at 64-px tiles).
-const D: i32 = map::iso_consts::DETAIL;
+#[inline]
+fn dd() -> i32 {
+    map::iso_consts::detail()
+}
 
 /// B62: where the square's clock tower stands, in tiles: the far (back) corner.
 pub fn clock_tower_spot(x0: f32, y0: f32, w: f32, h: f32) -> (f32, f32) {
@@ -51,6 +55,8 @@ pub enum LandmarkKind {
     /// B52: the civic centre's other buildings.
     Courthouse,
     PoliceStation,
+    /// B123: the village's volunteer fire shed.
+    FireShed,
     PostOffice,
 }
 
@@ -93,6 +99,10 @@ pub enum ObjKind {
     CarWash,
     Dealership,
     Motel,
+    /// B243: a themed world's set piece (a keep, a windmill, a hologram
+    /// pylon): always a kit sprite built by `buildkit::KitCache::set_pieces`,
+    /// never a sim lot. Nothing visits, lights or hosts it.
+    SetPiece,
 }
 
 impl ObjKind {
@@ -233,12 +243,34 @@ pub struct CityObj {
     pub kit: u16,
     /// B78: the years on this building, and what the street did to it.
     pub wear: Wear,
+    /// B173: packed `map::driveways::DrivewaySpec` (0 = none).
+    pub driveway: u8,
+    /// B230: packed `map::arch::LotArch` (the style set, parent city and
+    /// build era; 0 = the pre-B230 legacy look).
+    pub arch: u16,
 }
 
 /// How far the walls are inset from the lot edge, in tiles (setback + yard).
 const INSET: f32 = 0.13;
 
 impl CityObj {
+    /// B195/D177: the rooftop venue this building's roof carries (the shared
+    /// rule in `map::rooftop`, from what the lot is), or `None`. Only a
+    /// finished block, office or tower has one.
+    pub fn roof_venue(&self) -> Option<map::rooftop::Venue> {
+        use map::rooftop::Class;
+        if self.stage != Stage::Finished {
+            return None;
+        }
+        let class = match self.kind {
+            ObjKind::Apartment => Class::Apartment,
+            ObjKind::Office => Class::Office,
+            ObjKind::Tower => Class::Tower,
+            _ => return None,
+        };
+        map::rooftop::venue(class, self.storeys, self.style, self.seed, self.w, self.h)
+    }
+
     /// B76 r3: how warm this roof runs from inside (0..1) — a factory, a tower
     /// with a plant room, or one house block in ten. A warm roof thaws first, so
     /// its load is thinner and wet paving shows through.
@@ -274,6 +306,7 @@ impl CityObj {
             && self.front == other.front
             && self.kit == other.kit
             && self.wear == other.wear
+            && self.driveway == other.driveway
     }
 
     /// The built footprint inside the lot (the rest is yard).
@@ -289,6 +322,16 @@ impl CityObj {
 
     /// Wall height in pixels. Cottages stay low so the roof dominates.
     pub fn wall_height(&self) -> i32 {
+        // D108: the engine's own building art grows with the tile.
+        if self.kind.is_massing() && map::iso_consts::real() && !map::iso_consts::zoom() {
+            // B157: on the 64 px tile a frame rises to the height the finished tower will have.
+            let rank = ((self.storeys as f32 - 10.0) / 24.0).clamp(0.0, 1.0);
+            return ((7.0 + rank * 10.0) * 30.0) as i32;
+        }
+        self.wall_height_1x() * map::iso_consts::art_v()
+    }
+
+    fn wall_height_1x(&self) -> i32 {
         if self.kind.is_massing() {
             // A tower needs height that reads against its footprint (B26b).
             // B32: heights double with the tile (a storey was 4 px on 32-px
@@ -363,7 +406,7 @@ impl CityObj {
         if !self.active() {
             return;
         }
-        let base = self.level as i32 * HEIGHT_UNIT;
+        let base = self.level as i32 * height_unit();
         let (x0, y0, x1, y1) = (self.x as f32, self.y as f32, (self.x + self.w) as f32, (self.y + self.h) as f32);
         let n = 2 + (self.seed % 2) as i32;
         // Workers walk a short loop along the frontage; the phase comes from
@@ -426,7 +469,7 @@ impl CityObj {
         look: &'static crate::biome::Ground,
     ) {
         // The hour is what decides which windows are lit (B58b item 7).
-        let base = self.level as i32 * HEIGHT_UNIT;
+        let base = self.level as i32 * height_unit();
         let p = |x: f32, y: f32, z: i32| cam.project(x, y, base + z);
         let (bx0, by0, bx1, by1) = self.footprint();
         let (lx0, ly0, lx1, ly1) = (
@@ -482,11 +525,14 @@ impl CityObj {
                 p(lx1, ly1, 0),
                 p(lx0, ly1, 0),
             ];
-            // B76: a winter lawn is dormant like the fields round it.
+            // B76: a winter lawn is dormant like the fields round it, and snow covers it.
             let mut grass_c = palette::shade(look.grass[3], 0.94);
             if season.grass_dry > 0.02 {
                 let dry = palette::rgb(0x9c, 0x8c, 0x58);
                 grass_c = palette::mix(grass_c, dry, (0.85 * season.grass_dry).min(0.9));
+            }
+            if snow > 0.02 {
+                grass_c = palette::mix(grass_c, palette::rgb(0xec, 0xf3, 0xfa), (0.90 * snow).clamp(0.0, 0.94));
             }
             fb.fill_poly(&yard, grass_c);
             // Path from the door to the street.
@@ -509,26 +555,6 @@ impl CityObj {
         fb.set_depth_key(crate::actors::static_key(fb.slice_diag_or(self.diagonal()), true));
         // B38: night light on the civic spaces and the houses.
         match self.kind {
-            ObjKind::Landmark(LandmarkKind::Plaza) | ObjKind::Park => {
-                let n = if matches!(self.kind, ObjKind::Park) { 2 } else { 4 };
-                for i in 0..n {
-                    let t = (i as f32 + 0.5) / n as f32;
-                    let (lx, ly) = if n == 4 {
-                        let (fx, fy) = [(0.22f32, 0.22f32), (0.78, 0.22), (0.22, 0.78), (0.78, 0.78)][i];
-                        (fx, fy)
-                    } else {
-                        (0.5, t)
-                    };
-                    crate::holiday::park_lamp(
-                        fb,
-                        cam,
-                        self.x as f32 + self.w as f32 * lx,
-                        self.y as f32 + self.h as f32 * ly,
-                        self.level,
-                        glow,
-                    );
-                }
-            }
             ObjKind::House | ObjKind::Townhouse | ObjKind::Store | ObjKind::Shop => {
                 crate::holiday::porch_light(
                     fb, cam, self.x, self.y, self.w, self.h, self.level, self.front, glow, self.seed,
@@ -544,6 +570,10 @@ impl CityObj {
                 || car_place_kind(self.kind).is_some();
             if open || self.stage == Stage::Finished {
                 self.massing(fb, &p, (bx0, by0, bx1, by1), glow, hour, snow, season, look);
+                if open {
+                    fb.set_depth_key(crate::actors::static_key(fb.slice_diag_or(self.diagonal()), true));
+                    self.park_lamps(fb, cam, glow);
+                }
                 return;
             }
             if self.stage == Stage::Roofed {
@@ -735,9 +765,11 @@ impl CityObj {
         _rect: (f32, f32, f32, f32),
         glow: f32,
         hour: f32,
+        snow: f32,
+        season: &crate::terrain::SeasonLook,
         look: &'static crate::biome::Ground,
     ) {
-        places::draw(self, fb, p, glow, hour, look);
+        places::draw(self, fb, p, glow, hour, snow, season, look);
     }
 
     /// B26 placeholder massing: a clear box, a flat cap and a window row per
@@ -797,15 +829,15 @@ impl CityObj {
         }
         // B59: car culture places (a car park, a forecourt, a drive-through…).
         if car_place_kind(self.kind).is_some() {
-            self.draw_place(fb, p, (x0, y0, x1, y1), glow, hour, look);
+            self.draw_place(fb, p, (x0, y0, x1, y1), glow, hour, snow, season, look);
             return;
         }
         if matches!(self.kind, ObjKind::Cemetery) {
-            self.draw_cemetery(fb, p, (x0, y0, x1, y1), look);
+            self.draw_cemetery(fb, p, (x0, y0, x1, y1), snow, look);
             return;
         }
         if let ObjKind::Landmark(LandmarkKind::Plaza) = self.kind {
-            self.draw_plaza(fb, p, (x0, y0, x1, y1), look);
+            self.draw_plaza(fb, p, (x0, y0, x1, y1), snow, season, look);
             return;
         }
         // B62: the zoo and the castle are engine art (the kit has neither).
@@ -1055,16 +1087,31 @@ impl CityObj {
     /// The civic square (B35/D55): a paved plaza with a central fountain, a ring
     /// of formal trees, benches and a bandstand corner — the thing the
     /// boulevards lead to.
+    /// B298 r3: a park's or a square's flat ground (lawn, paving, paths, a
+    /// pond, a fountain's water) is ground, not a built solid, under a look
+    /// whose wall rules differ from the ground's, so it takes the ground's
+    /// night grade (no pale squares at night). Returns the tag to put back.
+    fn lay_ground(fb: &mut Framebuffer) -> u8 {
+        let s = fb.solid;
+        if crate::look::params().walls_only() {
+            fb.solid = 0;
+        }
+        s
+    }
+
     fn draw_plaza(
         &self,
         fb: &mut Framebuffer,
         p: &impl Fn(f32, f32, i32) -> (f32, f32),
         (x0, y0, x1, y1): (f32, f32, f32, f32),
+        snow: f32,
+        season: &crate::terrain::SeasonLook,
         look: &'static crate::biome::Ground,
     ) {
         let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         let (w, h) = (x1 - x0, y1 - y0);
         // Paving: pale slabs over the whole plot, with a darker kerb ring.
+        let solid = Self::lay_ground(fb);
         let pad = [p(x0, y0, 0), p(x1, y0, 0), p(x1, y1, 0), p(x0, y1, 0)];
         tex::fill_poly_px(fb, &pad, |px, py, u, v| {
             // Slabs 8 px square, jointed, with a per-slab tint.
@@ -1096,6 +1143,7 @@ impl CityObj {
         }
         fb.fill_poly(&basin, look.wall_stone[1]);
         fb.fill_poly(&water, look.water[1]);
+        fb.solid = solid;
         let q = p(cx, cy, 0);
         fb.line((q.0, q.1 - 1.0), (q.0, q.1 - 5.0), palette::mix(look.water[0], look.rapids, 0.5));
         fb.put(q.0 as i32, q.1 as i32 - 6, look.rapids);
@@ -1116,7 +1164,7 @@ impl CityObj {
             (0.12, 0.5),
             (0.88, 0.5),
         ] {
-            self.park_tree_big(fb, p, x0 + w * fx, y0 + h * fy, ((fx * 10.0) as u8) % 4 + 1, look);
+            self.park_tree_big(fb, p, x0 + w * fx, y0 + h * fy, ((fx * 10.0) as u8) % 4 + 1, season, snow, look);
         }
         // Benches along the two near sides.
         let bench = palette::shade(look.trunk, 0.8);
@@ -1125,6 +1173,55 @@ impl CityObj {
             fb.fill_rect(b.0 as i32, b.1 as i32, 5, 1, bench);
             let b2 = p(x1 - 0.18, y0 + h * f, 0);
             fb.fill_rect(b2.0 as i32, b2.1 as i32, 1, 3, bench);
+        }
+    }
+
+    /// B38 / B252 stage C: a park's and a plaza's lamps. Drawn after the
+    /// park's own ground (the lawn used to paint over them, so a park was a
+    /// dark block at night).
+    fn park_lamps(&self, fb: &mut Framebuffer, cam: &Camera, glow: f32) {
+        match self.kind {
+            ObjKind::Park if map::parks::park_size(self.w, self.h) != map::parks::ParkSize::Pocket => {
+                // B252: lamps along the loop walk, about every 15 m.
+                let lay = map::parks::park_layout(self.w, self.h, map::ParkKind::of_style(self.style));
+                let inset = lay.loop_inset.unwrap_or(1.0) + map::parks::PATH_W * 0.5 + 0.15;
+                let (w, h) = (lay.w, lay.h);
+                let ring = [(inset, inset), (w - inset, inset), (w - inset, h - inset), (inset, h - inset)];
+                for s in 0..4 {
+                    let (a, b) = (ring[s], ring[(s + 1) % 4]);
+                    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+                    let n = (len / 4.3).round().max(1.0) as i32;
+                    for i in 0..n {
+                        let t = i as f32 / n as f32;
+                        let (lx, ly) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                        let d = (self.x as f32 + lx).floor() as i32 + (self.y as f32 + ly).floor() as i32;
+                        fb.set_depth_key(crate::actors::static_key(d, true));
+                        crate::holiday::park_lamp_real(fb, cam, self.x as f32 + lx, self.y as f32 + ly, self.level, glow);
+                    }
+                }
+                fb.set_depth_key(crate::actors::static_key(fb.slice_diag_or(self.diagonal()), true));
+            }
+            ObjKind::Landmark(LandmarkKind::Plaza) | ObjKind::Park => {
+                let n = if matches!(self.kind, ObjKind::Park) { 2 } else { 4 };
+                for i in 0..n {
+                    let t = (i as f32 + 0.5) / n as f32;
+                    let (lx, ly) = if n == 4 {
+                        let (fx, fy) = [(0.22f32, 0.22f32), (0.78, 0.22), (0.22, 0.78), (0.78, 0.78)][i];
+                        (fx, fy)
+                    } else {
+                        (0.5, t)
+                    };
+                    crate::holiday::park_lamp(
+                        fb,
+                        cam,
+                        self.x as f32 + self.w as f32 * lx,
+                        self.y as f32 + self.h as f32 * ly,
+                        self.level,
+                        glow,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1145,7 +1242,16 @@ impl CityObj {
         season: &crate::terrain::SeasonLook,
         look: &'static crate::biome::Ground,
     ) {
+        // B252 stage B: a neighbourhood or central park is drawn from the
+        // shared real-size layout.
+        if map::parks::park_size(self.w, self.h) != map::parks::ParkSize::Pocket {
+            self.draw_big_park(fb, p, snow, season, look);
+            return;
+        }
         let kind = map::ParkKind::of_style(self.style);
+        // B252 stage B (D205): an old save's 10 m "sports" green has no room for
+        // a pitch; it is drawn as the playground a new one would be.
+        let kind = if kind == map::ParkKind::Sports && self.w.min(self.h) < 4 { map::ParkKind::Playground } else { kind };
         let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         let (w, h) = (x1 - x0, y1 - y0);
         let small = w.min(h) < 4.0;
@@ -1169,6 +1275,7 @@ impl CityObj {
         };
         // Mottled, not a flat slab of colour: a tundra park is snow with its own
         // texture, and a flat white diamond read as a pasted card in review.
+        let solid = Self::lay_ground(fb);
         tex::fill_poly_px(fb, &pad, |px, py, u, v| {
             let n = tex::hash2(px / 2, py / 3, 0x6D);
             if kind == map::ParkKind::Plaza {
@@ -1213,26 +1320,29 @@ impl CityObj {
             p(x0 + i, y1 - i, 0),
         ];
         fb.fill_poly(&rim, palette::shade(base, 1.04));
+        fb.solid = solid;
         // A gravel path: a cross for a small square, a ring walk for a big park.
         let path_c = palette::mix(look.wall_stone[1], look.dirt[5], 0.45);
         // A park path is a 3-px gravel band, not a hairline (B58b: a 1-px line
         // read as a scratch at 1x).
         let path = |fb: &mut Framebuffer, a: (f32, f32), b: (f32, f32)| {
+            let solid = Self::lay_ground(fb);
             fb.line(a, b, path_c);
             fb.line((a.0, a.1 + 1.0), (b.0, b.1 + 1.0), palette::shade(path_c, 0.94));
             fb.line((a.0, a.1 + 2.0), (b.0, b.1 + 2.0), palette::shade(path_c, 1.04));
+            fb.solid = solid;
         };
         let bench = palette::shade(look.trunk, 0.8);
         let tree_ring = |me: &Self, fb: &mut Framebuffer, skip_front: bool| {
             let n = if small { 2 } else { 4 };
             for k in 0..n {
                 let f = (k as f32 + 1.0) / (n as f32 + 1.0);
-                me.park_tree_big(fb, p, x0 + w * f, y0 + 0.40, k as u8 + 1, look);
+                me.park_tree_big(fb, p, x0 + w * f, y0 + 0.40, k as u8 + 1, season, snow, look);
                 if !(skip_front && k + 1 == n) {
-                    me.park_tree_big(fb, p, x0 + 0.40, y0 + h * f, k as u8 + 5, look);
+                    me.park_tree_big(fb, p, x0 + 0.40, y0 + h * f, k as u8 + 5, season, snow, look);
                 }
             }
-            me.park_tree_big(fb, p, x1 - 0.5, y1 - 0.4, 9, look);
+            me.park_tree_big(fb, p, x1 - 0.5, y1 - 0.4, 9, season, snow, look);
         };
         match kind {
             map::ParkKind::Pond => {
@@ -1260,10 +1370,12 @@ impl CityObj {
                     bank_poly.push(p(cx + a.cos() * (r + 0.18) * wob, cy + a.sin() * (r + 0.18) * wob, 0));
                     pond.push(p(cx + a.cos() * r * wob, cy + a.sin() * r * wob, 0));
                 }
+                let solid = Self::lay_ground(fb);
                 fb.fill_poly(&bank_poly, bank);
                 fb.fill_poly(&pond, water);
                 let q = p(cx - r * 0.3, cy - r * 0.25, 0);
                 fb.put(q.0 as i32, q.1 as i32, palette::shade(look.water[0], 1.25));
+                fb.solid = solid;
                 tree_ring(self, fb, false);
             }
             map::ParkKind::Lawn => {
@@ -1271,6 +1383,7 @@ impl CityObj {
                 path(fb, p(x0 + 0.3, cy, 0), p(x1 - 0.3, cy, 0));
                 let q = p(cx, cy, 0);
                 let (qx, qy) = (q.0 as i32, q.1 as i32);
+                let solid = Self::lay_ground(fb);
                 for dy in -2..=1 {
                     for dx in -3..=3 {
                         let a = (dx as f32 / 3.0).powi(2) + ((dy + 1) as f32 / 2.0).powi(2);
@@ -1287,6 +1400,7 @@ impl CityObj {
                         }
                     }
                 }
+                fb.solid = solid;
                 fb.put(qx, qy - 2, palette::shade(look.water[0], 1.4));
                 fb.put(qx, qy - 3, look.wall_stone[1]);
                 tree_ring(self, fb, false);
@@ -1302,8 +1416,10 @@ impl CityObj {
                 let px1 = cx + w * 0.28;
                 let py1 = cy + h * 0.24;
                 let pit = [p(px0, py0, 0), p(px1, py0, 0), p(px1, py1, 0), p(px0, py1, 0)];
+                let solid = Self::lay_ground(fb);
                 fb.fill_poly(&pit, sand);
                 fb.line(p(px0, py0, 0), p(px1, py0, 0), palette::shade(sand, 0.86));
+                fb.solid = solid;
                 // Swings: two posts and a crossbar, two chains and seats.
                 let sx = px0 + (px1 - px0) * 0.28;
                 let sy = py0 + (py1 - py0) * 0.45;
@@ -1355,6 +1471,7 @@ impl CityObj {
                 let c1 = p(ch.2, ch.1, 0);
                 let c2 = p(ch.2, ch.3, 0);
                 let c3 = p(ch.0, ch.3, 0);
+                let solid = Self::lay_ground(fb);
                 fb.line(c0, c1, chalk);
                 fb.line(c1, c2, chalk);
                 fb.line(c2, c3, chalk);
@@ -1369,6 +1486,7 @@ impl CityObj {
                     let q = p(cx + a.cos() * rr, cy + a.sin() * rr, 0);
                     fb.put(q.0 as i32, q.1 as i32, chalk);
                 }
+                fb.solid = solid;
                 // Goals at both ends: two posts and a net line.
                 for (gx, back) in [(ch.0 + 0.05, -1.0f32), (ch.2 - 0.05, 1.0)] {
                     let a = p(gx, cy - h * 0.10, 0);
@@ -1467,11 +1585,15 @@ impl CityObj {
         fb: &mut Framebuffer,
         p: &impl Fn(f32, f32, i32) -> (f32, f32),
         (x0, y0, x1, y1): (f32, f32, f32, f32),
+        snow: f32,
         look: &'static crate::biome::Ground,
     ) {
         let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         let (w, h) = (x1 - x0, y1 - y0);
-        let lawn = palette::shade(palette::mix(look.grass[3], look.grass[5], 0.2), 0.86);
+        let mut lawn = palette::shade(palette::mix(look.grass[3], look.grass[5], 0.2), 0.86);
+        if snow > 0.02 {
+            lawn = palette::mix(lawn, palette::rgb(0xec, 0xf3, 0xfa), (0.90 * snow).clamp(0.0, 0.94));
+        }
         let pad = [p(x0, y0, 0), p(x1, y0, 0), p(x1, y1, 0), p(x0, y1, 0)];
         tex::fill_poly_px(fb, &pad, |px, py, _u, _v| {
             let n = tex::hash2(px / 2, py / 3, 0x6E);
@@ -1587,13 +1709,16 @@ impl CityObj {
 
     /// A park tree: a 2 px trunk and a round two-tone canopy, about 9 px wide
     /// so it reads at 1x next to the terrain's trees.
-    fn park_tree_big(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn park_tree_big(
         &self,
         fb: &mut Framebuffer,
         p: &impl Fn(f32, f32, i32) -> (f32, f32),
         x: f32,
         y: f32,
         v: u8,
+        season: &crate::terrain::SeasonLook,
+        snow: f32,
         look: &'static crate::biome::Ground,
     ) {
         let q = p(x, y, 0);
@@ -1608,14 +1733,14 @@ impl CityObj {
             };
             let done = crate::sway::with_sink(|l| {
                 let scratch = l.scratch(qx, qy);
-                Self::park_tree_body(scratch, qx, qy, v, look);
+                Self::park_tree_body(scratch, qx, qy, v, season, snow, look);
                 l.insert_with(fb, (crate::sway::PARK_KEY + qx, qy), (qx, qy), class, 0.9);
             });
             if done.is_some() {
                 return;
             }
         }
-        Self::park_tree_body(fb, qx, qy, v, look);
+        Self::park_tree_body(fb, qx, qy, v, season, snow, look);
     }
 
     fn park_tree_body(
@@ -1623,6 +1748,8 @@ impl CityObj {
         qx: i32,
         qy: i32,
         v: u8,
+        season: &crate::terrain::SeasonLook,
+        snow: f32,
         look: &'static crate::biome::Ground,
     ) {
         let trunk = 10;
@@ -1646,6 +1773,7 @@ impl CityObj {
             map::Biome::Tundra => {
                 fb.fill_rect(qx, qy - 4, 2, 5, look.trunk);
                 let (l, m, d) = (look.needles[0], look.needles[1], look.needles[2]);
+                let cap = crate::snow::snow_colour();
                 let height = 22;
                 for k in 0..height {
                     let t = k as f32 / height as f32;
@@ -1656,15 +1784,56 @@ impl CityObj {
                     if half > 1 {
                         fb.fill_rect(qx + half / 2, yy, half, 1, d);
                     }
+                    if snow > 0.12 && (k % 5) >= 3 {
+                        for dx in -half..=half {
+                            if tex::hash2(qx + dx, yy, 0x5C1) < 0.30 + 0.55 * snow {
+                                fb.put_blended(qx + dx, yy, cap, (0.55 + 0.35 * snow).min(0.92));
+                            }
+                        }
+                    }
                 }
                 return;
             }
             _ => {}
         }
+        // B207 r2: a temperate park is planted with real species (the town's
+        // flowering cherries and magnolias among oaks, limes and maples), drawn
+        // by the same species code as every other tree, so spring reads in the
+        // parks and winter shows each species' own bare crown.
+        if crate::terrain::park_species_tree(fb, qx, qy, v, season, snow, look) {
+            return;
+        }
+        let jit = ((v as f32 * 0.37).fract()).abs();
+        if season.bare_for(jit) > 0.72 {
+            fb.fill_rect(qx, qy - trunk, 2, trunk + 1, look.trunk);
+            let top = qy - trunk;
+            for (dx, dy) in [(-6, 5), (6, 6), (-3, 9), (3, 9)] {
+                fb.line((qx as f32, top as f32), ((qx + dx) as f32, (top - dy) as f32), look.trunk);
+                if snow > 0.15 {
+                    for k in 1..=3 {
+                        let f = k as f32 / 4.0;
+                        fb.put_blended(
+                            (qx as f32 + dx as f32 * f) as i32,
+                            (top as f32 - dy as f32 * f) as i32 - 1,
+                            crate::snow::snow_colour(),
+                            (0.6 + 0.35 * snow).min(0.95),
+                        );
+                    }
+                }
+            }
+            return;
+        }
         fb.fill_rect(qx, qy - trunk, 3, trunk, look.trunk);
         let top = qy - trunk - 12;
-        let (light, mid, dark) = (look.leaf[0], look.leaf[1], look.leaf[2]);
+        let turn = season.turn_for(jit);
+        let tcol = |i: usize| palette::rgb(season.turn[i][0], season.turn[i][1], season.turn[i][2]);
+        let (light, mid, dark) = (
+            palette::mix(look.leaf[0], tcol(0), turn),
+            palette::mix(look.leaf[1], tcol(1), turn),
+            palette::mix(look.leaf[2], tcol(2), turn),
+        );
         let skew = (v % 3) as i32 - 1;
+        let cap = crate::snow::snow_colour();
         for dy in 0..14 {
             let t = (dy as f32 + 0.5) / 14.0;
             let round = (1.0 - (2.0 * t - 1.0).powi(2)).max(0.0).sqrt();
@@ -1676,6 +1845,14 @@ impl CityObj {
             let df = qx + (half as f32 * 0.35) as i32 + skew;
             if x1 > df {
                 fb.fill_rect(df, yy, (x1 - df).max(1), 1, dark);
+            }
+            if snow > 0.08 && t < 0.55 {
+                let cov = snow * (1.0 - t * 1.4).clamp(0.0, 1.0);
+                for x in x0..=x1 {
+                    if tex::hash2(x, yy, 0x5C2) < 0.25 + 0.70 * cov {
+                        fb.put_blended(x, yy, cap, (0.55 + 0.4 * cov).min(0.95));
+                    }
+                }
             }
         }
     }
@@ -1855,8 +2032,10 @@ impl CityObj {
         fin: &Finish,
     ) {
         let glow = fin.glow;
-        let door_h = 8 * D;
-        let door_w = 5 * D;
+        // B103/D97: a door a grown-up (18 px) walks through, with room over a hat.
+        // D108: a door is a person's door (about 21 px) at either tile size.
+        let door_h = if map::iso_consts::real() { 21.min(h - 3).max(16) } else { (10 * dd()).min(h - 3).max(8 * dd()) };
+        let door_w = if map::iso_consts::real() { 11 } else { 5 * dd() };
         // The street side of the plot.
         let (fx, fy, along) = match self.front {
             0 => (x1, (y0 + y1) * 0.5, 1),
@@ -1987,7 +2166,7 @@ impl Finish {
             wpx,
             hpx,
         };
-        let d = D as f32;
+        let d = dd() as f32;
         let grid = if self.style == 3 {
             Grid::Glass {
                 bay: 6.0 * d,
@@ -2069,7 +2248,7 @@ fn wall_px(
     };
     let mut c = palette::shade(base, shade);
     // A stone plinth grounds the wall (D41: definition at 1x).
-    if vp > hpx - 3.0 * D as f32 {
+    if vp > hpx - 3.0 * dd() as f32 {
         let plinth = palette::shade(pal::WALL_STONE[2], shade);
         c = if vp > hpx - 1.0 { palette::shade(plinth, 0.86) } else { plinth };
     }
@@ -2101,12 +2280,12 @@ fn roof_slope(fb: &mut Framebuffer, q: [Pt; 4], base: Color, salt: u32) {
 
 /// Shingles / slates: courses with staggered tabs and a shadow line under each.
 fn shingle_px(base: Color, u: f32, v: f32, wpx: f32, hpx: f32, salt: u32) -> Color {
-    let course_h = 3.0 * D as f32;
+    let course_h = 3.0 * dd() as f32;
     let vp = v * hpx;
     let up = u * wpx;
     let course = (vp / course_h).floor();
     let cv = vp - course * course_h;
-    let tab_w = 6.0 * D as f32;
+    let tab_w = 6.0 * dd() as f32;
     let stagger = if (course as i32) & 1 == 0 { 0.0 } else { tab_w * 0.5 };
     let bu = up + stagger;
     let tab = (bu / tab_w).floor();
@@ -2126,11 +2305,11 @@ fn shingle_px(base: Color, u: f32, v: f32, wpx: f32, hpx: f32, salt: u32) -> Col
 
 /// Brick: courses 4 px high with staggered joints and per-brick tint.
 fn brick_px(base: Color, _px: i32, _py: i32, up: f32, vp: f32) -> Color {
-    let course_h = 3.0 * D as f32;
+    let course_h = 3.0 * dd() as f32;
     let course = (vp / course_h).floor();
     let cv = vp - course * course_h;
-    let stagger = if (course as i32) & 1 == 0 { 0.0 } else { 3.5 * D as f32 };
-    let brick_w = 7.0 * D as f32;
+    let stagger = if (course as i32) & 1 == 0 { 0.0 } else { 3.5 * dd() as f32 };
+    let brick_w = 7.0 * dd() as f32;
     let bu = up + stagger;
     let col = (bu / brick_w).floor();
     let cu = bu - col * brick_w;
@@ -2147,7 +2326,7 @@ fn brick_px(base: Color, _px: i32, _py: i32, up: f32, vp: f32) -> Color {
 
 /// Clapboard siding: horizontal boards with a shadow under each.
 fn siding_px(base: Color, _up: f32, vp: f32) -> Color {
-    let board = 3.0 * D as f32;
+    let board = 3.0 * dd() as f32;
     let row = (vp / board).floor();
     let cv = vp - row * board;
     let tint = tex::hash1(row as u32 * 7 + 3);
@@ -2183,7 +2362,7 @@ fn stucco_px(base: Color, px: i32, py: i32) -> Color {
 
 /// Corrugated metal (warehouses): vertical ribs every 4 px.
 fn corrugated_px(base: Color, _px: i32, _py: i32, up: f32, _vp: f32) -> Color {
-    let rib = 4.0 * D as f32;
+    let rib = 4.0 * dd() as f32;
     let cu = up % rib;
     if cu < 1.0 {
         palette::shade(base, 0.86)
@@ -2230,7 +2409,7 @@ fn snowy_cap(fb: &mut Framebuffer, cap: &[Pt; 4], base: Color, snow: f32, heat: 
         return;
     }
     let cover = (snow * (1.0 - 0.22 * heat)).clamp(0.0, 1.0);
-    let face = palette::mix(base, palette::rgb(0xf4, 0xf8, 0xff), (0.96 * cover).min(0.97));
+    let face = palette::mix(base, crate::snow::snow_colour(), (0.96 * cover).min(0.97));
     fb.fill_poly(cap, face);
     if cover <= 0.12 {
         return;
@@ -2330,6 +2509,8 @@ mod landmark_art_tests {
             front: 0,
             t: 0.0,
             kit: 0, wear: Default::default(),
+            driveway: 0,
+            arch: 0,
         }
     }
 

@@ -56,6 +56,8 @@ fn lot(x: i32, y: i32, kind: ObjKind, storeys: u8, seed: u32) -> CityObj {
         front: 1,
         t: 0.0,
         kit: 0, wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 
@@ -137,8 +139,8 @@ fn switches_are_staggered() {
     let mut prev = 0usize;
     let mut steps = 0;
     for k in 0..=12 {
-        // A dusk from just dark to full night.
-        let glow = 0.14 + 0.04 * k as f32;
+        // A dusk from just dark to full night (B240: the windows' own dusk).
+        let glow = (render::windows::WINDOW_GLOW_ON + 0.045 * k as f32).min(1.0);
         night(&mut scene, 20.0, glow);
         let lit = scene.window_counts().1;
         if k > 0 {
@@ -202,4 +204,23 @@ fn the_frame_follows_the_plan() {
     let (_, late) = scene.window_counts();
     assert!(late * 4 < evening, "most lights are out at three: {late}/{evening}");
     let _ = litres(&scene, 10, 10);
+}
+
+#[test]
+fn an_autumn_afternoon_lights_no_window() {
+    // B240 (T142): with the sun 18 degrees up (a November 15:00) the sky's
+    // window glow is about 0.34. Every room may be in use; not one pane shows
+    // its light by day, so a glass tower is clean glass, not gold blocks.
+    let mut scene = scene();
+    let o = lot(10, 10, ObjKind::Office, 10, 1234);
+    let h = lot(16, 10, ObjKind::House, 2, 9);
+    let (x, y, hx, hy) = (o.x, o.y, h.x, h.y);
+    scene.set_city(vec![o, h]);
+    scene.set_window_plan(&[(x, y, u64::MAX), (hx, hy, u64::MAX)]);
+    for glow in [0.03, 0.2, 0.34, 0.45, 0.58] {
+        night(&mut scene, 15.0, glow);
+        assert_eq!(scene.window_counts().1, 0, "lit panes by day at glow {glow}");
+    }
+    night(&mut scene, 18.0, 0.9);
+    assert!(scene.window_counts().1 > 0, "the dusk does light them");
 }

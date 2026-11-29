@@ -53,12 +53,44 @@ pub fn apply(
     let mid = forced_t();
 
     // The calendar's events, plus anything forced.
-    let a = ws::active(seed, day, hour);
+    // B212: the still keeps B211's calendar: `CITYLIVE_REGION=GB-SCT` (or the
+    // older `CITYLIVE_COUNTRY=GB:SCT`) for whose customs, `CITYLIVE_ZONE` for the
+    // civil clock (`--time` is then that zone's local time, daylight saving
+    // included); without a zone the place's own nearest zone, else solar time.
+    let region = crate::skylight::region().or_else(|| {
+        std::env::var("CITYLIVE_COUNTRY").ok().map(|c| {
+            let (iso, sub) = c.split_once(':').unwrap_or((c.as_str(), ""));
+            world::Region::new(iso, sub)
+        })
+    });
+    let a = match region.as_ref() {
+        Some(r) => {
+            let zone = crate::skylight::zone().or_else(|| world::place::zone_near(&r.country, lat, lon).map(str::to_string));
+            let t = world::sun::times((day * 86400 + 43200) * 1000, lat, lon);
+            let sunset = t.set.map(|ms| match zone.as_deref().and_then(|z| world::civil::local(z, ms)) {
+                Some(l) => f32::from(l.date.hour) + f32::from(l.minute) / 60.0,
+                None => ((ms / 1000) as f64 + lon / 15.0 * 3600.0).rem_euclid(86400.0) as f32 / 3600.0,
+            });
+            // The city's size gates the marathon (~100 000); `CITYLIVE_POP`
+            // sets it for a still (the spike's town is ~11 000).
+            let pop = std::env::var("CITYLIVE_POP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            ws::active_in(seed, day, hour, &ws::Place::of(r).with_population(pop), sunset)
+        }
+        None => ws::active(seed, day, hour),
+    };
     let mut ev = Events {
         festival: a.festival,
         parade: a.parade,
         fireworks: a.fireworks,
         night_market: a.night_market,
+        show_secs: a.fireworks_secs,
+        show_rate: a.fireworks_rate,
+        christmas_market: a.christmas_market,
+        halloween: a.halloween,
+        halloween_scale: a.halloween_scale,
+        marathon: a.marathon,
+        countdown: a.countdown,
+        private: a.private,
     };
     if on("festival") {
         ev.festival = Some((mid.unwrap_or(0.5) + elapsed / 28800.0).min(0.99));
@@ -72,10 +104,27 @@ pub fn apply(
     if on("show") {
         ev.fireworks = Some(mid.map_or(340.0, |t| t * 1100.0) + elapsed);
     }
+    // B212 stage 2: `xmas`, `halloween`, `marathon`, `countdown` force the
+    // calendar's events on for a measurement still (CITYLIVE_SPEC_T = progress).
+    if on("xmas") {
+        ev.christmas_market = Some(mid.unwrap_or(0.6));
+    }
+    if on("halloween") {
+        ev.halloween = Some(mid.unwrap_or(0.4));
+        if ev.halloween_scale == 0.0 {
+            ev.halloween_scale = 1.0;
+        }
+    }
+    if on("marathon") {
+        ev.marathon = Some(mid.unwrap_or(0.35));
+    }
+    if on("countdown") {
+        ev.countdown = Some(mid.unwrap_or(0.9));
+    }
     scene.set_events(ev, hour * 3600.0 + elapsed);
     if std::env::var("SIM_DEBUG").is_ok() {
         eprintln!(
-            "spectacle: square {:?} avenue {} tiles, {} fields, show site {:?}",
+            "spectacle: {ev:?} square {:?} avenue {} tiles, {} fields, show site {:?}",
             scene.festival_square(),
             scene.avenue_len(),
             scene.field_count(),

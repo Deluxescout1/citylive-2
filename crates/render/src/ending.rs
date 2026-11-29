@@ -19,6 +19,8 @@ use crate::iso::Camera;
 use crate::palette::{self, Color};
 use map::{TileMap, endgeo};
 
+mod nuke;
+
 // ---------------------------------------------------------------------------
 // The picture the sim hands over
 // ---------------------------------------------------------------------------
@@ -37,6 +39,8 @@ pub mod kind {
     pub const DECLINE: u8 = 9;
     pub const SMOG: u8 = 10;
     pub const SUNSET: u8 = 11;
+    /// B246: the bomb.
+    pub const NUKE: u8 = 12;
 }
 
 /// The phase codes (the sim's `Phase::id()`).
@@ -90,6 +94,9 @@ impl Fx {
             kind::AI => self.u >= 1.0 && self.u < 2.6,
             kind::FLOOD => self.u >= 1.0 && self.u < 2.3,
             kind::SUNSET => self.u >= 1.1 && self.u < 2.6,
+            // B246: the roads out and the convoy in the warning, then the
+            // flash, the cloud, the shockwave and the falling ash.
+            kind::NUKE => self.u >= 0.45 && self.u < 3.0,
             _ => false,
         }) || self.fires
     }
@@ -190,11 +197,11 @@ fn add(dst: &mut Framebuffer, x: i32, y: i32, c: (f32, f32, f32), k: f32) {
         return;
     }
     let i = dst.index(x, y);
-    let p = dst.px()[i];
+    let p = dst.at(i);
     let nr = (palette::r(p) as f32 + c.0 * k).min(255.0);
     let ng = (palette::g(p) as f32 + c.1 * k).min(255.0);
     let nb = (palette::b(p) as f32 + c.2 * k).min(255.0);
-    dst.px_mut()[i] = palette::with_alpha(col(nr as u8, ng as u8, nb as u8), palette::alpha(p));
+    dst.set_at(i, palette::with_alpha(col(nr as u8, ng as u8, nb as u8), palette::alpha(p)));
 }
 
 /// A stepped, dithered glow: concentric pixel-art rings, never a gradient.
@@ -301,7 +308,7 @@ fn tile_pixels(c: &Ctx, dst: &mut Framebuffer, x: i32, y: i32, mut f: impl FnMut
     if (cx as i32) + 34 < clip.x0 || (cx as i32) - 34 >= clip.x1 || (cy as i32) + 18 < clip.y0 || (cy as i32) - 18 >= clip.y1 {
         return;
     }
-    let (hw, hh) = (map::iso_consts::HALF_W as f32, map::iso_consts::HALF_H as f32);
+    let (hw, hh) = (map::iso_consts::half_w() as f32, map::iso_consts::half_h() as f32);
     let y0 = (cy - hh).ceil() as i32;
     let y1 = (cy + hh).floor() as i32;
     for py in y0.max(clip.y0)..=y1.min(clip.y1 - 1) {
@@ -351,6 +358,7 @@ pub fn draw_sky(dst: &mut Framebuffer, c: &Ctx) {
         }
         kind::ICE_AGE => sky_wash(dst, c, (0xb8, 0xc8, 0xd8), 0.45 * ramp(fx.u, 0.4, 1.4)),
         kind::AI => sky_wash(dst, c, (0x16, 0x30, 0x46), 0.35 * ramp(fx.u, 1.0, 1.8) * (1.0 - ramp(fx.u, 2.4, 3.0))),
+        kind::NUKE => nuke::draw_sky(dst, c),
         _ => {}
     }
 }
@@ -367,8 +375,8 @@ fn sky_wash(dst: &mut Framebuffer, c: &Ctx, tone: (u8, u8, u8), k: f32) {
         let cov = (k * f).clamp(0.0, 1.0);
         for x in clip.x0..clip.x1 {
             let i = dst.index(x, y);
-            let p = dst.px()[i];
-            dst.px_mut()[i] = palette::blend(p, target, cov);
+            let p = dst.at(i);
+            dst.set_at(i, palette::blend(p, target, cov));
         }
     }
 }
@@ -580,9 +588,13 @@ pub fn draw_ground(dst: &mut Framebuffer, c: &Ctx) {
         kind::VOLCANO => lava(dst, c),
         kind::ICE_AGE => ice(dst, c),
         kind::AI => traces(dst, c),
-        kind::FLOOD => foam(dst, c),
+        kind::FLOOD => {
+            foam(dst, c);
+            flood_aftermath(dst, c);
+        }
         kind::SMOG => haze_bands(dst, c),
         kind::SUNSET => golden_land(dst, c),
+        kind::NUKE => nuke::draw_ground(dst, c),
         _ => {}
     }
 }
@@ -847,6 +859,130 @@ fn traces(dst: &mut Framebuffer, c: &Ctx) {
     }
 }
 
+/// The drowned tiles below this threshold are the sea and its shore band
+/// (the sim's `FLOOD_LAND_T`), which the recession leaves alone.
+const FLOOD_LAND_T: f32 = 0.035;
+
+/// B106 item 10 (D104): the flood draws back. The sim hands the ground back
+/// tile by tile, the farthest first; this paints what the water left on it:
+/// dark wet mud that dries and lightens, puddles that shrink to nothing, and a
+/// line of wreckage (planks, branches, a stranded car or two) along the high-
+/// water mark, which is the first ground to show.
+fn flood_aftermath(dst: &mut Framebuffer, c: &Ctx) {
+    let fx = c.fx;
+    if fx.u < 2.06 || c.tiles.is_empty() {
+        return;
+    }
+    let rec = ramp(fx.u, 2.08, 2.7);
+    // How wet the ground still is: dark and glossy at the start, dry in the
+    // morph's first hours (the new land then takes over, tile by tile).
+    let wet = 1.0 - ramp(fx.u, 2.45, 3.5);
+    let puddle = 1.0 - ramp(fx.u, 2.3, 3.2);
+    let max_thr = c.tiles.iter().map(|t| t.2).fold(0.0f32, f32::max);
+    let seed = fx.seed ^ 0xD104;
+    for &(x, y, thr) in c.tiles {
+        if thr < FLOOD_LAND_T || 1.0 - thr > rec || c.map.morphed(x, y) || c.map.at(x, y).is_water() {
+            continue;
+        }
+        // How long ago the water left this tile, in aftermath units.
+        let age = rec - (1.0 - thr);
+        let fresh = 1.0 - ramp(age, 0.0, 0.35);
+        let k = wet * (0.62 + 0.38 * fresh);
+        let (pcx, pcy) = (hash(seed, x, y) - 0.5, hash(seed ^ 1, x, y) - 0.5);
+        let has_puddle = hash(seed ^ 2, x, y) < 0.42;
+        let pr = (0.20 + 0.20 * hash(seed ^ 3, x, y)) * puddle;
+        tile_pixels(c, dst, x, y, |dst, px, py, a, b| {
+            // Nothing above the land line (the far sea is backdrop), and a
+            // fade through the haze belt below it.
+            let below = (py - c.sky_h) as f32;
+            if below < 4.0 {
+                return;
+            }
+            let far = ramp(below, 4.0, 110.0);
+            let n = hash(seed ^ 0x55, px >> 1, py >> 1);
+            // Slow patches of silt: darker where the water lay longer.
+            let patch = hash(seed ^ 0x66, px >> 4, py >> 3) - 0.5;
+            if has_puddle && pr > 0.02 {
+                let (da, db) = (a - pcx * 0.5, b - pcy * 0.5);
+                if da * da + db * db < pr * pr * (0.7 + 0.5 * n) {
+                    // Standing water: the sky's pale grey-blue, lit by its own
+                    // light so it does not vanish at dusk.
+                    let w = if n < 0.5 { col(0x7e, 0x96, 0xa2) } else { col(0xa6, 0xbc, 0xc6) };
+                    dst.put_blended(px, py, tinted_floor(w, c.tint, 0.7), 0.82 * puddle.min(1.0) * far);
+                    return;
+                }
+            }
+            if k > 0.02 {
+                // Mud: a dark brown wash with a dithered, patchy grain.
+                let m = if n < 0.33 { col(0x3a, 0x2c, 0x20) } else if n < 0.7 { col(0x4a, 0x38, 0x28) } else { col(0x5e, 0x48, 0x32) };
+                dst.put_blended(px, py, tinted(m, c.tint), (0.62 + 0.28 * patch) * k * far);
+            }
+        });
+        // The wreckage lies on the outermost ground the water reached.
+        if thr > max_thr - 0.09 {
+            let (cx, cy) = tile_centre(c, x, y);
+            let h = hash(seed ^ 9, x, y);
+            let n_items: u64 = if h < 0.12 { 0 } else if h < 0.50 { 1 } else if h < 0.85 { 2 } else { 3 };
+            for i in 0..n_items {
+                let hh = hash(seed ^ (20 + i), x, y);
+                let ox = (hash(seed ^ (30 + i), x, y) - 0.5) * 22.0;
+                let oy = (hash(seed ^ (40 + i), x, y) - 0.5) * 9.0;
+                debris(dst, c, cx + ox, cy + oy, hh, seed ^ (50 + i) as u64);
+            }
+        }
+    }
+}
+
+/// One piece of wreckage lying on the ground at `(x, y)`: a plank, a branch, a
+/// crate, now and then an overturned car. `h` (0..1) picks which.
+fn debris(dst: &mut Framebuffer, c: &Ctx, x: f32, y: f32, h: f32, seed: u64) {
+    let (x, y) = (x as i32, y as i32);
+    let lit = |v: Color| tinted(v, c.tint);
+    let flip = hash(seed, x, y) < 0.5;
+    if h < 0.40 {
+        // A plank, grey-brown, with a dark underside.
+        let len = 5 + (hash(seed ^ 1, x, y) * 4.0) as i32;
+        for i in 0..len {
+            let (px, py) = (x + i, y + if flip { i / 3 } else { -(i / 3) });
+            dst.put_blended(px, py, lit(col(0x9a, 0x80, 0x5e)), 1.0);
+            dst.put_blended(px, py + 1, lit(col(0x4a, 0x3a, 0x2a)), 1.0);
+        }
+    } else if h < 0.65 {
+        // A branch with a couple of twigs.
+        let len = 6 + (hash(seed ^ 2, x, y) * 3.0) as i32;
+        for i in 0..len {
+            let py = y + if flip { i / 4 } else { -(i / 4) };
+            dst.put_blended(x + i, py, lit(col(0x3e, 0x30, 0x1e)), 1.0);
+            if i == 2 || i == 4 {
+                dst.put_blended(x + i, py - 1, lit(col(0x4c, 0x5c, 0x2c)), 1.0);
+                dst.put_blended(x + i + 1, py - 2, lit(col(0x4c, 0x5c, 0x2c)), 1.0);
+            }
+        }
+    } else if h < 0.85 {
+        // A crate or a barrel on its side.
+        for dy in 0..3 {
+            for dx in 0..4 {
+                let edge = dx == 0 || dy == 0 || dx == 3 || dy == 2;
+                dst.put_blended(x + dx, y + dy, lit(if edge { col(0x5a, 0x42, 0x28) } else { col(0x8c, 0x6a, 0x42) }), 1.0);
+            }
+        }
+    } else {
+        // A car the water carried, grey with a pale roof, tilted a little.
+        let body = [col(0x8a, 0x2c, 0x2a), col(0x2e, 0x4a, 0x7a), col(0x6a, 0x6e, 0x72), col(0xa8, 0x9a, 0x3a)]
+            [(hash(seed ^ 5, x, y) * 4.0) as usize & 3];
+        for dy in 0..4 {
+            for dx in 0..9 {
+                let sk = if flip { dx / 5 } else { -(dx / 5) };
+                let roof = (2..7).contains(&dx) && dy < 2;
+                dst.put_blended(x + dx, y + dy + sk, lit(if roof { col(0xb4, 0xc0, 0xc8) } else { body }), 1.0);
+            }
+        }
+        for dx in [1, 6] {
+            dst.put_blended(x + dx, y + 4 + if flip { dx / 5 } else { -(dx / 5) }, lit(col(0x16, 0x16, 0x18)), 1.0);
+        }
+    }
+}
+
 /// The flood's water front and, after it, the shoreline of the lagoon it leaves
 /// (B50). B99c: this used to fill whole tiles with white at the crest, which at
 /// 1x read as tile-shaped white blobs and, along the shore, as a hard white
@@ -943,6 +1079,7 @@ pub fn draw_world(dst: &mut Framebuffer, c: &Ctx) {
         kind::AI => drones(dst, c),
         kind::MOON => moon_impact(dst, c),
         kind::SUNSET => lanterns(dst, c),
+        kind::NUKE => nuke::draw_world(dst, c),
         _ => {}
     }
 }
@@ -954,7 +1091,7 @@ fn puff(dst: &mut Framebuffer, c: &Ctx, cx: f32, cy: f32, r: f32, tone: f32, cov
     if cov <= 0.02 || r < 0.8 {
         return;
     }
-    let bucket = (((r / 2.0).round() as i32) * 2).clamp(2, 64);
+    let bucket = (((r / 2.0).round() as i32) * 2).clamp(2, 112);
     let variant = (hash(seed, 7, 7) * 4.0) as u8 & 3;
     let sp = puff_sprite(bucket, variant);
     let half = sp.0;
@@ -981,7 +1118,8 @@ fn puff(dst: &mut Framebuffer, c: &Ctx, cx: f32, cy: f32, r: f32, tone: f32, cov
                 continue;
             }
             let edge = code & 4 != 0;
-            if edge && cov < bayer(x, y) * 1.2 {
+            // D151: a thin puff loses its rim outright; it never speckles.
+            if edge && cov < 0.45 {
                 continue;
             }
             let colr = tones[(code & 3) as usize];
@@ -1022,7 +1160,7 @@ fn puff_sprite(bucket: i32, variant: u8) -> std::rc::Rc<(i32, Vec<u8>)> {
                     if d2 >= 1.0 {
                         continue;
                     }
-                    let lit = -(dx * 0.55 + dy * 0.85) + (hash(seed ^ 0x66, x, y) - 0.5) * 0.5;
+                    let lit = -(dx * 0.55 + dy * 0.85) + (hash(seed ^ 0x66, x >> 2, y >> 2) - 0.5) * 0.2;
                     let t = if lit > 0.35 { 3 } else if lit > -0.25 { 2 } else { 1 };
                     px[(y * side + x) as usize] = t | if d2 > 0.62 { 4 } else { 0 };
                 }
@@ -1234,8 +1372,8 @@ fn meteor(dst: &mut Framebuffer, c: &Ctx) {
 
 /// An expanding ring on the ground, an ellipse in the iso view.
 fn ring(dst: &mut Framebuffer, c: &Ctx, centre: (f32, f32), r_tiles: f32, fade: f32) {
-    let rx = r_tiles * map::iso_consts::HALF_W as f32 * std::f32::consts::SQRT_2;
-    let ry = r_tiles * map::iso_consts::HALF_H as f32 * std::f32::consts::SQRT_2;
+    let rx = r_tiles * map::iso_consts::half_w() as f32 * std::f32::consts::SQRT_2;
+    let ry = r_tiles * map::iso_consts::half_h() as f32 * std::f32::consts::SQRT_2;
     let steps = (rx * 2.5) as i32 + 12;
     for k in 0..steps {
         let th = k as f32 / steps as f32 * std::f32::consts::TAU;
@@ -1845,8 +1983,8 @@ fn rc(cx: f32, cy: f32, l: f32, t: f32, r: f32, b: f32) -> Rect {
 
 /// The four bands of an expanding ring's annulus.
 fn ring_rects(centre: (f32, f32), r_tiles: f32, out: &mut Vec<Rect>) {
-    let rx = r_tiles * map::iso_consts::HALF_W as f32 * std::f32::consts::SQRT_2;
-    let ry = r_tiles * map::iso_consts::HALF_H as f32 * std::f32::consts::SQRT_2;
+    let rx = r_tiles * map::iso_consts::half_w() as f32 * std::f32::consts::SQRT_2;
+    let ry = r_tiles * map::iso_consts::half_h() as f32 * std::f32::consts::SQRT_2;
     let th = 30.0;
     out.push(rc(centre.0, centre.1 - ry, rx + th, th + 12.0, rx + th, th));
     out.push(rc(centre.0, centre.1 + ry, rx + th, th, rx + th, th));
@@ -2001,6 +2139,7 @@ pub fn damage_rects(c: &Ctx, slow: bool) -> Vec<Rect> {
             let (sx, sy) = ground_screen(c, fx.site.0, fx.site.1);
             v.push(Rect::new(sx as i32 - 260, sy as i32 - 520, sx as i32 + 260, sy as i32 + 60));
         }
+        kind::NUKE => nuke::damage(c, &mut v),
         _ => {}
     }
     v.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect()
@@ -2015,6 +2154,8 @@ pub fn ground_bounds(c: &Ctx) -> Rect {
     let fx = c.fx;
     match fx.kind {
         kind::SMOG | kind::SUNSET => full,
+        // B246: the felled trees are anywhere in the reach of the blast.
+        kind::NUKE if fx.u >= 1.0 => full,
         kind::VOLCANO | kind::ICE_AGE | kind::AI | kind::FLOOD => {
             let mut bb: Option<Rect> = None;
             for &(x, y, _) in c.tiles {
@@ -2058,6 +2199,12 @@ pub fn world_bounds(c: &Ctx, damage: &[Rect]) -> Rect {
         add(*r);
     }
     if matches!(c.fx.kind, kind::SUNSET | kind::MOON) {
+        return full;
+    }
+    // B246: the warning's traffic on the road out, then (after the flash) the
+    // wrecks, the cloud and the ash are anywhere. The first frame after a
+    // re-bake has no damage rectangles yet, so the bounds cannot come from them.
+    if c.fx.kind == kind::NUKE && c.fx.u >= 0.45 {
         return full;
     }
     bb.map(|b| b.intersect(&full)).unwrap_or(Rect::EMPTY)

@@ -88,71 +88,74 @@ struct Range {
     peaks: f32,
     min_apex: f32,
     base: u32,
+    /// B162: where the snow starts, as a fraction of the range's height
+    /// (0 = no snow). Only the high peaks carry it.
+    snow: f32,
 }
 
 /// Forest edge (D64): tall ranges that read blue-grey through the air, with a
 /// near one that still has some green in it.
 const FOREST_RANGES: [Range; 4] = [
-    Range { haze: 0.80, amp: 0.52, peaks: 3.2, min_apex: 0.58, base: 0x6C7C98 },
-    Range { haze: 0.66, amp: 0.34, peaks: 4.2, min_apex: 0.46, base: 0x596A86 },
-    Range { haze: 0.50, amp: 0.21, peaks: 5.2, min_apex: 0.34, base: 0x4B5C74 },
-    Range { haze: 0.32, amp: 0.12, peaks: 6.4, min_apex: 0.22, base: 0x44513A },
+    Range { haze: 0.80, amp: 0.52, peaks: 3.2, min_apex: 0.58, base: 0x6C7C98, snow: 0.74 },
+    Range { haze: 0.66, amp: 0.34, peaks: 4.2, min_apex: 0.46, base: 0x596A86, snow: 0.0 },
+    Range { haze: 0.50, amp: 0.21, peaks: 5.2, min_apex: 0.34, base: 0x4B5C74, snow: 0.0 },
+    Range { haze: 0.32, amp: 0.12, peaks: 6.4, min_apex: 0.22, base: 0x44513A, snow: 0.0 },
 ];
 
 /// Dunes (D66): long low sand ridges, each paler than the last, under a bleached
 /// dust haze — the land's own air is most of the horizon.
 const DUNE_RANGES: [Range; 3] = [
-    Range { haze: 0.88, amp: 0.20, peaks: 2.2, min_apex: 0.72, base: 0xE0C79A },
-    Range { haze: 0.70, amp: 0.13, peaks: 2.8, min_apex: 0.60, base: 0xD2AE79 },
-    Range { haze: 0.42, amp: 0.07, peaks: 3.4, min_apex: 0.48, base: 0xC49A62 },
+    Range { haze: 0.88, amp: 0.20, peaks: 2.2, min_apex: 0.72, base: 0xE0C79A, snow: 0.0 },
+    Range { haze: 0.70, amp: 0.13, peaks: 2.8, min_apex: 0.60, base: 0xD2AE79, snow: 0.0 },
+    Range { haze: 0.42, amp: 0.07, peaks: 3.4, min_apex: 0.48, base: 0xC49A62, snow: 0.0 },
 ];
 
 /// Snow ridges (D66): pale cold ranges, almost the colour of the air.
 const SNOW_RANGES: [Range; 3] = [
-    Range { haze: 0.86, amp: 0.46, peaks: 3.0, min_apex: 0.56, base: 0xC8D6E6 },
-    Range { haze: 0.66, amp: 0.28, peaks: 4.0, min_apex: 0.42, base: 0xAEBFD4 },
-    Range { haze: 0.40, amp: 0.14, peaks: 5.0, min_apex: 0.28, base: 0x93A6BC },
+    Range { haze: 0.82, amp: 0.46, peaks: 3.0, min_apex: 0.56, base: 0x8696B0, snow: 0.58 },
+    Range { haze: 0.64, amp: 0.28, peaks: 4.0, min_apex: 0.42, base: 0x74839E, snow: 0.70 },
+    Range { haze: 0.42, amp: 0.14, peaks: 5.0, min_apex: 0.28, base: 0x62728A, snow: 0.0 },
 ];
 
 /// Alpine peaks (B46e): tall, jagged granite under snow, three ranks deep.
 const ALPINE_RANGES: [Range; 3] = [
-    Range { haze: 0.82, amp: 0.60, peaks: 2.6, min_apex: 0.62, base: 0x8C9AB4 },
-    Range { haze: 0.62, amp: 0.42, peaks: 3.4, min_apex: 0.50, base: 0x6E7E98 },
-    Range { haze: 0.40, amp: 0.26, peaks: 4.6, min_apex: 0.38, base: 0x56667C },
+    Range { haze: 0.82, amp: 0.62, peaks: 7.0, min_apex: 0.55, base: 0x8493B0, snow: 0.56 },
+    Range { haze: 0.62, amp: 0.44, peaks: 9.0, min_apex: 0.45, base: 0x6A7A96, snow: 0.66 },
+    Range { haze: 0.40, amp: 0.24, peaks: 11.0, min_apex: 0.35, base: 0x56667C, snow: 0.0 },
 ];
 
 /// The savanna (B46e): long, low, warm swells, the last of them almost the colour
 /// of the haze.
 const SAVANNA_RANGES: [Range; 3] = [
-    Range { haze: 0.86, amp: 0.20, peaks: 2.4, min_apex: 0.60, base: 0xCDB48A },
-    Range { haze: 0.66, amp: 0.13, peaks: 3.2, min_apex: 0.50, base: 0xB89E6C },
-    Range { haze: 0.44, amp: 0.07, peaks: 4.0, min_apex: 0.40, base: 0xA08A58 },
+    Range { haze: 0.86, amp: 0.20, peaks: 2.4, min_apex: 0.60, base: 0xCDB48A, snow: 0.0 },
+    Range { haze: 0.66, amp: 0.13, peaks: 3.2, min_apex: 0.50, base: 0xB89E6C, snow: 0.0 },
+    Range { haze: 0.44, amp: 0.07, peaks: 4.0, min_apex: 0.40, base: 0xA08A58, snow: 0.0 },
 ];
 
 /// The wetland (B46e): almost nothing, green-grey and lost in the mist.
 const SWAMP_RANGES: [Range; 2] = [
-    Range { haze: 0.90, amp: 0.10, peaks: 3.0, min_apex: 0.60, base: 0x8AA298 },
-    Range { haze: 0.74, amp: 0.06, peaks: 4.0, min_apex: 0.50, base: 0x6E8A7A },
+    Range { haze: 0.90, amp: 0.10, peaks: 3.0, min_apex: 0.60, base: 0x8AA298, snow: 0.0 },
+    Range { haze: 0.74, amp: 0.06, peaks: 4.0, min_apex: 0.50, base: 0x6E8A7A, snow: 0.0 },
 ];
 
 /// The moors (B46e): long rounded heather hills, purple-grey.
 const HIGHLAND_RANGES: [Range; 3] = [
-    Range { haze: 0.84, amp: 0.30, peaks: 2.6, min_apex: 0.58, base: 0x8A8398 },
-    Range { haze: 0.64, amp: 0.20, peaks: 3.4, min_apex: 0.48, base: 0x726F86 },
-    Range { haze: 0.42, amp: 0.11, peaks: 4.4, min_apex: 0.38, base: 0x5E6A66 },
+    Range { haze: 0.84, amp: 0.30, peaks: 2.6, min_apex: 0.58, base: 0x8A8398, snow: 0.0 },
+    Range { haze: 0.64, amp: 0.20, peaks: 3.4, min_apex: 0.48, base: 0x726F86, snow: 0.0 },
+    Range { haze: 0.42, amp: 0.11, peaks: 4.4, min_apex: 0.38, base: 0x5E6A66, snow: 0.0 },
 ];
 
 /// A jungle wall (D66): tall, close and dark, so the canopy reads as a mass.
 const JUNGLE_RANGES: [Range; 2] = [
-    Range { haze: 0.72, amp: 0.30, peaks: 3.6, min_apex: 0.52, base: 0x5E8A56 },
-    Range { haze: 0.44, amp: 0.18, peaks: 4.6, min_apex: 0.34, base: 0x3E6A3C },
+    Range { haze: 0.72, amp: 0.30, peaks: 3.6, min_apex: 0.52, base: 0x5E8A56, snow: 0.0 },
+    Range { haze: 0.44, amp: 0.18, peaks: 4.6, min_apex: 0.34, base: 0x3E6A3C, snow: 0.0 },
 ];
 
 /// Fields (D64): low, far, pale hills; the farmland in front carries the eye.
 const FIELD_RANGES: [Range; 3] = [
-    Range { haze: 0.90, amp: 0.26, peaks: 3.0, min_apex: 0.60, base: 0x7E8FB0 },
-    Range { haze: 0.66, amp: 0.17, peaks: 4.6, min_apex: 0.44, base: 0x5F7090 },
-    Range { haze: 0.40, amp: 0.10, peaks: 6.2, min_apex: 0.28, base: 0x435A44 },
+    Range { haze: 0.90, amp: 0.26, peaks: 3.0, min_apex: 0.60, base: 0x7E8FB0, snow: 0.0 },
+    Range { haze: 0.66, amp: 0.17, peaks: 4.6, min_apex: 0.44, base: 0x5F7090, snow: 0.0 },
+    Range { haze: 0.40, amp: 0.10, peaks: 6.2, min_apex: 0.28, base: 0x435A44, snow: 0.0 },
 ];
 
 /// Value noise with a smooth interpolation, for ground that rolls instead of
@@ -164,6 +167,28 @@ fn smooth_noise(x: f32, seed: u64) -> f32 {
     let b = hash(i as i64 + 1, seed);
     let t = f * f * (3.0 - 2.0 * f);
     a + (b - a) * t
+}
+
+/// B183: how much a range's face at column `x` turns to the sun, -1..1 (-1 =
+/// full shade). Continuous in the slope and across the sun's column: the old
+/// +1/-1 switch cut the snow and the facets into hard-edged vertical columns.
+fn face_light(slope: f32, steep: f32, x: i32, sun_x: i32, w: i32) -> f32 {
+    let side = ((x - sun_x) as f32 / (w as f32 * 0.04).max(8.0)).clamp(-1.0, 1.0);
+    (slope / steep.max(1e-3)).clamp(-1.0, 1.0) * side
+}
+
+/// B183: 2-D value noise (smooth in both axes). The gullies used a 1-D noise
+/// along one slanted line, which made every one of them a long straight streak
+/// from crest to foot: the vertical light/dark columns the owner saw in the range.
+fn noise2(x: f32, y: f32, seed: u64) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let h = |i: f32, j: f32| hash(i as i64 * 7919 + (j as i64).wrapping_mul(104_729), seed);
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let a = h(ix, iy) + (h(ix + 1.0, iy) - h(ix, iy)) * sx;
+    let b = h(ix, iy + 1.0) + (h(ix + 1.0, iy + 1.0) - h(ix, iy + 1.0)) * sx;
+    a + (b - a) * sy
 }
 
 /// A hill height in px above the horizon at column `x`, in 1-px steps: the
@@ -222,6 +247,10 @@ pub fn draw(
         return;
     }
     let night = pal.star_alpha > 0.35;
+    // B104: how far into the twilight's theatre we are. A silhouette reads
+    // flatter (fewer lit/shaded facets, softer gullies) the brighter the sky
+    // behind it is — that is what makes it read as a *shape*, not as a model.
+    let dusk = (pal.sun_wash * 0.7 + pal.belt).clamp(0.0, 1.0) as f32;
     // The sky the ranges stand against: low down it is the horizon colour,
     // higher up the zenith bleeds in. That is what the haze mixes towards, so
     // the mountains read as air-dimmed rather than painted — and it is the
@@ -231,12 +260,24 @@ pub fn draw(
     // line. The map's own ground fades into its *bottom* row (Scene's haze
     // reaches 1.0 exactly at the land line), so the two meet with no seam and
     // the ground visibly runs on into the distance.
-    let fg = ((horizon_y as f32 * 0.10) as i32).clamp(10, 44);
+    // D108: the far ground and its treeline are drawn at the near world's scale.
+    // B183: one formula with the scene, which recolours this strip from the land.
+    let fg = render::horizon::far_ground_h(horizon_y);
     let art = (horizon_y - fg).max(8);
+    // B255: at twilight/night, un-tinted base colours must take the hour's
+    // ambient and night dimming instead of staying day-bright once `dusk == 0`.
+    // Using `sun_alt` as well as `star_alpha` ensures overcast/rainy/foggy
+    // nights still darken (clouds hide `star_alpha`), while day and golden
+    // hour (`sun_alt > -1.5`, `star_alpha == 0`) remain unchanged.
+    let far_night = (((-s.sun_alt - 1.5) / 6.5) as f32)
+        .max(pal.star_alpha / 0.35)
+        .clamp(0.0, 1.0);
 
     // B90: the lid goes on *first*. Distant land stands in front of the sky, so a
     // deck must not be washed over it (that made the far hills see-through).
     overcast_wash(s, pal, fb, horizon_y, night);
+
+    let mut skyline = vec![fb.h as i32; w as usize];
 
     match horizon {
         Horizon::Forest => {
@@ -251,8 +292,10 @@ pub fn draw(
                 &FOREST_RANGES,
                 palette::rgb(0x4E, 0x5A, 0x74),
                 0.55,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow, far_night);
             forest_edge(fb, pal, seed, art, night, air, horizon_y - art);
         }
         Horizon::Fields => {
@@ -267,8 +310,10 @@ pub fn draw(
                 &FIELD_RANGES,
                 palette::rgb(0x4E, 0x5A, 0x74),
                 0.55,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Field);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Field, far_night);
             far_fields(fb, pal, seed, art, horizon_y, night, air);
         }
         Horizon::Coast => sea_to_horizon(fb, pal, s, seed, horizon_y, night, air),
@@ -288,8 +333,10 @@ pub fn draw(
                 &DUNE_RANGES,
                 palette::rgb(0xE2, 0xC0, 0x8E),
                 0.45,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Sand);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Sand, far_night);
             dune_crests(fb, pal, seed, art, horizon_y, night, air);
         }
         Horizon::SnowRidges => {
@@ -304,8 +351,10 @@ pub fn draw(
                 &SNOW_RANGES,
                 palette::rgb(0xC8, 0xD6, 0xE6),
                 0.40,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Snow);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Snow, far_night);
         }
         Horizon::Savanna => {
             hills(
@@ -319,24 +368,26 @@ pub fn draw(
                 &SAVANNA_RANGES,
                 palette::rgb(0xD8, 0xBE, 0x8A),
                 0.42,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Savanna);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Savanna, far_night);
             acacia_line(fb, pal, seed, art, night, air, horizon_y - art);
         }
         Horizon::Swamp => {
-            hills(fb, pal, s, seed, art, night, air, &SWAMP_RANGES, palette::rgb(0x8A, 0xA0, 0x96), 0.40);
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Jungle);
+            hills(fb, pal, s, seed, art, night, air, &SWAMP_RANGES, palette::rgb(0x8A, 0xA0, 0x96), 0.40, dusk, &mut skyline);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Jungle, far_night);
             forest_edge(fb, pal, seed, art, night, air, horizon_y - art);
             mist_band(fb, pal, art - horizon_y / 5, horizon_y, air, 0.62);
         }
         Horizon::Highlands => {
-            hills(fb, pal, s, seed, art, night, air, &HIGHLAND_RANGES, palette::rgb(0x8A, 0x84, 0x9A), 0.40);
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow);
+            hills(fb, pal, s, seed, art, night, air, &HIGHLAND_RANGES, palette::rgb(0x8A, 0x84, 0x9A), 0.40, dusk, &mut skyline);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow, far_night);
             mist_band(fb, pal, art - horizon_y / 7, horizon_y, air, 0.34);
         }
         Horizon::Alpine => {
-            peaks(fb, pal, s, seed, art, night, air, &ALPINE_RANGES);
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow);
+            hills(fb, pal, s, seed, art, night, air, &ALPINE_RANGES, palette::rgb(0x4E, 0x5A, 0x74), 0.40, dusk, &mut skyline);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Meadow, far_night);
             forest_edge(fb, pal, seed, art, night, air, horizon_y - art);
         }
         Horizon::JungleCanopy => {
@@ -351,8 +402,10 @@ pub fn draw(
                 &JUNGLE_RANGES,
                 palette::rgb(0x2E, 0x54, 0x30),
                 0.35,
+                dusk,
+                &mut skyline,
             );
-            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Jungle);
+            far_ground(fb, pal, seed, art, horizon_y, night, air, Ground::Jungle, far_night);
             // A canopy wall: a wood, but one row taller and denser than the
             // temperate treeline, with a few palms standing out of it.
             forest_edge(fb, pal, seed, art, night, air, horizon_y - art);
@@ -360,10 +413,18 @@ pub fn draw(
         }
     }
 
+    // B104c: Ridge glow on the *outermost* crest only, brightest right under the sun
+    // and fading out sideways, never on inner ridge layers.
+    apply_ridge_glow(fb, pal, s, &skyline, horizon_y, night);
+
 }
 
-/// The colour of a distant range: slate, muted, with `haze` of the sky's own
-/// colour in it and dark enough to read as a silhouette at dusk (B42b).
+/// The colour of a distant range (B162): the rock lit by this hour's light, then
+/// pushed towards the sky's own colour by the air between us and it. `haze` is
+/// the share of air (high = far), so the far ranges end up pale and the colour
+/// of the sky, the near ones darker and truer to their rock: that is what reads
+/// as distance. At the golden hour the whole thing takes a little more shadow
+/// (a range against a bright sky is a darker shape), but never goes to black.
 fn range_col(
     base: u32,
     pal: &Palette,
@@ -373,11 +434,37 @@ fn range_col(
     cool: u32,
     cool_k: f32,
 ) -> u32 {
-    let b = palette::mix(base, cool, cool_k);
-    let c = palette::mix(b, air, (haze * 0.34).clamp(0.0, 0.55));
+    let b = palette::mix(base, cool, cool_k * 0.6);
+    // The ambient tint, softened: a very warm dusk light turns blue rock brown
+    // and the range stops reading as stone.
+    let t = pal.ambient_tint;
+    let soft = |k: f32| 1.0 + (k - 1.0) * 0.75;
+    let dim = if night { 0.62 } else { 1.0 };
+    let lit = palette::rgb(
+        (palette::r(b) as f32 * soft(t[0]) * dim).min(255.0) as u8,
+        (palette::g(b) as f32 * soft(t[1]) * dim).min(255.0) as u8,
+        (palette::b(b) as f32 * soft(t[2]) * dim).min(255.0) as u8,
+    );
+    let c = palette::mix(lit, air, (haze * 0.95).clamp(0.0, 0.90));
     let glow = pal.window_glow.clamp(0.0, 1.0);
-    let dark = 1.0 - 0.34 * glow - if night { 0.34 } else { 0.0 };
-    palette::shade(c, dark.max(0.35))
+    let sil = 0.12 * pal.sun_wash + 0.16 * pal.belt;
+    let dark = 1.0 - 0.20 * glow - sil - if night { 0.10 } else { 0.0 };
+    palette::shade(c, dark.max(0.62))
+}
+
+/// Snow on a high peak (B162): the colour of the sky's light on white, a step
+/// darker and bluer on the face turned from the sun, melting into the air with
+/// distance. Never pure white.
+fn snow_col(pal: &Palette, air: u32, haze: f32, night: bool, lit_face: bool) -> u32 {
+    let t = pal.ambient_tint;
+    let dim = if night { 0.58 } else { 1.0 };
+    let w = palette::rgb(
+        (240.0 * (0.55 + 0.45 * t[0]).min(1.0) * dim) as u8,
+        (244.0 * (0.55 + 0.45 * t[1]).min(1.0) * dim) as u8,
+        (250.0 * (0.55 + 0.45 * t[2]).min(1.0) * dim) as u8,
+    );
+    let w = if lit_face { w } else { palette::mix(w, palette::rgb(0x7E, 0x90, 0xB8), 0.38) };
+    palette::mix(w, air, (haze * 0.80).clamp(0.0, 0.85))
 }
 
 /// Where the sun sits on the sky, as an x column.
@@ -419,20 +506,52 @@ fn dune_crests(
     }
     let lit = palette::mix(palette::rgb(0xF2, 0xDE, 0xB2), air, if night { 0.55 } else { 0.30 });
     let shade = palette::shade(lit, if night { 0.72 } else { 0.86 });
-    let rows = 3;
-    for r in 0..rows {
-        let u = (r as f32 + 0.6) / rows as f32;
-        let y0 = y_top + ((y_bot - y_top) as f32 * u) as i32;
-        let amp = (2.0 + 3.0 * (1.0 - u)) as i32;
-        let phase = hash(r as i64, seed ^ 0xD0E5) * 6.283;
-        for x in 0..w {
-            let t = x as f32 / w as f32 * 6.283 * (1.5 + hash(r as i64 + 1, seed ^ 0xD0E6));
-            let y = y0 - ((t + phase).sin() * amp as f32) as i32;
-            fb.put(x, y, lit);
-            fb.put(x, y + 1, shade);
-            if (t + phase).sin() > 0.55 {
-                fb.put(x, y - 1, palette::shade(lit, 1.05));
+    // B220: single crests scattered over the strip, each its own short arc
+    // with soft ends, wandering up and down and set at its own depth. The
+    // B183 crests were still three rows of near-flat sine dashes hundreds of
+    // px long, which read as straight pale strata across the desert.
+    let span = (y_bot - y_top) as f32;
+    let n = (w / 70).max(4) as i64;
+    for i in 0..n {
+        let h = |k: u64| hash(i, seed ^ (0xD0E5 + k));
+        // Depth in the strip: 0 = the far top, 1 = the land line. Far crests
+        // are shorter, flatter and fainter.
+        let u = 0.12 + 0.80 * h(0);
+        let y0 = y_top as f32 + span * u;
+        let cx = h(1) * w as f32;
+        let half = (22.0 + 95.0 * h(2)) * (0.35 + 0.65 * u);
+        let rise = (1.0 + 3.5 * h(3)) * (0.45 + 0.55 * u);
+        let tilt = (h(4) - 0.5) * 0.10;
+        let strength = (0.35 + 0.45 * h(5)) * (0.55 + 0.45 * u);
+        let x0 = (cx - half).floor() as i32;
+        let x1 = (cx + half).ceil() as i32;
+        for x in x0.max(0)..x1.min(w) {
+            let s = (x as f32 - cx) / half;
+            if s.abs() >= 1.0 {
+                continue;
             }
+            // A crescent: highest in the middle, the horns curling down; the
+            // line wanders a pixel or two along its length.
+            let wob = (smooth_noise(x as f32 / 23.0, seed ^ (0xD0F0 + i as u64)) - 0.5) * 2.2;
+            let y = y0 - rise * (1.0 - s * s) + tilt * s * half + wob;
+            // Soft ends: nothing at the horns, full in the middle third.
+            let e = (1.0 - s.abs()) / 0.55;
+            let e = e.clamp(0.0, 1.0);
+            let a = strength * e * e * (3.0 - 2.0 * e);
+            if a <= 0.01 {
+                continue;
+            }
+            let yi = y.floor();
+            let f = y - yi;
+            let yi = yi as i32;
+            if yi < y_top || yi + 2 >= y_bot {
+                continue;
+            }
+            // Antialiased across the row, so a near-flat crest has no 1-px steps.
+            fb.put_blended(x, yi, lit, a * (1.0 - f));
+            fb.put_blended(x, yi + 1, lit, a * f);
+            fb.put_blended(x, yi + 1, shade, a * 0.6 * (1.0 - f));
+            fb.put_blended(x, yi + 2, shade, a * 0.6 * f);
         }
     }
 }
@@ -486,6 +605,19 @@ pub fn air_colour(pal: &Palette) -> u32 {
     palette::mix(pal.horizon, pal.zenith, 0.45)
 }
 
+/// B205 r2: the air *at ground level* — what the sea mist, the far ground and the
+/// map's back rows fade into. It is the sky's air lit by the scene's own ambient
+/// light: at noon the two are the same, but at a low sun the sky still glows while
+/// the ground is in shadow, and fading the dark city into the glowing sky colour
+/// drew a pale flat band across the sea and left the back of the town looking
+/// see-through (H205 review). The 1.15 lift keeps a gentle aerial lightening.
+pub fn ground_air(pal: &Palette) -> u32 {
+    let air = air_colour(pal);
+    let t = pal.ambient_tint;
+    let k = |c: u8, f: f32| (c as f32 * (f * 1.15).min(1.0)).round() as u8;
+    palette::rgb(k(palette::r(air), t[0]), k(palette::g(air), t[1]), k(palette::b(air), t[2]))
+}
+
 /// The ranges, far to near: each a single vertical run per column, shaded from
 /// the *slope of its own smoothed silhouette* (B90): the face that looks at the
 /// sun is lit, the other is dark, and gullies are darker wedges that lean down
@@ -503,6 +635,8 @@ fn hills(
     ranges: &[Range],
     cool: u32,
     cool_k: f32,
+    dusk: f32,
+    skyline: &mut [i32],
 ) {
     let w = fb.w as i32;
     let band = horizon_y.clamp(8, fb.h as i32) as f32;
@@ -517,8 +651,8 @@ fn hills(
         let amp = (band * r.amp).max(4.0);
         let col = range_col(r.base, pal, air, r.haze, night, cool, cool_k);
         // Crest catches the sky's light; the foot dissolves into the air.
-        let crest = palette::mix(col, pal.horizon, if night { 0.08 } else { 0.16 });
-        let foot = palette::mix(col, air, 0.34);
+        let crest = palette::mix(col, pal.horizon, if night { 0.10 } else { 0.22 });
+        let foot = palette::mix(col, air, 0.58);
         let rim = palette::mix(col, pal.horizon, if night { 0.30 } else { 0.50 });
         // The silhouette, with spurs; the nearest ranges get a ragged fringe.
         let hs: Vec<f32> = (0..w)
@@ -536,23 +670,41 @@ fn hills(
             .collect();
         // The smoothed profile: what shading is allowed to look at.
         let sm = box_blur(&hs, 20);
+        let snow_lit = snow_col(pal, air, r.haze, night, true);
+        let snow_shade = snow_col(pal, air, r.haze, night, false);
         let steep = 16.0 + 14.0 * (1.0 - near);
         // Darker wedges (gullies) are stronger on nearer ranges.
-        let gully_amp = 0.05 + 0.10 * near;
+        // The twilight flattens the facets: a ridge against a lit sky is a
+        // silhouette with a few long gullies, not a shaded 3-D model.
+        let gully_amp = (0.05 + 0.10 * near) * (1.0 - 0.65 * dusk);
+        // Gully wedges: 2D noise with gentle lean so they read as natural
+        // terrain valleys rather than parallel diagonal streaks (B104b).
+        let gully_amp = if r.base > 0xB0B0B0 {
+            // Soften gullies on snow ranges so they do not slash dark streaks across snow
+            gully_amp * 0.30
+        } else {
+            gully_amp
+        };
         for x in 0..w {
             let h = hs[x as usize] as i32;
             let top = (y1 - h).max(0);
             if top > y1 {
                 continue;
             }
+            skyline[x as usize] = skyline[x as usize].min(top);
             let top_sm = (y1 as f32 - sm[x as usize]).max(0.0);
             let span_sm = (y1 as f32 - top_sm).max(6.0);
             let slope = sm[(x + 24).min(w - 1) as usize] - sm[(x - 24).max(0) as usize];
             // A rise towards the right looks left, and the sun is to the left
             // of that face when sun_x < x.
-            let lit = if (slope > 0.0) == (sun_x < x) { 1.0 } else { -1.0 };
-            let facet = lit * (slope.abs() / steep).min(1.0) * if night { 0.05 } else { 0.13 };
-            let lean = 0.55 + (slope / 12.0).clamp(-1.0, 1.0) * 0.30;
+            // B183: continuous, never a switch. A face's light goes smoothly
+            // through zero where its slope does and where the sun's column is;
+            // the old +1/-1 flip cut the snow and the facets into hard-edged
+            // vertical columns.
+            let lit_k = face_light(slope, steep, x, sun_x, w);
+            let facet = lit_k * if night { 0.05 } else { 0.13 * (1.0 - 0.6 * dusk) };
+            let snow_face = palette::mix(snow_shade, snow_lit, (0.5 + 1.5 * lit_k).clamp(0.0, 1.0));
+            let lean = (slope / 14.0).clamp(-0.4, 0.4);
             for y in top..=y1 {
                 let behind_px = fb.px()[y as usize * fb.w + x as usize];
                 if y == top && ((x + y) & 1) == 0 && behind_px != palette::TRANSPARENT {
@@ -565,11 +717,12 @@ fn hills(
                 } else {
                     palette::mix(col, foot, ((f - 0.45) / 0.55).powf(1.4))
                 };
-                // Gully wedges: noise sampled along a line that leans with the
-                // slope, so they are diagonal wedges, never vertical columns.
-                let xl = x as f32 + (y as f32 - top_sm) * lean;
-                let g = smooth_noise(xl / 16.0, layer_seed ^ 0x99);
-                let wedge = ((g - 0.60) / 0.40).clamp(0.0, 1.0) * gully_amp * (0.35 + f);
+                // B183: real 2-D gully noise, leaning with the slope: patches
+                // a few dozen px across, never a line from crest to foot.
+                let dy = y as f32 - top_sm;
+                let xl = x as f32 + dy * lean;
+                let g = noise2(xl / 22.0, dy / 9.0, layer_seed ^ 0x99);
+                let wedge = ((g - 0.58) / 0.42).clamp(0.0, 1.0) * gully_amp * (0.25 + 0.6 * f);
                 // Fine mottling for the nearer ranges (forest texture), small
                 // and 2-D so it is never a stripe.
                 let mottle = if near > 0.5 {
@@ -579,9 +732,19 @@ fn hills(
                 } else {
                     0.0
                 };
-                fb.put(x, y, palette::shade(c, (1.0 + facet - wedge + mottle).clamp(0.6, 1.25)));
+                let mut c = palette::shade(c, (1.0 + facet - wedge + mottle).clamp(0.65, 1.25));
+                // B162: snow only on the high peaks: above a wandering line, ragged
+                // at its lower edge, shaded on the face turned from the sun.
+                if r.snow > 0.0 {
+                    let line = amp * r.snow * (1.0 + 0.16 * (smooth_noise(x as f32 / 9.0 + dy * 0.35, layer_seed ^ 0x61) - 0.5));
+                    let up = y1 as f32 - y as f32;
+                    if up > line && f < 0.62 {
+                        let k = ((up - line) / 3.0).clamp(0.0, 1.0);
+                        c = palette::mix(c, snow_face, 0.88 * k);
+                    }
+                }
+                fb.put(x, y, c);
             }
-            // A faint lit edge on the sun's side only; never a bright line.
             let d = (x - sun_x).abs() as f32 / w as f32;
             if d < reach {
                 fb.put(x, top, palette::mix(crest, rim, 0.30 * (1.0 - d / reach)));
@@ -610,6 +773,7 @@ fn box_blur(v: &[f32], r: usize) -> Vec<f32> {
 /// instead of the soft hills, with the top of every peak under snow and the
 /// shadow side of each facet a step darker, so a peak reads as a mountain and
 /// not a hill.
+#[allow(dead_code)]
 fn peaks(
     fb: &mut Framebuffer,
     pal: &Palette,
@@ -619,6 +783,7 @@ fn peaks(
     night: bool,
     air: u32,
     ranges: &[Range],
+    skyline: &mut [i32],
 ) {
     let w = fb.w as i32;
     let band = horizon_y.clamp(8, fb.h as i32) as f32;
@@ -628,34 +793,27 @@ fn peaks(
         let layer_seed = seed ^ (0x91 + i as u64).wrapping_mul(0x9E37_79B9);
         let amp = (band * r.amp).max(6.0);
         let rock = range_col(r.base, pal, air, r.haze, night, palette::rgb(0x4E, 0x5A, 0x74), 0.40);
-        let snow = palette::mix(
-            haze(0xF4F8FC, pal, air, r.haze * 0.45, night),
-            rock,
-            0.10,
-        );
-        let snow_shade = palette::mix(snow, palette::rgb(0x8A, 0x9C, 0xC0), 0.28);
-        let rock_shade = palette::shade(rock, 0.88);
-        let foot = palette::mix(rock, air, 0.50);
-        let mut prev = 0i32;
+        let snow = snow_col(pal, air, r.haze, night, true);
+        let snow_shade = snow_col(pal, air, r.haze, night, false);
+        let rock_shade = palette::shade(rock, 0.80);
+        let foot = palette::mix(rock, air, 0.62);
+        let hs: Vec<f32> = (0..w)
+            .map(|x| ridge_profile_var(x, w, layer_seed, amp, r.peaks, r.min_apex))
+            .collect();
+        // Blur the profile over a window for slope/facet calculation so staircase quantization cannot stripe (B104b)
+        let sm = box_blur(&hs, 16);
         for x in 0..w {
-            let h = ridge_profile_var(x, w, layer_seed, amp, r.peaks, r.min_apex) as i32;
+            let h = hs[x as usize] as i32;
             let top = (y1 - h).max(0);
-            // The slope direction decides lit or shadow: rising to the right
-            // faces the (left-lit) light.
-            // The facet's direction is read over a window, not a column, so a
-            // 2-px stair in the profile cannot stripe the shading.
-            let ahead = ridge_profile_var((x + 6).min(w - 1), w, layer_seed, amp, r.peaks, r.min_apex) as i32;
-            let behind = ridge_profile_var((x - 6).max(0), w, layer_seed, amp, r.peaks, r.min_apex) as i32;
-            let rising = ahead >= behind;
-            let _ = prev;
-            prev = h;
+            skyline[x as usize] = skyline[x as usize].min(top);
+            let slope = sm[(x + 12).min(w - 1) as usize] - sm[(x - 12).max(0) as usize];
+            let rising = slope >= 0.0;
             let span = (y1 - top).max(1) as f32;
             // The snowline is one height for the whole range, wandering a
             // little: peaks above it are capped, saddles are bare rock.
-            let line_h = amp * (0.50 + 0.10 * (smooth_noise(x as f32 / 60.0, layer_seed ^ 0x44) - 0.5));
+            let line_h = amp * (0.62 + 0.10 * (smooth_noise(x as f32 / 60.0, layer_seed ^ 0x44) - 0.5));
             for y in top..=y1 {
                 let u = (y - top) as f32 / span;
-                let _ = u;
                 let c = if ((y1 - y) as f32) > line_h {
                     if rising { snow } else { snow_shade }
                 } else if u > 0.80 {
@@ -671,6 +829,42 @@ fn peaks(
             if d < 0.3 && !night {
                 fb.put(x, top, palette::mix(snow, pal.horizon, 0.35));
             }
+        }
+    }
+}
+
+/// B104c: Ridge glow on the *outermost* crest only, brightest right under the sun
+/// and fading out sideways, never on inner ridge layers.
+fn apply_ridge_glow(
+    fb: &mut Framebuffer,
+    pal: &Palette,
+    s: &SkyState,
+    skyline: &[i32],
+    horizon_y: i32,
+    night: bool,
+) {
+    if night || pal.sun_glow < 0.05 {
+        return;
+    }
+    let w = fb.w as i32;
+    let sun_x = sun_column(s, w);
+    let reach = 0.18f32;
+    let sun_rim = palette::mix(0xFFEAA0, pal.sun_sky, 0.35);
+    for x in 0..w {
+        let d = (x - sun_x).abs() as f32 / w as f32;
+        if d >= reach {
+            continue;
+        }
+        let top = skyline[x as usize];
+        if top >= horizon_y || top <= 0 {
+            continue;
+        }
+        let k = ((1.0 - d / reach) * pal.sun_glow).clamp(0.0, 1.0);
+        let cur = fb.px()[top as usize * fb.w + x as usize];
+        fb.put(x, top, palette::mix(cur, sun_rim, k * 0.70));
+        if top + 1 < horizon_y && k > 0.30 {
+            let cur1 = fb.px()[(top + 1) as usize * fb.w + x as usize];
+            fb.put(x, top + 1, palette::mix(cur1, sun_rim, k * 0.35));
         }
     }
 }
@@ -726,7 +920,9 @@ fn mist_band(fb: &mut Framebuffer, pal: &Palette, y_top: i32, y_bot: i32, air: u
     if y_bot <= y_top {
         return;
     }
-    let mist = palette::mix(air, pal.horizon, 0.35);
+    // B205 r2: a ground mist is lit like the ground, not like the glowing sky.
+    let _ = air;
+    let mist = palette::mix(ground_air(pal), pal.horizon, 0.12);
     let span = (y_bot - y_top) as f32;
     for y in y_top..y_bot {
         let t = (y - y_top) as f32 / span;
@@ -769,6 +965,7 @@ fn meadow(pal: &Palette) -> u32 {
 /// The strip of distant ground between the far treeline and the land line
 /// (B42b): the map's own ground fades into this, so there is no edge where the
 /// world stops. Mottled meadow (or a crop field), hazier as it recedes.
+#[allow(clippy::too_many_arguments)]
 fn far_ground(
     fb: &mut Framebuffer,
     pal: &Palette,
@@ -778,6 +975,7 @@ fn far_ground(
     night: bool,
     air: u32,
     kind: Ground,
+    night_k: f32,
 ) {
     // Half the ambient tint only: a very warm dusk light turns lit grass brown,
     // which reads as desert at this distance (B42b).
@@ -786,7 +984,25 @@ fn far_ground(
     }
     let w = fb.w as i32;
     let lit = meadow(pal);
-    let grass = palette::mix(lit, palette::rgb(0x68, 0x93, 0x4A), 0.45);
+    let air = if night_k > 0.0 {
+        palette::mix(air, ground_air(pal), night_k)
+    } else {
+        air
+    };
+    let tint_base = |c: u32| -> u32 {
+        if night_k <= 0.0 {
+            return c;
+        }
+        let t = pal.ambient_tint;
+        let dim = if night { 0.55 } else { 1.0 - 0.45 * night_k };
+        let tc = palette::rgb(
+            (palette::r(c) as f32 * t[0] * dim).clamp(0.0, 255.0) as u8,
+            (palette::g(c) as f32 * t[1] * dim).clamp(0.0, 255.0) as u8,
+            (palette::b(c) as f32 * t[2] * dim).clamp(0.0, 255.0) as u8,
+        );
+        palette::mix(c, tc, night_k)
+    };
+    let grass = palette::mix(lit, tint_base(palette::rgb(0x68, 0x93, 0x4A)), 0.45);
     // The far field is lighter and bluer than the near ground; the very top of
     // the strip (under the treeline) is the darkest, the bottom (nearest the
     // map) the lightest, so the map's hazed last row lands on a matching tone.
@@ -794,11 +1010,11 @@ fn far_ground(
         Ground::Meadow => grass,
         // A young crop rather than stubble: the strip is next to the town's
         // fields, and wheat-gold there read as bare sand at dusk.
-        Ground::Field => palette::mix(grass, palette::rgb(0x76, 0x86, 0x52), 0.75),
-        Ground::Sand => palette::mix(palette::rgb(0xE2, 0xC8, 0x96), lit, 0.12),
-        Ground::Snow => palette::mix(palette::rgb(0xEE, 0xF6, 0xFC), lit, 0.10),
-        Ground::Jungle => palette::mix(palette::rgb(0x3A, 0x74, 0x38), lit, 0.25),
-        Ground::Savanna => palette::mix(palette::rgb(0xC4, 0xB0, 0x62), lit, 0.10),
+        Ground::Field => palette::mix(grass, tint_base(palette::rgb(0x76, 0x86, 0x52)), 0.75),
+        Ground::Sand => palette::mix(tint_base(palette::rgb(0xE2, 0xC8, 0x96)), lit, 0.12),
+        Ground::Snow => palette::mix(tint_base(palette::rgb(0xEE, 0xF6, 0xFC)), lit, 0.10),
+        Ground::Jungle => palette::mix(tint_base(palette::rgb(0x3A, 0x74, 0x38)), lit, 0.25),
+        Ground::Savanna => palette::mix(tint_base(palette::rgb(0xC4, 0xB0, 0x62)), lit, 0.10),
     };
     let grey = {
         let l = (0.30 * palette::r(base) as f32
@@ -816,6 +1032,10 @@ fn far_ground(
         Ground::Jungle => 0.20,
         Ground::Meadow => 0.38,
     };
+    // B104: the far ground is in the land's shadow the moment the sun is low —
+    // a lit strip under a dark treeline read as a painted band.
+    let dusk = (0.55 * pal.sun_wash + 0.35 * pal.belt).clamp(0.0, 1.0);
+    let base = palette::shade(base, 1.0 - 0.60 * dusk);
     let near = palette::mix(
         palette::mix(palette::shade(base, 0.86), grey, desat),
         air,
@@ -827,53 +1047,61 @@ fn far_ground(
         if night { 0.34 } else { 0.26 },
     );
     let span = (y_bot - y_top).max(1) as f32;
+    // B220: how far each column's patch rows wander up or down.
+    let wob: Vec<f32> = (0..w + 4).map(|x| 5.0 * (smooth_noise(x as f32 / 37.0, seed ^ 0x0FC4) - 0.5)).collect();
+    let mut patch = (0.5f32, 0.5f32);
     for y in y_top..y_bot {
         let u = (y - y_top) as f32 / span;
-        // Dark under the wood, lighter towards the viewer.
-        let col = palette::mix(far, near, u);
-        // B42f: the strip melts into whatever is *actually* above it, column by
-        // column — the hills at one x, the sky band's haze at another. Blending
-        // towards a fixed air colour still left a step at night (the hills are
-        // darker than the air), which is the straight line the owner saw cutting the
-        // frame. Taking the pixel above makes the first row identical to it by
-        // construction, at any hour, and the strip reaches its own colour ten
-        // rows down.
+        // B104b: make far ground read as distance with natural value steps
+        // and atmospheric depth, not a flat light painted card.
+        // Step 1: Dark grounded footing under the treeline; Step 2: mid rolling fields; Step 3: near ground.
+        let tier_val = if u < 0.28 {
+            0.86 + 0.14 * (u / 0.28)
+        } else if u < 0.62 {
+            0.92 + 0.08 * ((u - 0.28) / 0.34)
+        } else {
+            0.98 + 0.04 * ((u - 0.62) / 0.38)
+        };
+        let step_col = palette::shade(palette::mix(far, near, u), tier_val);
+        // Atmosphere: distant rows take soft depth haze
+        let depth_haze = (1.0 - u).powf(1.6) * if night { 0.18 } else { 0.22 };
+        let col = palette::mix(step_col, air, depth_haze);
+
         for x in 0..w {
-            // B42f: an uneven top edge, so the strip is a distance, not a ruled
-            // band: the far ground rises and falls by a few pixels like the
-            // land it stands for.
-            let wobble = (smooth_noise(x as f32 / 34.0, seed ^ 0x77E1)
-                + 0.5 * smooth_noise(x as f32 / 11.0, seed ^ 0x77E2))
-                * 9.0;
-            let yt = (y as i32 - (y - y_top) + wobble as i32).min(y_bot);
-            if y < yt {
-                continue;
-            }
-            let edge = (((y - yt) as f32) / 10.0).clamp(0.0, 1.0);
-            let above = if yt > 0 {
-                fb.px()[((yt - 1) as usize) * (w as usize) + x as usize]
+            // First 4 rows melt invisibly into whatever is directly above (hills or haze)
+            // without leaving transparent holes (fixing B102 defect 006).
+            let edge = ((y - y_top) as f32 / 4.0).clamp(0.0, 1.0);
+            let above = if y_top > 0 {
+                fb.px()[((y_top - 1) as usize) * (w as usize) + x as usize]
             } else {
                 air
             };
-            // Meadow texture, not a flat card: mottled clumps plus a 1-px
-            // grass tick here and there. The clump hash takes both axes, or the
-            // strip comes out in vertical stripes.
+            // Subtle field patchwork and rolling meadow contour modulation (B104b)
+            // B220: soft patches with wandering edges. The old patchwork was
+            // 32x7 px blocks a step lighter or darker: rows of rectangles that
+            // read as straight strata across the whole far plain.
+            // (Sampled every 4 px and eased between: the patches are tens of
+            // px across, and a 2-D noise per pixel doubled the strip's cost.)
+            if x % 4 == 0 {
+                let at = |x: i32| {
+                    let wy = y as f32 + wob.get(x as usize).copied().unwrap_or(0.0);
+                    noise2(x as f32 / 43.0, wy / 4.5, seed ^ 0x0FC3)
+                };
+                patch = (at(x), at(x + 4));
+            }
+            let field = patch.0 + (patch.1 - patch.0) * (x % 4) as f32 * 0.25;
             let n = hash(x as i64 / 3 + (y as i64 / 2) * 977, seed ^ 0x0FC0);
             let tick = hash(x as i64 + y as i64 * 31, seed ^ 0x0FC1);
-            let mut c = if n > 0.84 {
-                palette::shade(col, 1.06)
-            } else if n < 0.12 {
-                palette::shade(col, 0.94)
-            } else {
-                col
-            };
-            if tick > 0.93 {
-                c = palette::shade(c, 0.92);
-            } else if tick < 0.04 {
-                c = palette::shade(c, 1.06);
+            let mut c = palette::shade(col, 1.0 + 0.09 * (field - 0.5));
+            if n > 0.88 {
+                c = palette::shade(c, 1.05);
+            } else if n < 0.10 {
+                c = palette::shade(c, 0.95);
             }
-            // ...and melt towards the pixel above: the top rows are the only
-            // place the two layers meet, and they must meet invisibly.
+            if tick > 0.94 {
+                c = palette::shade(c, 0.92);
+            }
+            // Melt top rows into the layer above for a seamless natural horizon
             if edge < 1.0 {
                 c = palette::mix(above, c, edge);
             }
@@ -897,7 +1125,7 @@ fn forest_edge(
 ) {
     // Heights and crown widths scale with the sky band, so a short frame gets a
     // short wood. (haze, min height, max height, crown width, step)
-    let u = (band as f32 / 144.0).clamp(0.5, 2.4);
+    let u = (band as f32 / 144.0).clamp(0.5, 2.4) * render::worldscale::tile_k() as f32;
     let rows: [(f32, i32, i32, i32, i32); 3] = [
         (0.62, (8.0 * u) as i32, (17.0 * u) as i32, (9.0 * u) as i32, (3.0 * u) as i32),
         (0.46, (13.0 * u) as i32, (26.0 * u) as i32, (12.0 * u) as i32, (4.0 * u) as i32),
@@ -1028,7 +1256,7 @@ fn far_fields(fb: &mut Framebuffer, pal: &Palette, seed: u64, y_top: i32, y_bot:
         let v = d / (ch * squash);
         let cv = v.floor();
         // Pale with distance, and always a little of the sky in it.
-        let pale = 0.30 + 0.42 * dist;
+        let pale = 0.08 + 0.12 * dist;
         for x in 0..w {
             // The 2:1 skew: a field's edge runs two pixels across for one up,
             // so the patchwork follows the ground it belongs to.
@@ -1048,7 +1276,7 @@ fn far_fields(fb: &mut Framebuffer, pal: &Palette, seed: u64, y_top: i32, y_bot:
             let l = (0.30 * palette::r(col) as f32
                 + 0.59 * palette::g(col) as f32
                 + 0.11 * palette::b(col) as f32) as u8;
-            col = palette::mix(col, palette::rgb(l, l, l) as u32, 0.40);
+            col = palette::mix(col, palette::rgb(l, l, l) as u32, 0.10);
             // Fine texturing fades out with distance: near fields show a hint of
             // furrow, far ones are flat paint.
             if dist < 0.55 {
@@ -1099,17 +1327,37 @@ fn sea_to_horizon(
     // The near water matches the tint the scene puts on its own sea (B21), so
     // the sky's sea meets the map's without a step; the far edge is almost the
     // colour of the sky.
-    let near = palette::mix(haze(0x2E6E8C, pal, air, 0.06, night), air, 0.22);
+    // B302: at night the near sea is the palette's own water brought down to the
+    // level the scene bakes its night sea at. The day base (0x2E6E8C) scaled by
+    // the night ambient came out a flat, bluer block — much darker than the map's
+    // water below the land line — so the islands and lagoon night sheets showed a
+    // band across the sea with a hard edge under the horizon.
+    let near = if night {
+        palette::shade(pal.water, 0.52)
+    } else {
+        palette::mix(haze(0x2E6E8C, pal, air, 0.06, night), air, 0.22)
+    };
     // B99d: 0.62 of the hour's air turned the far sea into a brown band at dusk
     // (the warm horizon mixed over a blue sea). It reflects the sky, so it keeps
     // more of its own water.
-    let far = palette::mix(haze(0x54859E, pal, air, 0.20, night), air, 0.46);
+    let far = if night {
+        // A moonlit sea still takes a little of the sky's air up high, but it is
+        // water, not haze (B302).
+        palette::mix(near, air, 0.30)
+    } else {
+        palette::mix(haze(0x54859E, pal, air, 0.20, night), air, 0.46)
+    };
     let span = (horizon_y - top).max(1) as f32;
+    let gair = if night { near } else { palette::mix(near, ground_air(pal), 0.18) };
     for y in top..=horizon_y.min(fb.h as i32 - 1) {
         let u = (y - top) as f32 / span;
         let c = palette::mix(far, near, u);
         // The last rows dissolve into the air, so where the sea meets the
         // fading near ground it is mist, not a painted band.
+        // B205 r2: the mist runs on into the *near* water's colour (a touch of
+        // ground-level air in it), so the sea darkens steadily towards the land
+        // line. Mixing towards the sky's air re-lightened the last rows: a pale
+        // flat band across the sea at every low sun, and the land faded into it.
         let mist = if u > 0.74 { (u - 0.74) / 0.26 * 0.75 } else { 0.0 };
         for x in 0..w {
             // A soft 2-px ripple every few rows keeps the water from being paint.
@@ -1118,7 +1366,7 @@ fn sea_to_horizon(
                 rx = palette::shade(c, 1.05);
             }
             if mist > 0.0 {
-                rx = palette::mix(rx, air, mist);
+                rx = palette::mix(rx, gair, mist);
             }
             fb.put(x, y, rx);
         }
@@ -1328,6 +1576,125 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod b162_tests {
+    use super::*;
+
+    #[test]
+    fn the_ranges_have_no_vertical_steps() {
+        // B183: the face light and the gully noise change by small steps from
+        // one column (or row) to the next, whatever the slope, wherever the sun.
+        let (w, sun_x) = (7040, 3000);
+        let mut worst = 0.0f32;
+        for slope_i in -40..=40 {
+            let slope = slope_i as f32 * 0.5;
+            for x in 2900..3100 {
+                let a = face_light(slope, 20.0, x, sun_x, w);
+                let b = face_light(slope, 20.0, x + 1, sun_x, w);
+                let c = face_light(slope + 0.5, 20.0, x, sun_x, w);
+                worst = worst.max((a - b).abs()).max((a - c).abs());
+            }
+        }
+        assert!(worst < 0.05, "the face light jumps by {worst} between neighbours");
+        let mut worst = 0.0f32;
+        for y in 0..60 {
+            for x in 0..400 {
+                let (fx, fy) = (x as f32 / 22.0, y as f32 / 9.0);
+                let a = noise2(fx, fy, 7);
+                worst = worst.max((a - noise2(fx + 1.0 / 22.0, fy, 7)).abs());
+                worst = worst.max((a - noise2(fx, fy + 1.0 / 9.0, 7)).abs());
+            }
+        }
+        assert!(worst < 0.2, "the gully noise steps by {worst}");
+    }
+
+    /// B220: the desert's far plain has no long pale crest lines. A crest is a
+    /// pale pixel over a darker one (lit sand over its lee); follow each one
+    /// to the right, a row up or down at most per column, and no chain may run
+    /// for hundreds of px: the old crests ran on as straight pale strata
+    /// across the whole width.
+    #[test]
+    fn the_desert_far_plain_has_no_long_crest_lines() {
+        use render::horizon::Horizon;
+        let s = crate::state(1_782_014_400_000 + 13 * 3_600_000, 41.0, -75.0);
+        let pal = crate::palette(&s);
+        let (w, h) = (3000usize, 440usize);
+        let hy = 430i32;
+        let fg = render::horizon::far_ground_h(hy) as usize;
+        let lum = |c: u32| 0.30 * palette::r(c) as f32 + 0.59 * palette::g(c) as f32 + 0.11 * palette::b(c) as f32;
+        for seed in [3u64, 11, 41] {
+            let mut fb = Framebuffer::new(w, h);
+            fb.reset_clip();
+            fb.clear(palette::TRANSPARENT);
+            draw(&s, &pal, &mut fb, seed, hy, 0, Horizon::Dunes);
+            let (y0, y1) = (hy as usize - fg, hy as usize - 1);
+            let crest = |x: usize, y: usize| lum(fb.px()[y * w + x]) - lum(fb.px()[(y + 1) * w + x]) > 12.0;
+            let mut prev = vec![0usize; h];
+            let mut longest = 0usize;
+            for x in 0..w {
+                let mut cur = vec![0usize; h];
+                for y in y0..y1 {
+                    if crest(x, y) {
+                        let best = prev[y - 1].max(prev[y]).max(prev[y + 1]);
+                        cur[y] = best + 1;
+                        longest = longest.max(cur[y]);
+                    }
+                }
+                prev = cur;
+            }
+            assert!(longest < 200, "seed {seed}: a crest line runs on for {longest} px");
+        }
+    }
+
+    /// B162: far ranges are paler (closer to the air) than near ones, and a range is
+    /// never pure white or black.
+    #[test]
+    fn far_ranges_are_paler_than_near_ones() {
+        let pal = crate::palette::palette(&crate::state(1_782_014_400_000 + 12 * 3_600_000, 41.0, -75.0));
+        let air = air_colour(&pal);
+        let lum = |c: u32| palette::r(c) as i32 + palette::g(c) as i32 + palette::b(c) as i32;
+        let far = range_col(0x6C7C98, &pal, air, 0.85, false, 0x4E5A74, 0.5);
+        let near = range_col(0x6C7C98, &pal, air, 0.30, false, 0x4E5A74, 0.5);
+        let d = |c: u32| (lum(c) - lum(air)).abs();
+        assert!(d(far) < d(near), "far {far:06x} should sit closer to the air {air:06x} than near {near:06x}");
+        let snow = snow_col(&pal, air, 0.5, false, true);
+        assert!(lum(snow) < 3 * 255 && lum(snow) > 3 * 120);
+    }
+
+    /// B255: `far_ground` at night must be dark (no un-tinted daytime grass/sand/snow),
+    /// including under overcast/rain/fog where `star_alpha` is reduced by cloud cover.
+    #[test]
+    fn far_ground_is_dark_at_night() {
+        use render::horizon::Horizon;
+        let ms_day = crate::clock_ms(Some("12:00"), Some("2026-06-21"), 0.0);
+        let ms_night = crate::clock_ms(Some("23:30"), Some("2026-06-21"), 0.0);
+        let s_day = crate::state(ms_day, 51.48, 0.0);
+        let s_night = crate::state(ms_night, 51.48, 0.0);
+        let mut s_overcast = s_night;
+        s_overcast.cloud = 1.0;
+        let p_day = crate::palette(&s_day);
+        let p_night = crate::palette(&s_night);
+        let p_overcast = crate::palette(&s_overcast);
+        let (w, h, hy) = (400usize, 140usize, 130i32);
+        let fg = render::horizon::far_ground_h(hy) as usize;
+        let lum = |c: u32| 0.2126 * palette::r(c) as f32 + 0.7152 * palette::g(c) as f32 + 0.0722 * palette::b(c) as f32;
+        for hz in [Horizon::Forest, Horizon::Dunes, Horizon::SnowRidges] {
+            let mut fb_d = Framebuffer::new(w, h);
+            let mut fb_n = Framebuffer::new(w, h);
+            let mut fb_o = Framebuffer::new(w, h);
+            draw(&s_day, &p_day, &mut fb_d, 7, hy, 0, hz);
+            draw(&s_night, &p_night, &mut fb_n, 7, hy, 0, hz);
+            draw(&s_overcast, &p_overcast, &mut fb_o, 7, hy, 0, hz);
+            let y = (hy as usize) - fg / 2;
+            let ld = lum(fb_d.px()[y * w + w / 2]);
+            let ln = lum(fb_n.px()[y * w + w / 2]);
+            let lo = lum(fb_o.px()[y * w + w / 2]);
+            assert!(ln < ld * 0.35 && ln < 40.0, "{hz:?}: night lum {ln:.1} vs day {ld:.1}");
+            assert!(lo < ld * 0.35 && lo < 40.0, "{hz:?}: overcast night lum {lo:.1} vs day {ld:.1}");
         }
     }
 }

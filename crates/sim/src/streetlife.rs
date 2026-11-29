@@ -49,8 +49,10 @@ impl Sim {
         if self.era() < Era::Town || self.lots.len() < 30 || self.ending_underway() {
             return out;
         }
-        let hour = (self.time / 3600.0).rem_euclid(24.0);
-        let day = (self.time / 86400.0).floor() as i64;
+        let hour = self.hod();
+        // B241: the day index is the motion clock's, like the hour and the
+        // weekday above (every item here is a pure function of that clock).
+        let day = (self.motion_time() / 86400.0).floor() as i64;
         let weekday = self.weekday() as i64;
         let weekend = weekday == 0 || weekday == 6;
         let plaza = self

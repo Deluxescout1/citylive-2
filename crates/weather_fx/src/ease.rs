@@ -104,6 +104,11 @@ pub struct IntensityEase {
     shadow: Ease,
     dust: Ease,
     storm: Ease,
+    hail: Ease,
+    gale: Ease,
+    blizzard: Ease,
+    heat: Ease,
+    cold: Ease,
     primed: bool,
 }
 
@@ -122,7 +127,19 @@ impl IntensityEase {
             self.shadow = Ease::at(raw.shadow);
             self.dust = Ease::at(raw.dust);
             self.storm = Ease::at(if raw.thunder { 1.0 } else { 0.0 });
+            self.hail = Ease::at(raw.hail);
+            self.gale = Ease::at(raw.gale);
+            self.blizzard = Ease::at(raw.blizzard);
+            self.heat = Ease::at(raw.heat);
+            self.cold = Ease::at(raw.cold);
         }
+        // B153a: hail comes and goes in minutes (a burst), the gale builds with
+        // the front, heat and cold follow the day over a long half hour.
+        self.hail.step(raw.hail, dt, pick(raw.hail, self.hail.x, 8.0, 30.0));
+        self.gale.step(raw.gale, dt, 45.0);
+        self.blizzard.step(raw.blizzard, dt, 60.0);
+        self.heat.step(raw.heat, dt, 300.0);
+        self.cold.step(raw.cold, dt, 300.0);
         self.rain.step(raw.rain, dt, pick(raw.rain, self.rain.x, t.rain_up, t.rain_down));
         self.snow.step(raw.snow, dt, pick(raw.snow, self.snow.x, t.snow_up, t.snow_down));
         self.fog.step(raw.fog, dt, pick(raw.fog, self.fog.x, t.fog_up, t.fog_down));
@@ -142,6 +159,14 @@ impl IntensityEase {
             thunder: self.storm.x > 0.5,
             dust: self.dust.x,
             wind_x: raw.wind_x,
+            hail: self.hail.x,
+            glaze: raw.glaze,
+            grains: raw.grains,
+            gale: self.gale.x,
+            blizzard: self.blizzard.x,
+            heat: self.heat.x,
+            cold: self.cold.x,
+            showers: raw.showers,
         }
     }
 

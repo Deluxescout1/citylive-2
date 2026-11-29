@@ -85,6 +85,13 @@ pub enum PropKind {
     PoliceCar,
     /// A post van.
     PostVan,
+    /// B123 stage 2: the demolition crew's excavator clearing a burnt-out
+    /// plot; `dir` the side it works from (0 +x, 1 +y, 2 -x, 3 -y: its arm
+    /// reaches the other way, into the rubble), `v` the clearing 0..255.
+    Excavator,
+    /// B124: the village constable's blue lamp on its bracket by the door,
+    /// with the small white POLICE board under it.
+    BlueLamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,7 +115,11 @@ pub struct FireLook {
     pub level: u8,
     /// Wall height in px (from the scene's own object).
     pub wall: i32,
-    /// 0 smoke only, 1 flames, 2 aftermath (the smoke has thinned, crews work).
+    /// Storeys (B123 stage 2: the windows of a building that recorded no
+    /// panes are laid out by them).
+    pub storeys: u8,
+    /// 0 smoke only, 1 flames, 2 aftermath (the smoke has thinned, crews work),
+    /// 3 a burnt-down shell smouldering (`u` 0..1 through its standing).
     pub stage: u8,
     /// 0..1 through the stage.
     pub u: f32,
@@ -117,6 +128,12 @@ pub struct FireLook {
 /// An industrial chimney's plume.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stack {
+    /// The works' own tile (the lot anchor), to find its sprite's true height.
+    pub ax: i32,
+    pub ay: i32,
+    /// The screen point the plume leaves from, once the scene has found the top
+    /// of the works' own sprite (set by the scene, `None` from the sim).
+    pub at: Option<(f32, f32)>,
     pub x: f32,
     pub y: f32,
     pub level: u8,
@@ -154,7 +171,7 @@ impl CivicDyn {
         !self.fires.is_empty()
             || !self.stacks.is_empty()
             || self.props.iter().any(|p| {
-                matches!(p.kind, PropKind::Sax | PropKind::Notes | PropKind::Engine | PropKind::Truck | PropKind::Cat | PropKind::Rod)
+                matches!(p.kind, PropKind::Sax | PropKind::Notes | PropKind::Engine | PropKind::Truck | PropKind::Cat | PropKind::Rod | PropKind::Excavator)
             })
     }
 }
@@ -286,7 +303,7 @@ pub fn civic_dressing(fb: &mut Framebuffer, cam: &Camera, o: &crate::city::CityO
         ObjKind::Landmark(K::FireStation) => 5,
         _ => return,
     };
-    let base = o.level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = o.level as i32 * crate::iso::height_unit();
     // The two faces the camera sees are +y (front 1) and +x (front 0). Put the
     // forecourt on the +y face unless the street is on +x.
     let on_x = o.front % 4 == 0;
@@ -364,7 +381,7 @@ pub fn rally_static(fb: &mut Framebuffer, cam: &Camera, sq: &crate::spectacle::S
     crate::spectacle::stage(fb, cam, sq.stage_rect(), sq.level);
     // A slate-coloured banner on the stage's back wall, one each side.
     let (x0, y0, x1, _y1) = sq.stage_rect();
-    let base = sq.level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = sq.level as i32 * crate::iso::height_unit();
     for (i, c) in slates.iter().enumerate() {
         let xa = if i == 0 { x0 + 0.1 } else { x1 - 0.55 };
         let q = [
@@ -382,23 +399,30 @@ pub fn rally_static(fb: &mut Framebuffer, cam: &Camera, sq: &crate::spectacle::S
 // Props (per composite, depth-tested)
 // ---------------------------------------------------------------------------
 
-/// An election poster on an A-frame: the slate's colour on top, a pale board
-/// with a candidate's head and shoulders, and a bar of print.
+/// An election poster on a stake: the slate's colour on top, a pale board with
+/// a candidate's head and shoulders, a bar of print, on two wooden legs that
+/// stand on the ground (with their shadow). B161: it was an 18x24 board, taller
+/// than the people it was meant to persuade, with two stubs at its corners and
+/// nothing under it, so it floated over the square like an icon. At the product
+/// view's scale (a person is ~13 px) it is a 9x11 board on 4 px legs.
 pub fn poster(p: &mut Pen, sx: i32, sy: i32, slate: Color) {
-    // B52b: twice the size and a dark outline, so it reads at 1x.
     let wood = rgb(0x4a, 0x38, 0x28);
     let ink = rgb(0x20, 0x1c, 0x1c);
-    p.rect(sx - 8, sy - 2, 2, 2, wood);
-    p.rect(sx + 6, sy - 2, 2, 2, wood);
-    p.rect(sx - 9, sy - 25, 18, 24, ink);
-    p.rect(sx - 8, sy - 24, 16, 22, rgb(0xff, 0xfc, 0xf0));
-    p.rect(sx - 8, sy - 24, 16, 6, slate);
-    p.rect(sx - 8, sy - 24, 16, 1, palette::shade(slate, 1.3));
-    p.rect(sx - 2, sy - 16, 5, 5, rgb(0xe0, 0xb4, 0x88));
-    p.rect(sx - 2, sy - 16, 5, 2, ink);
-    p.rect(sx - 6, sy - 11, 13, 4, palette::shade(slate, 0.75));
-    p.rect(sx - 6, sy - 6, 13, 2, ink);
-    p.rect(sx - 4, sy - 3, 9, 1, rgb(0x70, 0x6c, 0x68));
+    // Its shadow on the ground, and the legs standing in it.
+    for dx in -5..=5 {
+        p.blend(sx + dx + 2, sy, rgb(0x10, 0x18, 0x10), 0.28);
+    }
+    p.rect(sx - 3, sy - 4, 1, 4, wood);
+    p.rect(sx + 2, sy - 4, 1, 4, wood);
+    // The board.
+    p.rect(sx - 5, sy - 15, 11, 12, ink);
+    p.rect(sx - 4, sy - 14, 9, 10, rgb(0xff, 0xfc, 0xf0));
+    p.rect(sx - 4, sy - 14, 9, 3, slate);
+    p.rect(sx - 4, sy - 14, 9, 1, palette::shade(slate, 1.3));
+    p.rect(sx - 1, sy - 10, 3, 3, rgb(0xe0, 0xb4, 0x88));
+    p.rect(sx - 1, sy - 10, 3, 1, ink);
+    p.rect(sx - 3, sy - 7, 7, 2, palette::shade(slate, 0.75));
+    p.rect(sx - 3, sy - 5, 7, 1, rgb(0x70, 0x6c, 0x68));
 }
 
 /// A cat sitting on a ridge, facing left or right; at night its eyes glow.
@@ -540,6 +564,36 @@ pub fn barrier(p: &mut Pen, sx: i32, sy: i32) {
     }
 }
 
+/// B124: the constable's office: a blue lamp on a post by the door (lit from
+/// dusk), a white board with a navy band under it. About 2.4 m tall at the
+/// person's ratio.
+pub fn blue_lamp(p: &mut Pen, sx: i32, sy: i32, glow: f32) {
+    let post = rgb(0x2a, 0x2c, 0x34);
+    p.rect(sx, sy - 22, 1, 22, post);
+    p.rect(sx - 1, sy - 1, 3, 1, post);
+    // The lamp: a blue box with a white cap.
+    let lit = glow > 0.3;
+    let lamp = if lit { rgb(0x6c, 0xb4, 0xff) } else { rgb(0x2c, 0x5c, 0xb8) };
+    p.rect(sx - 2, sy - 27, 5, 5, lamp);
+    p.rect(sx - 1, sy - 26, 3, 3, palette::shade(lamp, 1.25));
+    p.rect(sx - 2, sy - 28, 5, 1, rgb(0xf0, 0xf0, 0xf4));
+    if lit {
+        // The glow: a soft blue disc on the wall and the step behind it.
+        for dy in -9..=9i32 {
+            for dx in -9..=9i32 {
+                let d = ((dx * dx + dy * dy) as f32).sqrt();
+                if d > 2.5 && d < 9.0 {
+                    p.blend(sx + dx, sy - 25 + dy, lamp, 0.42 * (1.0 - d / 9.0));
+                }
+            }
+        }
+    }
+    // The board.
+    p.rect(sx - 5, sy - 18, 11, 5, rgb(0xf4, 0xf4, 0xf8));
+    p.rect(sx - 5, sy - 16, 11, 1, rgb(0x22, 0x36, 0x6e));
+    p.rect(sx - 4, sy - 17, 9, 1, rgb(0x22, 0x36, 0x6e));
+}
+
 /// A truck on the road: `kind` 0 repair crew (yellow, amber beacon), 1 post
 /// van (white with a red band), 2 police car (white, blue lights).
 pub fn vehicle(p: &mut Pen, sx: i32, sy: i32, kind: u8, along_x: bool, t: f32, glow: f32) {
@@ -618,147 +672,478 @@ pub fn engine(p: &mut Pen, sx: i32, sy: i32, t: f32, toward: (i32, i32)) {
 // Fire, smoke, haze
 // ---------------------------------------------------------------------------
 
-/// A puff of smoke: a dithered disc fading outwards.
+/// A puff of smoke: a clean pixel-art blob, two tones (lit upper left, shaded
+/// lower right), a hard edge and no dither (D151). It fades by being thinner
+/// (`alpha`), never by speckle.
 fn puff(p: &mut Pen, cx: f32, cy: f32, r: f32, col: Color, alpha: f32) {
     let (x0, x1) = ((cx - r).floor() as i32, (cx + r).ceil() as i32);
     let (y0, y1) = ((cy - r).floor() as i32, (cy + r).ceil() as i32);
+    let a = (alpha * 1.3).clamp(0.0, 0.8);
+    if a < 0.05 {
+        return;
+    }
+    let lit = palette::shade(col, 1.25);
+    let shade = palette::shade(col, 0.8);
     for y in y0..=y1 {
         for x in x0..=x1 {
             let (dx, dy) = (x as f32 - cx, y as f32 - cy);
-            let d = (dx * dx + dy * dy).sqrt() / r;
-            if d > 1.0 {
+            if dx * dx + dy * dy > r * r {
                 continue;
             }
-            // Ordered dither on the rim keeps the edge pixel-art, not a blur.
-            let thr = ((x & 1) * 2 + (y & 1)) as f32 / 4.0;
-            let a = alpha * (1.0 - d * d * 0.6);
-            if a > thr * 0.25 {
-                p.blend(x, y, col, (a * 1.5).clamp(0.0, 0.85));
-            }
+            let c = if dx + dy < -r * 0.35 { lit } else if dx + dy > r * 0.45 { shade } else { col };
+            p.blend(x, y, c, a);
         }
     }
 }
+
+/// D211: a smoke puff lit from below by the fire: its lower half warms toward
+/// a dull orange by `under` (0..1), most at the bottom edge.
+fn puff_lit(p: &mut Pen, cx: f32, cy: f32, r: f32, col: Color, alpha: f32, under: f32) {
+    if under < 0.03 {
+        puff(p, cx, cy, r, col, alpha);
+        return;
+    }
+    let (x0, x1) = ((cx - r).floor() as i32, (cx + r).ceil() as i32);
+    let (y0, y1) = ((cy - r).floor() as i32, (cy + r).ceil() as i32);
+    let a = (alpha * 1.3).clamp(0.0, 0.8);
+    if a < 0.05 {
+        return;
+    }
+    let lit = palette::shade(col, 1.25);
+    let shade = palette::shade(col, 0.8);
+    let glow = rgb(0xc8, 0x5a, 0x22);
+    let under = under.min(1.0);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            if dx * dx + dy * dy > r * r {
+                continue;
+            }
+            let c = if dx + dy < -r * 0.35 { lit } else if dx + dy > r * 0.45 { shade } else { col };
+            let low = (dy / r.max(0.5)).clamp(0.0, 1.0);
+            let c = palette::mix(c, glow, under * (0.25 + 0.75 * low) * 0.85);
+            p.blend(x, y, c, a);
+        }
+    }
+}
+
+/// How far through a blaze the roof falls in. The same moment the sim swaps
+/// the standing building for the burnt shell (`sim::ending_fx::FIRE_COLLAPSE`).
+const COLLAPSE: f32 = 0.5;
 
 /// One flame: a licking tongue, red at the base, orange, then a yellow tip.
-fn flame(p: &mut Pen, x: i32, y: i32, size: f32, t: f32, seed: f32) {
-    let flick = ((t * 11.0 + seed * 7.0).sin() * 0.5 + 0.5) * 0.4 + 0.8;
-    let h = (13.0 * size * flick) as i32;
-    let w = 6.0 * size;
-    let sway = ((t * 6.0 + seed * 3.0).sin() * 1.6) as i32;
+/// Its height and lean are re-rolled about nine times a second, the way flame
+/// jumps, with a smooth sway between; `lean` is the wind bending the tip.
+fn flame(p: &mut Pen, x: i32, y: i32, size: f32, t: f32, seed: f32, lean: f32, max_h: i32) {
+    let w = (6.0 * size).max(3.0);
+    let h = ((13.0 * size) as i32).min(max_h).max(3);
+    lick(p, x as f32 - w * 0.5, x as f32 + w * 0.5, y, h, t, seed, lean, 1.0);
+}
+
+/// B123 stage 2: a sheet of flame rolling out of an opening `x0..x1` at
+/// `base` and up the wall, `h` px at full height. Not a sticker: the edge is
+/// ragged and re-rolled about nine times a second, the sheet splits into two
+/// or three licks above its middle, a lick sometimes tears off and floats a
+/// few px above the tip, and the whole sheet sways and bends downwind. The
+/// colours run white-yellow at the root, orange, red at the edges and the
+/// tips; `heat` (0..1) cools it (a fire getting going or dying back).
+fn lick(p: &mut Pen, x0: f32, x1: f32, base: i32, h: i32, t: f32, seed: f32, lean: f32, heat: f32) {
+    if h < 2 || x1 - x0 < 1.0 {
+        return;
+    }
+    let tq = (t * 9.0 + seed * 13.0).floor() as i32;
+    let sd = (seed * 977.0) as i32;
+    let jump = h01(tq, sd, 0x51);
+    let flick = 0.72 + 0.4 * jump + 0.18 * (t * 5.3 + seed * 7.0).sin();
+    // (The flicker only ever shortens a tongue: callers cap the height.)
+    let h = ((h as f32) * flick.min(1.0)).round().max(2.0) as i32;
+    let mid = (x0 + x1) * 0.5;
+    let half0 = (x1 - x0) * 0.5;
+    // Where the sheet splits: two licks, sometimes three.
+    let licks = 2 + (h01(tq, sd, 0x55) > 0.6) as i32;
+    let sway_ph = t * 6.0 + seed * 3.0;
+    let hot = heat.clamp(0.0, 1.0);
+    let white = rgb(0xff, 0xf4, 0xb8);
+    let yellow = rgb(0xff, 0xd8, 0x48);
+    let orange = rgb(0xff, 0x8c, 0x1c);
+    let red = rgb(0xd8, 0x38, 0x14);
+    let deep = rgb(0x9c, 0x20, 0x10);
     for k in 0..h {
-        let f = k as f32 / h.max(1) as f32;
-        // Bulges low, narrows to a point.
-        let half = (w * 0.5 * (std::f32::consts::PI * f.powf(0.75)).sin().max(0.0) * (1.0 - f * 0.4)).round() as i32;
-        let off = (sway as f32 * f * f) as i32;
-        for dx in -half..=half {
-            let core = dx.abs() * 3 <= half * 2;
-            let c = if f < 0.3 {
-                rgb(0xd0, 0x28, 0x1c)
-            } else if f < 0.62 {
-                if core { rgb(0xff, 0x90, 0x24) } else { rgb(0xe8, 0x50, 0x1c) }
-            } else if core {
-                rgb(0xff, 0xe0, 0x50)
+        let f = k as f32 / h as f32;
+        // The sheet narrows upward, bulging a little just above the opening.
+        let bulge = 1.0 + 0.25 * (std::f32::consts::PI * (f * 1.6).min(1.0)).sin();
+        let ragged = 0.75 + 0.5 * h01(tq * 7 + k, sd, 0x52);
+        let half = half0 * bulge * (1.0 - f).powf(0.8) * ragged + 0.5;
+        let off = lean * f * f * 4.0 + (sway_ph + f * 3.5).sin() * f * 1.8 + (jump - 0.5) * f * 3.0;
+        let cx = mid + off;
+        let (lo, hi) = ((cx - half).round() as i32, (cx + half).round() as i32);
+        for x in lo..=hi {
+            let rel = (x as f32 - cx) / half.max(0.5);
+            // Above the middle the sheet tears into licks: gaps between them.
+            if f > 0.45 {
+                let lane = ((rel + 1.0) * 0.5 * licks as f32).fract();
+                let gap = (f - 0.45) / 0.55 * 0.9;
+                if (lane - 0.5).abs() > 0.5 - gap * 0.5 {
+                    continue;
+                }
+            }
+            let edge = rel.abs();
+            let c = if f < 0.18 && edge < 0.55 {
+                if hot > 0.6 { white } else { yellow }
+            } else if f < 0.45 {
+                if edge < 0.45 { yellow } else if edge < 0.8 { orange } else { red }
+            } else if f < 0.8 {
+                if edge < 0.35 { orange } else { red }
+            } else if edge < 0.5 {
+                red
             } else {
-                rgb(0xff, 0x9c, 0x28)
+                deep
             };
-            p.put(x + dx + off, y - k, c);
+            let c = if hot < 0.45 && c == white { yellow } else if hot < 0.3 && c == yellow { orange } else { c };
+            p.put(x, base - k, c);
+        }
+    }
+    // A torn-off lick floating above the tip now and then.
+    if h01(tq, sd, 0x57) > 0.55 && h > 6 {
+        let lift = 2 + (h01(tq, sd, 0x58) * 4.0) as i32;
+        let x = (mid + lean * 4.0 + (h01(tq, sd, 0x59) - 0.5) * half0) as i32;
+        let y = base - h - lift;
+        p.put(x, y, red);
+        p.put(x, y - 1, deep);
+        if half0 > 3.0 {
+            p.put(x + 1, y, orange);
         }
     }
 }
 
-/// A building on fire: windows ablaze on the two visible faces, flames over the
-/// roof, and the smoke column leaning with the wind. `stage` 0 is the first
-/// smoke only, 1 the blaze, 2 the aftermath (a few embers, thinning smoke).
-pub fn fire(p: &mut Pen, cam: &Camera, f: &FireLook, t: f32, wind: (f32, f32), glow: f32) {
+/// One window pane of the building on fire: its screen box and its exact glass
+/// pixels (the art's own, so a blown-out window matches the glass).
+#[derive(Clone, Debug)]
+pub struct FirePane {
+    pub rect: Rect,
+    pub px: Vec<(i32, i32)>,
+}
+
+/// One window's fire: when it catches, how hot it gets, when it dies.
+struct PaneFire {
+    ignite: f32,
+    out: f32,
+    /// 0.6..1.3: how big this window's flames run.
+    vigour: f32,
+    /// Floors above the first window that caught (negative below it).
+    floor: i32,
+}
+
+/// A building on fire. Everything is a function of the sim's fire state:
+/// `stage` 0 the first smoke, 1 the blaze with `u` the sim's progress through
+/// it, 2 the aftermath (the shell smoulders, the last licks die, crews work),
+/// 3 a burnt-down shell standing (smoke, a few embers).
+///
+/// B123 stage 2: the fire starts in **one window** low on the building and
+/// **climbs floor by floor** (a fire spreads up: the floor above catches long
+/// before the next bay along, the floor below hardly at all). Each window
+/// first seeps smoke at its top, then its glass goes and **flame rolls out of
+/// the top of the opening and up the wall** — a ragged sheet that splits into
+/// licks, its own size and rhythm per window — reaching into the window above
+/// once the room is fully alight. **Soot chars the wall above** each window,
+/// spreading and darkening the longer it burns, and stays when the window is
+/// out. **Smoke pours** from the burning windows up the face and from the roof
+/// once the top floor goes, joining a dark column that leans downwind; the
+/// roof itself catches and falls in at [`COLLAPSE`]. The fire dies back where
+/// it started first.
+pub fn fire(p: &mut Pen, cam: &Camera, f: &FireLook, t: f32, wind: (f32, f32), glow: f32, panes: &[FirePane]) -> crate::firelight::FireGlow {
+    let _ = cam;
+    // D211: what is alight, for the fire's light.
+    let mut lit = crate::firelight::FireGlow::default();
     let wall_key = p.key;
-    let base = f.level as i32 * crate::iso::HEIGHT_UNIT;
-    let wall = f.wall.max(16);
-    let top = base + wall;
-    let (cx, cy) = (f.x as f32 + f.w as f32 * 0.5, f.y as f32 + f.h as f32 * 0.5);
-    let roof = cam.project(cx, cy, top);
-    let (rx, ry) = (roof.0 as i32, roof.1 as i32);
-    // Intensity of the blaze 0..1.
-    let burn = match f.stage {
-        0 => 0.0,
-        1 => (f.u * 6.0).min(1.0) * (1.0 - ((f.u - 0.7).max(0.0) / 0.3) * 0.7),
-        _ => 0.0,
+    // How far through the whole fire we are, 0..1: the blaze is the middle.
+    let p01 = match f.stage {
+        0 => f.u * 0.05,
+        1 => f.u,
+        _ => 1.0,
     };
-    if burn > 0.02 {
-        // Window flames along the +y face and the +x face.
-        let faces: [(f32, f32, f32, f32); 2] = [
-            (f.x as f32 + 0.5, (f.y + f.h) as f32 - 0.5, (f.w as f32 - 1.0).max(0.4), 0.0),
-            ((f.x + f.w) as f32 - 0.5, f.y as f32 + 0.5, 0.0, (f.h as f32 - 1.0).max(0.4)),
-        ];
-        let mut n = 0;
-        for (fx0, fy0, dx, dy) in faces {
-            let cols = ((dx + dy) * 1.2).round().max(2.0) as i32;
-            for c in 0..cols {
-                for row in 0..((wall / 20).clamp(1, 2)) {
-                    let h = h01(c + n * 13, row, f.x as u32 * 31 + f.y as u32);
-                    if h > burn * 0.95 {
-                        continue;
+    let after = if f.stage == 2 { f.u } else if f.stage == 3 { 0.5 + 0.5 * f.u } else { 0.0 };
+    let lean = (wind.0 * 2.0).clamp(-3.0, 3.0);
+    let tq = (t * 9.0).floor() as i32;
+    let soot = rgb(0x14, 0x10, 0x0e);
+    let smoke_dark = rgb(0x2c, 0x29, 0x27);
+    let (mut sx_sum, mut sx_n, mut sy_min) = (0i32, 0i32, i32::MAX);
+    let mut puffs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut roof_smoke = false;
+    if !panes.is_empty() {
+        let (mut bx0, mut by0, mut bx1, mut by1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for q in panes {
+            bx0 = bx0.min(q.rect.x0);
+            bx1 = bx1.max(q.rect.x1);
+            by0 = by0.min(q.rect.y0);
+            by1 = by1.max(q.rect.y1);
+        }
+        let bw = (bx1 - bx0).max(1) as f32;
+        let rects: Vec<Rect> = panes.iter().map(|q| q.rect).collect();
+        let storey = crate::emergency::storey_px(&rects).unwrap_or(30.0).clamp(12.0, 60.0);
+        // The first window: low on the building, picked from the lowest third.
+        let mut low: Vec<usize> = (0..panes.len()).collect();
+        low.sort_by_key(|&i| -(panes[i].rect.y0 + panes[i].rect.y1));
+        let pick = low[((h01(f.x, f.y, 0xA1) * (low.len() as f32 / 3.0).max(1.0)) as usize).min(low.len() - 1)];
+        let (ox, oy) = (
+            (panes[pick].rect.x0 + panes[pick].rect.x1) as f32 * 0.5,
+            (panes[pick].rect.y0 + panes[pick].rect.y1) as f32 * 0.5,
+        );
+        // Each window's timing: floors up first, then along, down last.
+        let plan: Vec<PaneFire> = panes
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let r = q.rect;
+                let (pcx, pcy) = ((r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5);
+                let floor = ((oy - pcy) / storey).round() as i32;
+                let along = (pcx - ox).abs() / bw;
+                let hs = h01(i as i32, f.x * 7 + f.y, 0xA3);
+                // A building fire takes a few floors above the room it
+                // started in, one below, and half the face along: never the
+                // whole of a tall facade.
+                let reach_x = (bw * 0.55).max(36.0);
+                if (pcx - ox).abs() > reach_x || floor > 3 || floor < -1 {
+                    return PaneFire { ignite: 9.0, out: 9.0, vigour: 0.0, floor };
+                }
+                // Up first (a floor every ~0.07), along the floor a little
+                // slower, each room in its own time.
+                let ignite = if floor >= 0 {
+                    0.015 + 0.07 * floor as f32 + 0.17 * along + 0.1 * hs
+                } else if hs < 0.45 {
+                    0.4 + 0.12 * (-floor) as f32 + 0.2 * along
+                } else {
+                    9.0
+                };
+                let ignite = if i == pick { 0.0 } else { ignite };
+                let out = (ignite + 0.42 + 0.18 * h01(i as i32, f.y, 0xA4)).min(0.96);
+                PaneFire { ignite, out, vigour: 0.6 + 0.7 * h01(i as i32, f.x + 3 * f.y, 0xA6), floor }
+            })
+            .collect();
+        let top_floor = plan.iter().filter(|q| q.ignite < 2.0).map(|q| q.floor).max().unwrap_or(0);
+        let top_limit = by0 - (storey * 1.3) as i32;
+        let mut tx = (i32::MAX, i32::MIN);
+        // Soot and char first (on the wall), then the openings, then the flames
+        // on top, so a lick from below passes over the soot of the window above.
+        for pass in 0..3 {
+            for (i, q) in panes.iter().enumerate() {
+                let pf = &plan[i];
+                let r = q.rect;
+                let (pw, ph) = (r.x1 - r.x0, r.y1 - r.y0);
+                let cxp = (r.x0 + r.x1) / 2;
+                let seeping = p01 >= pf.ignite - 0.05 && p01 < pf.ignite;
+                if p01 < pf.ignite - 0.05 {
+                    continue;
+                }
+                let age = (p01 - pf.ignite).max(0.0);
+                let burning = p01 >= pf.ignite && p01 < pf.out && f.stage < 2;
+                // 0..1: getting going, full, dying back.
+                let heat = ((age / 0.07).clamp(0.0, 1.0) * ((pf.out - p01) / 0.08).clamp(0.0, 1.0)).max(0.0);
+                match pass {
+                    0 if !seeping => {
+                        // Soot: a fan up the wall, wider and darker the longer
+                        // the window burned (it stays when the window is out).
+                        let burnt = (p01.min(pf.out) - pf.ignite).max(0.0) + if f.stage >= 2 { 0.2 } else { 0.0 };
+                        let tall = ((burnt / 0.25).clamp(0.15, 1.0) * storey * 1.05) as i32;
+                        let dark = (0.35 + burnt * 1.4).min(0.85);
+                        for k in 0..tall {
+                            let fk = k as f32 / tall.max(1) as f32;
+                            let half = (pw as f32 * (0.5 + 0.45 * fk)) as i32;
+                            let a = dark * (1.0 - fk).powf(1.3);
+                            for dx in -half..=half {
+                                let edge = (dx.abs() as f32 / half.max(1) as f32).powi(2);
+                                let ragged = h01(cxp + dx, r.y0 - k, 0xC5) * 0.35;
+                                p.blend(cxp + dx, r.y0 - 1 - k, soot, (a * (1.0 - edge) - ragged).max(0.0));
+                            }
+                        }
+                        // Charred frame round the opening.
+                        for x in r.x0 - 1..=r.x1 {
+                            p.blend(x, r.y0 - 1, soot, dark);
+                            p.blend(x, r.y1, soot, dark * 0.6);
+                        }
                     }
-                    let u = (c as f32 + 0.5) / cols as f32;
-                    let z = base + wall * 45 / 100 + row * (wall / 3).max(8);
-                    let q = cam.project(fx0 + dx * u, fy0 + dy * u, z);
-                    flame(p, q.0 as i32, q.1 as i32 + 2, 0.7 + 0.5 * burn * h, t, h * 5.0 + c as f32);
+                    1 => {
+                        if seeping {
+                            // Smoke from the top of a window not yet alight;
+                            // the glass glows dull orange behind it.
+                            let gl = ((p01 - (pf.ignite - 0.05)) / 0.05).clamp(0.0, 1.0);
+                            for &(x, y) in &q.px {
+                                if h01(x, y + tq, 0xD3) < 0.25 * gl {
+                                    p.blend(x, y, rgb(0xc0, 0x50, 0x18), 0.5 * gl);
+                                }
+                            }
+                            puffs.push((cxp as f32, r.y0 as f32, 0.5 * gl * pf.vigour, i as f32));
+                            lit.add(cxp as f32, r.y0 as f32, 0.08 * gl, 0.0);
+                            continue;
+                        }
+                        // The glass is gone: the room behind is black, and in a
+                        // burning room the fire fills it from the floor up.
+                        for &(x, y) in &q.px {
+                            p.put(x, y, rgb(0x14, 0x0e, 0x0c));
+                        }
+                        if burning {
+                            for &(x, y) in &q.px {
+                                let col_h = (0.35 + 0.65 * heat * (0.6 + 0.4 * h01(x + tq * 3, r.y0 + r.x0, 0xD1))) * ph as f32;
+                                let from_sill = (r.y1 - 1 - y) as f32;
+                                if from_sill > col_h {
+                                    continue;
+                                }
+                                let fr = from_sill / col_h.max(1.0);
+                                let c = if fr < 0.35 { rgb(0xff, 0xe8, 0x90) } else if fr < 0.7 { rgb(0xff, 0x9c, 0x28) } else { rgb(0xd8, 0x44, 0x1c) };
+                                p.put(x, y, c);
+                            }
+                        } else {
+                            // Burnt out: the glow dying at the sill.
+                            let ember = ((1.0 - after * 2.2).max(0.0) * 0.6 + 0.15 * (1.0 - p01).max(0.0)) * (0.7 + 0.3 * (t * 3.0 + i as f32).sin());
+                            if ember > 0.05 {
+                                lit.add(cxp as f32, r.y1 as f32, 0.06 * ember, 0.0);
+                                for &(x, y) in &q.px {
+                                    if y >= r.y1 - 2 && h01(x, y, 0xD7) < 0.7 {
+                                        p.put(x, y, rgb((0x50 as f32 + 0x90 as f32 * ember) as u8, (0x18 as f32 + 0x40 as f32 * ember) as u8, 0x10));
+                                    }
+                                }
+                            }
+                        }
+                        sx_sum += cxp;
+                        sx_n += 1;
+                        sy_min = sy_min.min(r.y0);
+                    }
+                    2 if burning => {
+                        // The flame out of the top of the window and up the
+                        // wall: the window's own size and rhythm; a room fully
+                        // alight reaches the window above.
+                        let reach = storey * (0.45 + 0.75 * heat) * pf.vigour;
+                        let max_h = (r.y0 + 2 - top_limit).max(0) as f32;
+                        let h = reach.min(max_h).min(storey * 1.35) as i32;
+                        let widen = 0.5 + 0.25 * heat;
+                        lick(
+                            p,
+                            r.x0 as f32 - pw as f32 * (widen - 0.5),
+                            r.x1 as f32 + pw as f32 * (widen - 0.5),
+                            r.y0 + 1,
+                            h,
+                            t,
+                            i as f32 * 1.7 + pf.vigour * 5.0,
+                            lean,
+                            heat,
+                        );
+                        lit.add(cxp as f32, r.y0 as f32 - h as f32 * 0.3, heat * pf.vigour, h as f32);
+                        if heat > 0.25 {
+                            puffs.push((cxp as f32 + lean * 2.0, (r.y0 - h) as f32, heat * pf.vigour, i as f32));
+                        }
+                        if pf.floor == top_floor {
+                            tx = (tx.0.min(r.x0), tx.1.max(r.x1));
+                            roof_smoke = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            n += 1;
         }
-        // The roof ablaze.
-        for k in 0..4 {
-            let h = h01(k, 5, f.x as u32);
-            flame(p, rx - 8 + k * 5 + (h * 3.0) as i32, ry + 3, 1.0 + 0.8 * burn, t, h * 9.0 + k as f32);
+        // The roof catches once the top floor is alight, burns along the
+        // eaves and falls in at `COLLAPSE` in a burst.
+        let roof_in = ((p01 - 0.28) / 0.12).clamp(0.0, 1.0);
+        let roof_out = ((0.9 - p01) / 0.14).clamp(0.0, 1.0);
+        if tx.1 > tx.0 && roof_in > 0.0 && roof_out > 0.0 && f.stage < 2 {
+            let burst = 1.0 + 0.7 * (1.0 - ((p01 - COLLAPSE - 0.03).abs() / 0.07)).clamp(0.0, 1.0);
+            let sink = if p01 > COLLAPSE { 4 } else { -2 };
+            let span = (tx.1 - tx.0) as f32;
+            // Separate tongues along the eaves, never a flat sheet.
+            let n = ((span / 11.0) as i32 + 1).clamp(1, 7);
+            for k in 0..n {
+                let hs = h01(k, f.x + f.y, 0xB3);
+                let cx = tx.0 as f32 + span * (k as f32 + 0.5) / n as f32 + (hs - 0.5) * 4.0;
+                let half = (span / n as f32 * 0.42).clamp(2.5, 6.0);
+                let h = ((storey * (0.6 + 0.6 * hs) * burst * (0.4 + 0.6 * roof_in) * roof_out) as i32).min((by0 + sink - top_limit).max(0));
+                if h >= (half * 1.6) as i32 {
+                    lit.add(cx, (by0 + sink) as f32 - h as f32 * 0.3, 0.5 * roof_out * roof_in, h as f32);
+                    lick(p, cx - half, cx + half, by0 + sink, h, t, hs * 9.0 + k as f32, lean, 1.0);
+                }
+            }
+        }
+        if f.stage >= 2 {
+            roof_smoke = true;
+        }
+        let _ = by1;
+    }
+    let (rx, ry) = if sx_n > 0 { (sx_sum / sx_n, sy_min) } else { (0, 0) };
+    // Smoke from the windows themselves: small dark puffs rolling up the face
+    // from each burning window, drifting downwind as they climb.
+    p.key = u16::MAX;
+    let lean_px = (wind.0 * 4.0 + 1.0).clamp(-6.0, 9.0);
+    // D211: the underside of the smoke takes the fire's light: orange just
+    // over the flames, strongest at night, fading as the smoke climbs.
+    let under = (lit.heat / 6.0).min(1.0) * (0.3 + 0.7 * glow.clamp(0.0, 1.0)) * if f.stage < 2 { 1.0 } else { 0.35 };
+    puffs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for &(x, y, s, seed) in puffs.iter().take(10) {
+        for k in 0..3 {
+            let ph = ((t * 0.35) + k as f32 / 3.0 + seed * 0.37).fract();
+            let rise = ph * (14.0 + 18.0 * s);
+            let r = 1.5 + ph * (3.0 + 2.5 * s);
+            let a = (1.0 - ph) * (0.35 + 0.35 * s.min(1.0));
+            puff_lit(p, x + ph * ph * lean_px * 2.5 + ((t * 1.3 + seed).sin()), y - 2.0 - rise, r, smoke_dark, a, under * (1.0 - ph) * s.min(1.0));
         }
     }
-    // Smoke: a column of puffs rising and leaning away from the wind. It hangs
-    // in the air above the roofs, so nothing hides it.
-    p.key = u16::MAX;
+    // The column: from the roof once the top floor is alight (else from the
+    // burning windows), dark and thick, leaning away downwind.
     let strength = match f.stage {
-        0 => 0.25 + 0.5 * f.u,
-        1 => 0.9,
-        _ => 0.5 * (1.0 - f.u),
+        0 => 0.2 + 0.5 * f.u,
+        1 => {
+            let up = (p01 / 0.2).clamp(0.0, 1.0);
+            let down = 1.0 - ((p01 - 0.75).max(0.0) / 0.25) * 0.55;
+            0.35 + 0.6 * up * down
+        }
+        2 => 0.45 * (1.0 - f.u),
+        _ => 0.3 * (1.0 - f.u) + 0.08,
     };
-    if strength > 0.03 {
-        let n = (10.0 + 10.0 * strength) as i32;
-        let lean = (wind.0 * 4.0 + 1.0).clamp(-6.0, 9.0);
+    if strength > 0.03 && sx_n > 0 {
+        let top = if roof_smoke { ry.min(sy_min) - 6 } else { ry };
+        let n = (9.0 + 9.0 * strength) as i32;
         for k in 0..n {
             let ph = ((t * 0.12) + k as f32 / n as f32).fract();
-            let rise = ph * (70.0 + 80.0 * strength);
-            let drift = ph * ph * lean * 8.0 + ((t * 0.9 + k as f32).sin() * 2.0);
-            let r = 3.0 + ph * (9.0 + 7.0 * strength);
-            let dark = 0.30 + 0.35 * strength;
-            let col = rgb((0x20 as f32 * (1.0 - dark) + 0x30 as f32) as u8, (0x1e as f32 * (1.0 - dark) + 0x2e as f32) as u8, (0x1c as f32 * (1.0 - dark) + 0x2c as f32) as u8);
-            let a = (1.0 - ph) * (0.35 + 0.5 * strength);
-            puff(p, rx as f32 + drift, ry as f32 - rise, r, col, a);
+            let rise = 4.0 + ph * (60.0 + 80.0 * strength);
+            let drift = ph * ph * lean_px * 8.0 + ((t * 0.9 + k as f32).sin() * 2.0);
+            let r = 3.0 + ph * (9.0 + 8.0 * strength);
+            // Near-black where it leaves the fire, greying and thinning as it
+            // climbs and spreads; each puff rolls a little on its own.
+            let g = 0x26 as f32 + ph * 0x5c as f32;
+            let col = rgb(g as u8, (g * 0.97) as u8, (g * 0.94) as u8);
+            let a = (1.0 - ph).powf(1.2) * (0.32 + 0.4 * strength);
+            let wob = (h01(k, tq / 3, 0xE1) - 0.5) * (2.0 + 6.0 * ph);
+            let warm = under * (1.0 - ph).powi(2);
+            puff_lit(p, rx as f32 + drift + wob, top as f32 - rise, r, col, a, warm);
+            if ph > 0.3 {
+                // The billow beside it.
+                let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+                puff_lit(p, rx as f32 + drift + wob + side * r * 0.7, top as f32 - rise + r * 0.35, r * 0.7, col, a * 0.8, warm);
+            }
         }
     }
     p.key = wall_key;
-    // Embers glow after dark.
-    if burn > 0.05 && glow > 0.35 {
-        for k in 0..6 {
-            let ph = (t * 0.7 + k as f32 * 0.31).fract();
-            let ex = rx as f32 + (k as f32 - 3.0) * 4.0 + (ph * 5.0).sin() * 3.0;
-            p.blend(ex as i32, (ry as f32 - ph * 40.0) as i32, rgb(0xff, 0xa0, 0x40), 1.0 - ph);
-        }
-    }
+    lit
 }
 
 /// A chimney plume from a works.
 pub fn stack(p: &mut Pen, cam: &Camera, s: &Stack, t: f32, wind: (f32, f32)) {
     p.key = u16::MAX;
-    let base = s.level as i32 * crate::iso::HEIGHT_UNIT;
-    let q = cam.project(s.x, s.y, base + s.wall + 12);
+    let base = s.level as i32 * crate::iso::height_unit();
+    let q = s.at.unwrap_or_else(|| {
+        let q = cam.project(s.x, s.y, base + s.wall + 12);
+        (q.0 as f32, q.1 as f32)
+    });
     let (sx, sy) = (q.0, q.1);
-    let n = 6 + (6.0 * s.strength) as i32;
+    // B165: a few soft puffs, spaced up the column and drifting with the wind, each
+    // small at the lip, growing and thinning as it rises: a plume, not a blob.
+    let n = 6 + (3.0 * s.strength) as i32;
     let lean = (wind.0 * 3.0 + 1.0).clamp(-5.0, 7.0);
+    let rise = 30.0 + 26.0 * s.strength;
     for k in 0..n {
-        let ph = ((t * 0.07) + k as f32 / n as f32).fract();
-        let r = 2.5 + ph * (5.0 + 6.0 * s.strength);
-        let col = if s.scrubbed { rgb(0xe8, 0xea, 0xee) } else { rgb(0x6a, 0x62, 0x58) };
-        let a = (1.0 - ph) * if s.scrubbed { 0.35 } else { 0.35 + 0.45 * s.strength };
-        puff(p, sx as f32 + ph * ph * lean * 7.0, sy as f32 - ph * (34.0 + 40.0 * s.strength), r, col, a);
+        let ph = ((t * 0.045) + k as f32 / n as f32).fract();
+        let r = 2.2 + ph * (4.2 + 4.0 * s.strength);
+        let col = if s.scrubbed { rgb(0xe8, 0xea, 0xee) } else { rgb(0x84, 0x80, 0x7c) };
+        let a = (1.0 - ph) * (1.0 - ph * 0.5) * if s.scrubbed { 0.42 } else { 0.40 + 0.22 * s.strength };
+        let wob = ((t * 0.6 + k as f32 * 2.1).sin()) * (0.6 + ph * 1.6);
+        puff(p, sx as f32 + ph * ph * lean * 7.0 + wob, sy as f32 - ph * rise, r, col, a);
     }
 }
 
@@ -789,15 +1174,87 @@ pub fn haze(fb: &mut Framebuffer, r: Rect, band: (i32, i32), strength: f32, tint
     );
     let (top, bottom) = band;
     let span = (bottom - top).max(1) as f32;
+    // B261: the wash used to blend every pixel in floats (three lerps and clamps
+    // a pixel, ~10 ns). In a row the coverage takes only four values (the dither
+    // repeats every four columns), and a blended channel is a function of the
+    // channel under it, so a wide row builds four 256-entry tables per channel
+    // with the very same arithmetic as `palette::blend` and looks pixels up.
+    // A narrow row is not worth the tables and blends directly.
+    let mut lut: Vec<[u8; 256]> = Vec::new();
+    let (cr, cg, cb) = (palette::r(col), palette::g(col), palette::b(col));
     for y in r.y0..r.y1 {
         // 0 at the near ground under your feet, 1 up at the land line: the air
         // is thickest looking across the city, thinnest straight down.
         let far = (((bottom - y) as f32) / span).clamp(0.0, 1.0);
         let a = strength * (0.28 + 0.26 * far);
-        for x in r.x0..r.x1 {
+        let cov_at = |x: i32| -> f32 {
             // A quarter-step dither breaks the banding a flat wash would show.
             let dith = (((x & 3) * 4 + (y & 3)) as f32 / 16.0 - 0.5) * 0.03;
-            fb.put_blended(x, y, col, (a + dith).clamp(0.0, 0.7));
+            (a + dith).clamp(0.0, 0.7)
+        };
+        if r.x1 - r.x0 < 96 || crate::b261_off("haze") {
+            for x in r.x0..r.x1 {
+                fb.put_blended(x, y, col, cov_at(x));
+            }
+            continue;
+        }
+        // lut[phase * 3 + channel][channel value] for the four dither phases.
+        lut.clear();
+        lut.resize(12, [0u8; 256]);
+        for ph in 0..4i32 {
+            let cov = cov_at(ph);
+            for (ci, cs) in [cr, cg, cb].into_iter().enumerate() {
+                let t = &mut lut[ph as usize * 3 + ci];
+                for v in 0..256usize {
+                    t[v] = if cov <= 0.0 {
+                        v as u8
+                    } else {
+                        palette::clamp_u8(v as f32 + (cs as f32 - v as f32) * cov)
+                    };
+                }
+            }
+        }
+        let x0 = r.x0.max(fb.bounds().x0);
+        let x1 = r.x1.min(fb.bounds().x1);
+        let row = fb.row_mut(y, x0, x1);
+        for (k, px) in row.iter_mut().enumerate() {
+            let ph = ((x0 + k as i32) & 3) as usize * 3;
+            let d = *px;
+            *px = (d & 0xFF00_0000)
+                | ((lut[ph][palette::r(d) as usize] as u32) << 16)
+                | ((lut[ph + 1][palette::g(d) as usize] as u32) << 8)
+                | lut[ph + 2][palette::b(d) as usize] as u32;
+        }
+    }
+}
+
+/// The veil over the far plain above the land line (B269): whole at the line, where it meets
+/// [`haze`]'s thickest row, and gone by the hills' upper edge (`far_top`, a row per column). It used
+/// to stop dead at the line: a straight step across every head at night, when the veil's colour is
+/// not the land's.
+pub fn haze_far(fb: &mut Framebuffer, r: Rect, line: i32, far_top: &[f32], strength: f32, tint: [f32; 3]) {
+    if strength < 0.03 || far_top.len() != fb.w {
+        return;
+    }
+    let r = r.intersect(&fb.clip()).intersect(&Rect::new(0, 0, fb.w as i32, line));
+    let lowest = far_top.iter().copied().fold(f32::MAX, f32::min) as i32;
+    let col = rgb(
+        (0x9c as f32 * tint[0]).min(255.0) as u8,
+        (0x8a as f32 * tint[1]).min(255.0) as u8,
+        (0x66 as f32 * tint[2]).min(255.0) as u8,
+    );
+    for y in r.y0.max(lowest)..r.y1 {
+        for x in r.x0..r.x1 {
+            let top = far_top[x as usize];
+            if y as f32 <= top {
+                continue;
+            }
+            let t = ((y as f32 + 1.0 - top) / (line as f32 - top).max(1.0)).clamp(0.0, 1.0);
+            let dith = (((x & 3) * 4 + (y & 3)) as f32 / 16.0 - 0.5) * 0.03;
+            let cov = strength * (0.28 + 0.26) * t * t * (3.0 - 2.0 * t) + dith * t;
+            if cov > 0.0 {
+                fb.put_blended(x, y, col, cov.min(0.7));
+            }
         }
     }
 }
@@ -822,32 +1279,92 @@ pub fn prop_bounds(cam: &Camera, map: &TileMap, pr: &CivicProp) -> Rect {
     let sy = sy - pr.lift;
     match pr.kind {
         PropKind::Engine => Rect::new(sx - 30, sy - 60, sx + 60, sy + 12),
+        PropKind::Excavator => Rect::new(sx - 46, sy - 56, sx + 46, sy + 18),
         PropKind::Truck | PropKind::PoliceCar | PropKind::PostVan => Rect::new(sx - 12, sy - 14, sx + 12, sy + 6),
         PropKind::Sax | PropKind::Notes => Rect::new(sx - 14, sy - 34, sx + 16, sy + 6),
         PropKind::Rod => Rect::new(sx - 12, sy - 22, sx + 24, sy + 6),
         PropKind::Lemonade => Rect::new(sx - 10, sy - 16, sx + 18, sy + 4),
         PropKind::Board => Rect::new(sx - 11, sy - 24, sx + 11, sy + 2),
+        PropKind::BlueLamp => Rect::new(sx - 10, sy - 36, sx + 11, sy + 2),
         _ => Rect::new(sx - 10, sy - 16, sx + 10, sy + 4),
     }
 }
 
 pub fn fire_bounds(cam: &Camera, f: &FireLook) -> Rect {
-    let base = f.level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = f.level as i32 * crate::iso::height_unit();
     let top = base + f.wall.max(16);
-    let (cx, cy) = (f.x as f32 + f.w as f32 * 0.5, f.y as f32 + f.h as f32 * 0.5);
-    let roof = cam.project(cx, cy, top);
+    let roof = cam.project(f.x as f32 + f.w as f32 * 0.5, f.y as f32 + f.h as f32 * 0.5, top);
     let lo = cam.project((f.x + f.w) as f32, (f.y + f.h) as f32, base);
-    let body = Rect::new(roof.0 as i32 - 70, roof.1 as i32 - 190, roof.0 as i32 + 130, lo.1 as i32 + 8);
+    let left = cam.project(f.x as f32, (f.y + f.h) as f32, base);
+    let right = cam.project((f.x + f.w) as f32, f.y as f32, base);
+    // The walls, the roof flames (up to ~45 px above the roof) and the smoke
+    // column (up to ~165 px) leaning downwind.
+    let body = Rect::new(left.0 as i32 - 16, roof.1 as i32 - 190, right.0 as i32 + 70, lo.1 as i32 + 8);
     // B93: after dark the flames light the walls and the street round them with
-    // a 110 px glow (`Scene::draw_civic_over`); it flickers every frame and must
-    // be repainted away when the fire goes out.
+    // a glow; it flickers every frame and must be repainted away when the fire
+    // goes out.
     let c = cam.project(f.x as f32 + f.w as f32 * 0.5, (f.y + f.h) as f32, base + 10);
     let glow = crate::spectacle::Light { x: c.0, y: c.1, r: 110.0, rgb: [0.0; 3], k: 1.0 }.bounds();
     body.union(&glow)
 }
 
 pub fn stack_bounds(cam: &Camera, s: &Stack) -> Rect {
-    let base = s.level as i32 * crate::iso::HEIGHT_UNIT;
-    let q = cam.project(s.x, s.y, base + s.wall + 12);
+    let base = s.level as i32 * crate::iso::height_unit();
+    let q = s.at.unwrap_or_else(|| {
+        let q = cam.project(s.x, s.y, base + s.wall + 12);
+        (q.0 as f32, q.1 as f32)
+    });
     Rect::new(q.0 as i32 - 26, q.1 as i32 - 110, q.0 as i32 + 60, q.1 as i32 + 6)
+}
+
+#[cfg(test)]
+mod b261_haze_tests {
+    use super::*;
+
+    /// B261: the table-driven wash must equal the per-pixel float blend it replaced, bit for bit.
+    #[test]
+    fn haze_with_tables_equals_the_float_blend() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32 % m.max(1)
+        };
+        for case in 0..60 {
+            let (w, h) = (300usize, 120usize);
+            let mut a = Framebuffer::new(w, h);
+            for p in a.px_mut().iter_mut() {
+                *p = (rnd(256) << 24) | (rnd(256) << 16) | (rnd(256) << 8) | rnd(256);
+            }
+            let mut b = a.clone();
+            let x0 = rnd(150) as i32;
+            let r = Rect::new(x0, rnd(40) as i32, x0 + 1 + rnd(150) as i32, 40 + rnd(80) as i32);
+            let strength = [0.03f32, 0.05, 0.2, 0.55, 1.0][case % 5];
+            let tint = [0.4 + rnd(60) as f32 / 100.0, 0.5, 1.0 + rnd(20) as f32 / 100.0];
+            let band = (10, 110);
+            a.set_clip(Rect::new(rnd(40) as i32, 0, 260, 120));
+            b.set_clip(a.clip());
+            haze(&mut a, r, band, strength, tint);
+            // The reference: the loop as it was.
+            let rr = r.intersect(&b.clip()).intersect(&Rect::new(0, band.0, b.w as i32, band.1));
+            let col = rgb(
+                (0x9c as f32 * tint[0]).min(255.0) as u8,
+                (0x8a as f32 * tint[1]).min(255.0) as u8,
+                (0x66 as f32 * tint[2]).min(255.0) as u8,
+            );
+            let span = (band.1 - band.0).max(1) as f32;
+            if strength >= 0.03 && !rr.is_empty() {
+                for y in rr.y0..rr.y1 {
+                    let far = (((band.1 - y) as f32) / span).clamp(0.0, 1.0);
+                    let al = strength * (0.28 + 0.26 * far);
+                    for x in rr.x0..rr.x1 {
+                        let dith = (((x & 3) * 4 + (y & 3)) as f32 / 16.0 - 0.5) * 0.03;
+                        b.put_blended(x, y, col, (al + dith).clamp(0.0, 0.7));
+                    }
+                }
+            }
+            assert!(a.px() == b.px(), "case {case}: rect {r:?} strength {strength}");
+        }
+    }
 }

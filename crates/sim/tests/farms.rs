@@ -149,8 +149,21 @@ fn every_land_but_the_tundra_farms_in_its_own_way() {
         }
         assert!(found, "{biome:?} grows no {}", expect.name());
     }
+    // B302 item 4: the tundra's steadings keep stock only — its fields are
+    // fenced pasture (and the farm track), never a ploughed crop.
     let s = world(3, Some(Biome::Tundra));
-    assert!(field_tiles(&s).is_empty(), "the tundra grows no crops");
+    let fields = field_tiles(&s);
+    assert!(!fields.is_empty(), "the tundra still farms: pasture round its steadings");
+    let mut pasture = 0;
+    for (x, y) in fields {
+        let c = map::crop_of(&s.map.at(x, y));
+        if c == Crop::Pasture {
+            pasture += 1;
+        } else {
+            assert_eq!(c, Crop::Track, "the tundra grows no crops, but {x},{y} grows {}", c.name());
+        }
+    }
+    assert!(pasture > 0, "the tundra's fields are pasture");
 }
 
 #[test]

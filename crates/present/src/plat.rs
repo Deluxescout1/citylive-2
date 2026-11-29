@@ -14,6 +14,7 @@ pub struct LocalTime {
     pub month: u8,
     pub day: u8,
     pub hour: u8,
+    pub minute: u8,
     /// Offset from UTC now, in milliseconds (DST included).
     pub utc_offset_ms: i64,
 }
@@ -31,6 +32,7 @@ pub fn local_time() -> LocalTime {
         month: (tm.tm_mon + 1) as u8,
         day: tm.tm_mday as u8,
         hour: tm.tm_hour as u8,
+        minute: tm.tm_min as u8,
         utc_offset_ms: tm.tm_gmtoff as i64 * 1000,
     }
 }
@@ -59,8 +61,47 @@ pub fn local_time() -> LocalTime {
             month: st.wMonth as u8,
             day: st.wDay as u8,
             hour: st.wHour as u8,
+            minute: st.wMinute as u8,
             utc_offset_ms: -(bias as i64) * 60_000,
         }
+    }
+}
+
+/// B197: the longitude the PC's own time zone implies (15 degrees an hour from
+/// UTC, DST taken out of the offset is not attempted: the standard hour is the
+/// nearest whole one). Used when no place is known yet, so a city that has not
+/// found its place keeps the PC's own afternoon instead of Greenwich's.
+pub fn zone_lon() -> f64 {
+    zone_lon_of(local_time().utc_offset_ms)
+}
+
+pub fn zone_lon_of(utc_offset_ms: i64) -> f64 {
+    let h = (utc_offset_ms as f64 / 3_600_000.0).round().clamp(-12.0, 14.0);
+    h * 15.0
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::*;
+    #[test]
+    fn pacific_standard_is_west() {
+        assert_eq!(zone_lon_of(-8 * 3_600_000), -120.0);
+        assert_eq!(zone_lon_of(0), 0.0);
+        assert_eq!(zone_lon_of(19_800_000), 90.0); // India, +5:30 rounds to 6 h
+    }
+
+    /// B197 round 2: a failed detection (the Greenwich default) must not undo the
+    /// zone fallback; a real detection keeps its own longitude.
+    #[test]
+    fn failed_detection_keeps_zone_longitude() {
+        let d = locate::Resolved::default_place();
+        assert_eq!(crate::place_lon(&d), zone_lon());
+        let mut ip = d.clone();
+        ip.source = locate::Source::Ip;
+        ip.lon = 0.0;
+        assert_eq!(crate::place_lon(&ip), 0.0);
+        ip.lon = -122.3;
+        assert_eq!(crate::place_lon(&ip), -122.3);
     }
 }
 

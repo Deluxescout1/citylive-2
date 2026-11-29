@@ -56,6 +56,8 @@ fn town() -> (Scene, (i32, i32)) {
         front: 0,
         t: 0.0,
         kit: 0, wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }]);
     (scene, (cx, cy))
 }

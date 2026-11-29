@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 map = { path = "../map" }
+# The sign on the gas station's price pylon (B242): a `Sign` and the shared
+# current one, never a network call — the refresh happens in the app.
+fuelprice = { path = "../fuelprice" }
 
 [dev-dependencies]
 world = { path = "../world" }

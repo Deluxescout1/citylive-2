@@ -19,6 +19,9 @@ use eframe::egui;
 use present::config::{self, Config, Density, LayerMode, SkyAmount, WeatherMode, Zoom};
 use world::{DateStyle, SpecialDate};
 
+mod stats;
+use stats::StatsUi;
+
 /// B38: if the first attempt cannot get a GL surface (a VM on llvmpipe, a
 /// remote session), re-exec ourselves with Mesa's software rasteriser, so the
 /// window opens anywhere.
@@ -26,12 +29,65 @@ fn relaunch_software() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    // The rig's and the window's own options travel with the re-exec, so the
+    // software-rendered second attempt opens the same window.
     std::process::Command::new(exe)
+        .args(std::env::args().skip(1))
         .env("CITYLIVE_SOFTWARE", "1")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe")
         .status()
         .is_ok()
+}
+
+/// Which half of the window the central panel shows (B128).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum View {
+    #[default]
+    Settings,
+    Stats,
+}
+
+/// Command-line options the window understands (B128). All optional; the
+/// normal run uses none of them (the tray just opens the window). They exist
+/// so a rig can open the window pointed at a save without touching the
+/// viewer's own city.
+#[derive(Default)]
+struct Args {
+    /// `--save <path>`: read the settings-adjacent config from the usual
+    /// place, but load the city statistics from this save.
+    save: Option<PathBuf>,
+    /// `--window WxH`: the opening size (the default stays 560x640).
+    window: Option<[f32; 2]>,
+    /// `--quit-after <secs>`: close the window after this many seconds (a rig
+    /// drives automated screenshots with it).
+    quit_after: Option<f32>,
+    /// `--stats-first`: open on the City Statistics view.
+    stats_first: bool,
+}
+
+impl Args {
+    fn from_env() -> Args {
+        let mut a = Args::default();
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--save" => a.save = it.next().map(PathBuf::from),
+                "--window" => {
+                    if let Some(w) = it.next().and_then(|w| {
+                        let (x, y) = w.split_once('x')?;
+                        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+                    }) {
+                        a.window = Some(w);
+                    }
+                }
+                "--quit-after" => a.quit_after = it.next().and_then(|s| s.parse().ok()),
+                "--stats-first" => a.stats_first = true,
+                _ => {}
+            }
+        }
+        a
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -52,15 +108,17 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
+    let args = Args::from_env();
     let path = config::config_path();
     let (cfg, warn) = Config::load_or_create(&path);
     if let Some(w) = &warn {
         eprintln!("settings: {w}");
     }
+    let [w0, h0] = args.window.unwrap_or([560.0, 640.0]);
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 640.0])
+            .with_inner_size([w0, h0])
             .with_min_inner_size([460.0, 480.0])
             .with_title("CityLive Iso — Settings"),
         ..Default::default()
@@ -82,7 +140,7 @@ fn run() -> eframe::Result<()> {
         "CityLive Iso — Settings",
         options,
         Box::new(move |_cc| {
-            Ok(Box::new(SettingsApp {
+            let mut app = SettingsApp {
                 path: path.clone(),
                 cfg,
                 warn,
@@ -90,13 +148,20 @@ fn run() -> eframe::Result<()> {
                 saved_at: None,
                 loc: LocationUi::default(),
                 upd: UpdateUi::new(),
+                view: if args.stats_first { View::Stats } else { View::Settings },
+                stats: StatsUi::new(args.save.clone()),
+                quit_at: args.quit_after.map(|s| std::time::Instant::now() + std::time::Duration::from_secs_f32(s)),
                 #[cfg(windows)]
                 others: Vec::new(),
                 #[cfg(windows)]
                 others_at: None,
                 #[cfg(windows)]
                 replace_note: None,
-            }))
+            };
+            if args.stats_first {
+                app.stats.start_load();
+            }
+            Ok(Box::new(app))
         }),
     );
     #[cfg(windows)]
@@ -130,6 +195,12 @@ struct SettingsApp {
     saved_at: Option<std::time::Instant>,
     loc: LocationUi,
     upd: UpdateUi,
+    /// B128: which half the central panel shows.
+    view: View,
+    /// B128: the city statistics view (load thread + loaded page).
+    stats: StatsUi,
+    /// `--quit-after` rig hook (B128): when to close the window.
+    quit_at: Option<std::time::Instant>,
     #[cfg(windows)]
     others: Vec<present::win::procs::Other>,
     #[cfg(windows)]
@@ -216,6 +287,9 @@ impl LocationUi {
 /// updater's state file, which the wallpaper writes too.
 struct UpdateUi {
     st: update::State,
+    /// B239: what's new, notices, rollbacks (`news.json`).
+    news: update::news::News,
+    kind: update::kind::Kind,
     status: String,
     busy: bool,
     rx: Option<std::sync::mpsc::Receiver<update::Outcome>>,
@@ -225,6 +299,8 @@ impl UpdateUi {
     fn new() -> Self {
         Self {
             st: update::state::load(&update::state::default_dir()),
+            news: update::news::load(&update::state::default_dir()),
+            kind: update::kind::detect(),
             status: String::new(),
             busy: false,
             rx: None,
@@ -239,6 +315,7 @@ impl UpdateUi {
                 self.busy = false;
                 self.rx = None;
                 self.st = update::state::load(&update::state::default_dir());
+                self.news = update::news::load(&update::state::default_dir());
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
             Err(_) => {
@@ -266,8 +343,11 @@ impl SettingsApp {
         if ui
             .checkbox(&mut self.cfg.auto_update, "Check for updates automatically")
             .on_hover_text(
-                "Looks at the project's GitHub releases at start and every six hours, downloads a \
-                 newer version in the background and installs it the next time Citylive 2 starts.",
+                "Looks at the project's GitHub releases a minute after start and every six hours, \
+                 downloads a newer version in the background, checks it, and installs it at the next \
+                 quiet moment: the wallpaper restarts in a few seconds with your city as it was. If \
+                 the new version fails to start it goes back to this one by itself. Package installs \
+                 (.deb, .rpm, AUR) are told about new versions instead.",
             )
             .changed()
         {
@@ -276,7 +356,67 @@ impl SettingsApp {
         let latest = self.upd.st.latest.clone().unwrap_or_else(|| "not checked yet".into());
         ui.label(format!("Installed: {}    Latest release: {}", update::VERSION, latest));
         if let Some(s) = &self.upd.st.staged {
-            ui.label(format!("Version {} is downloaded and installs the next time Citylive 2 starts.", s.version));
+            ui.label(format!("Version {} is downloaded and installs at the next quiet moment.", s.version));
+        }
+        // B239: the installed program is newer than this window (it was updated
+        // while the window was open).
+        if let Some(run) = self.upd.news.last_run.as_deref().and_then(update::Version::parse) {
+            if update::Version::parse(update::VERSION).map(|me| run > me).unwrap_or(false) {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 150, 40),
+                    format!("Citylive 2 was updated to {run}: close and reopen this window to finish."),
+                );
+            }
+        }
+        if !self.upd.kind.self_updating() {
+            ui.label(
+                egui::RichText::new(match self.upd.kind {
+                    update::kind::Kind::Package(_) => "Installed by your package manager: updates come from it.",
+                    update::kind::Kind::Portable => "A portable copy: new versions are announced, not installed.",
+                    _ => "A development build: it does not update itself.",
+                })
+                .weak(),
+            );
+        }
+        // B239: notices (a newer version for the package manager, a rollback,
+        // a Plasma module or GNOME extension that needs a hand).
+        let mut dismiss: Option<String> = None;
+        for n in &self.upd.news.notices {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(200, 150, 40), "●");
+                ui.label(&n.text);
+                if ui.small_button("Dismiss").clicked() {
+                    dismiss = Some(n.key.clone());
+                }
+            });
+        }
+        // B239: what's new in the version that was just installed.
+        let mut close_news = false;
+        if let Some(w) = &self.upd.news.whats_new {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong(format!("What's new in {}", w.version));
+                if w.highlights.is_empty() {
+                    ui.label("Fixes and improvements.");
+                }
+                for h in &w.highlights {
+                    ui.label(format!("• {h}"));
+                }
+                if ui.small_button("Got it").clicked() {
+                    close_news = true;
+                }
+            });
+        }
+        if dismiss.is_some() || close_news {
+            let dir = update::state::default_dir();
+            let mut n = update::news::load(&dir);
+            if let Some(k) = dismiss {
+                n.clear(&k);
+            }
+            if close_news {
+                n.whats_new = None;
+            }
+            update::news::save(&dir, &n);
+            self.upd.news = n;
         }
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.upd.busy, egui::Button::new("Check now")).clicked() {
@@ -380,11 +520,39 @@ impl SettingsApp {
                 self.dirty = true;
             }
         });
+        // B211: whose calendar the city keeps (public holidays, school terms, the
+        // clock change): the country and state of the place, or one set by hand.
+        let cal = present::placecal::PlaceCalendar::resolve(&self.cfg.holiday_region, here.lat, here.lon);
+        ui.add_space(4.0);
+        for line in cal.describe(here.lat).lines() {
+            ui.label(egui::RichText::new(line).weak());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Holiday calendar");
+            let edit = egui::TextEdit::singleline(&mut self.cfg.holiday_region).hint_text("automatic (e.g. GB-ENG, DE-BY, US)").desired_width(190.0);
+            if ui
+                .add(edit)
+                .on_hover_text("Leave empty to follow the location's country. A country code, optionally with a state or nation: GB-SCT, DE-BY, AU-NSW, CA-ON.")
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
     }
 }
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The rig closes the window after its shots are taken (B128). The
+        // clock needs repaints to tick on an idle page, so ask for one
+        // (200 ms, and only while a timer is set: an ordinary run never pays).
+        if let Some(t) = self.quit_at {
+            if std::time::Instant::now() >= t {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
         // Live preview: save shortly after a change, so the wallpaper follows.
         if self.dirty && self.saved_at.map(|t| t.elapsed().as_millis() > 350).unwrap_or(true) {
             self.save();
@@ -401,13 +569,26 @@ impl eframe::App for SettingsApp {
                     }
                 });
             });
+            // B128: the two halves of the window.
+            ui.horizontal(|ui| {
+                for (v, label) in [(View::Settings, "Settings"), (View::Stats, "City statistics")] {
+                    if ui.selectable_label(self.view == v, label).clicked() {
+                        self.view = v;
+                        if v == View::Stats && !self.stats.is_loaded() && !self.stats.is_busy() {
+                            self.stats.start_load();
+                        }
+                    }
+                }
+            });
             if let Some(w) = &self.warn {
                 ui.colored_label(egui::Color32::from_rgb(230, 120, 100), w);
             }
             ui.separator();
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        match self.view {
+            View::Settings => {
+                egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
 
@@ -425,6 +606,7 @@ impl eframe::App for SettingsApp {
                         }
                     }
                 });
+                ui.label(egui::RichText::new(PACE_NOTE).small().weak());
                 ui.add(
                     egui::Slider::new(&mut self.cfg.speed, 0.25..=8.0)
                         .text("speed")
@@ -835,7 +1017,23 @@ impl eframe::App for SettingsApp {
                 });
             });
             ui.add_space(8.0);
-        });
-        });
+            });
+            });
+            }
+            View::Stats => self.stats.show(ctx),
+        }
+    }
+}
+
+/// B106 item 9 (D100): what the pace does and does not change.
+pub const PACE_NOTE: &str = "The pace sets how fast the city grows. At the week and month paces the time of day follows your \
+real clock: the sun, the sky, who is out and which windows are lit match the hour where you are.";
+
+#[cfg(test)]
+mod pace_note_tests {
+    #[test]
+    fn the_pace_note_says_the_clock_is_real() {
+        assert!(super::PACE_NOTE.contains("real clock"));
+        assert!(super::PACE_NOTE.contains("grows"));
     }
 }

@@ -43,6 +43,11 @@ impl Ord for Node {
 /// Rail alignments (B31): a line is its own civil work, so it crosses streets
 /// (at a level crossing) but never runs *along* one — the whole point of the
 /// extra cost for lane tiles. Grass and meadow are cheap, a river is bridged.
+/// B243 stage 4: a rail planner's blocked set marks a tile it must never
+/// cross (not merely avoid) by also holding `(x, y + RAIL_HARD)`. The set
+/// stays one argument for every caller; no real tile has a y this large.
+pub const RAIL_HARD: i32 = 1 << 20;
+
 #[allow(clippy::too_many_arguments)]
 fn tile_cost_rail(
     map: &TileMap,
@@ -72,6 +77,11 @@ fn tile_cost_rail(
     // A rail is a civil work: it may cut through a block (the sim clears the
     // plots on the alignment), but the planner prefers open ground (B31).
     if blocked.contains(&(x, y)) {
+        // B243 stage 4: a hard tile (a themed world's set piece) is refused
+        // outright; see [`RAIL_HARD`].
+        if blocked.contains(&(x, y + RAIL_HARD)) {
+            return None;
+        }
         cost += 7.0;
     }
     if t.relief() >= 2 {
@@ -86,11 +96,13 @@ fn tile_cost_rail(
         cost += 4.0;
     }
     let slope = (t.min_level() as i32 - from_level as i32).abs() as f32;
-    let noise = hash2(x, y, seed) * 0.7;
+    let noise = hash2(x, y, seed) * 0.08;
     Some(cost + 0.8 * slope + noise)
 }
 
-/// A rail alignment from `from` to `to` (B31).
+/// A rail alignment from `from` to `to` (B31/B185): routes with a minimum
+/// straight run between turns so every bend has room for a 2–3 tile radius
+/// curve or two 45-degree steps.
 pub fn route_rail(
     map: &TileMap,
     from: (i32, i32),
@@ -98,7 +110,147 @@ pub fn route_rail(
     seed: u64,
     blocked: &std::collections::BTreeSet<(i32, i32)>,
 ) -> Option<Vec<(i32, i32)>> {
-    route_impl_with(map, from, to, true, seed, blocked, false, true, false)
+    route_rail_directed(map, from, None, to, None, seed, blocked)
+}
+
+/// Rail alignment with optional fixed entry/exit direction `(dx, dy)`.
+pub fn route_rail_directed(
+    map: &TileMap,
+    from: (i32, i32),
+    from_dir: Option<(i32, i32)>,
+    to: (i32, i32),
+    to_dir: Option<(i32, i32)>,
+    seed: u64,
+    blocked: &std::collections::BTreeSet<(i32, i32)>,
+) -> Option<Vec<(i32, i32)>> {
+    const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    const MIN_RUN: usize = 4;
+    const RUNS: usize = MIN_RUN + 1; // 0..=4 straight steps since last turn
+    const TURN_COST: f32 = 10.0;
+    const SHORT_TURN_PENALTY: f32 = 28.0;
+
+    if !map.in_bounds(from.0, from.1) || !map.in_bounds(to.0, to.1) {
+        return None;
+    }
+    if from == to {
+        return Some(vec![from]);
+    }
+    let dir_idx = |d: (i32, i32)| DIRS.iter().position(|&x| x == d);
+    let want_from = from_dir.and_then(dir_idx);
+    let want_to = to_dir.and_then(dir_idx);
+
+    let (w, h) = (map.w, map.h);
+    let n = (w * h) as usize * 4 * RUNS;
+    let idx = |x: i32, y: i32, d: usize, r: usize| (((y * w + x) as usize) * 4 + d) * RUNS + r;
+
+    ROUTE_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.reset(n);
+        let epoch = s.epoch;
+        let RouteScratch { seen, g, prev, heap, .. } = &mut *s;
+
+        let start_r = if want_from.is_some() { 2 } else { 0 };
+        for d in 0..4 {
+            if want_from.is_some_and(|wd| wd != d) {
+                continue;
+            }
+            let i = idx(from.0, from.1, d, start_r);
+            seen[i] = epoch;
+            g[i] = 0.0;
+            prev[i] = u32::MAX;
+            heap.push(Node {
+                f: ((to.0 - from.0).abs() + (to.1 - from.1).abs()) as f32,
+                x: from.0,
+                y: from.1,
+            });
+        }
+
+        while let Some(Node { x, y, .. }) = heap.pop() {
+            if (x, y) == to {
+                let mut best_st = None;
+                let mut best = f32::MAX;
+                for d in 0..4 {
+                    if want_to.is_some_and(|wt| wt != d) {
+                        continue;
+                    }
+                    for r in 0..RUNS {
+                        let i = idx(x, y, d, r);
+                        if seen[i] == epoch && g[i] < best {
+                            best = g[i];
+                            best_st = Some(i);
+                        }
+                    }
+                }
+                let mut cur = best_st?;
+                let mut path = vec![(x, y)];
+                loop {
+                    let p = prev[cur];
+                    if p == u32::MAX {
+                        break;
+                    }
+                    let cell_idx = (p as usize) / (4 * RUNS);
+                    path.push(((cell_idx % w as usize) as i32, (cell_idx / w as usize) as i32));
+                    cur = p as usize;
+                }
+                path.reverse();
+                return Some(path);
+            }
+
+            let level = map.at(x, y).min_level();
+            let on_feat = map.at(x, y).is_water() || map.at(x, y).kind.is_lane();
+            for (d, &(dx, dy)) in DIRS.iter().enumerate() {
+                let (nx, ny) = (x + dx, y + dy);
+                if (nx, ny) == to && want_to.is_some_and(|wt| wt != d) {
+                    continue;
+                }
+                let Some(cost) = tile_cost_rail(map, nx, ny, level, true, seed, blocked) else {
+                    continue;
+                };
+                for pd in 0..4 {
+                    // Never 180-degree reverse onto the previous tile.
+                    if DIRS[pd] == (-dx, -dy) {
+                        continue;
+                    }
+                    for pr in 0..RUNS {
+                        let pi = idx(x, y, pd, pr);
+                        if seen[pi] != epoch {
+                            continue;
+                        }
+                        let (nr, turn_extra) = if pd == d {
+                            ((pr + 1).min(MIN_RUN), 0.0)
+                        } else if pr == 0 && want_from.is_none() {
+                            // First step out of `from`: pick initial direction freely.
+                            (1, 0.0)
+                        } else {
+                            // Keep straight through crossings/bridges and space turns >= 4 tiles apart.
+                            let mut pen = TURN_COST;
+                            if pr < MIN_RUN {
+                                pen += SHORT_TURN_PENALTY;
+                            }
+                            if (nx, ny) == to {
+                                pen += SHORT_TURN_PENALTY;
+                            }
+                            if on_feat {
+                                pen += 12.0;
+                            }
+                            (1, pen)
+                        };
+                        let tentative = g[pi] + cost + turn_extra;
+                        let ni = idx(nx, ny, d, nr);
+                        if seen[ni] != epoch || tentative + 1e-4 < g[ni] {
+                            seen[ni] = epoch;
+                            g[ni] = tentative;
+                            prev[ni] = pi as u32;
+                            let hx = (to.0 - nx).abs() as f32;
+                            let hy = (to.1 - ny).abs() as f32;
+                            heap.push(Node { f: tentative + hx + hy, x: nx, y: ny });
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
 }
 
 fn tile_cost_mode(
@@ -232,6 +384,18 @@ fn tile_cost_mode(
     Some((1.0 + 0.7 * slope + noise + cost + extra - wear_bonus).max(0.15))
 }
 
+/// B94/D91: a vehicle's route, on lane tiles only (it never cuts across a yard,
+/// a lawn or a building). `blocked` lanes (a crash scene) are walls.
+pub fn route_lanes(
+    map: &TileMap,
+    from: (i32, i32),
+    to: (i32, i32),
+    seed: u64,
+    blocked: &std::collections::BTreeSet<(i32, i32)>,
+) -> Option<Vec<(i32, i32)>> {
+    route_impl_with(map, from, to, false, seed, blocked, false, false, false, true)
+}
+
 /// Pedestrian A* (D45): the same search as [`route`] with the walker's costs —
 /// grass passable, paths preferred, water/cliffs/buildings blocked.
 pub fn route_walk(
@@ -255,7 +419,7 @@ pub fn route_walk_streets(
     seed: u64,
     blocked: &std::collections::BTreeSet<(i32, i32)>,
 ) -> Option<Vec<(i32, i32)>> {
-    route_impl_with(map, from, to, false, seed, blocked, true, false, true)
+    route_impl_with(map, from, to, false, seed, blocked, true, false, true, false)
 }
 
 /// A* from `from` to `to` with the travel direction in the state, so a turn
@@ -282,7 +446,7 @@ fn route_impl(
     blocked: &std::collections::BTreeSet<(i32, i32)>,
     walk: bool,
 ) -> Option<Vec<(i32, i32)>> {
-    route_impl_with(map, from, to, allow_water, seed, blocked, walk, false, false)
+    route_impl_with(map, from, to, allow_water, seed, blocked, walk, false, false, false)
 }
 
 /// Scratch for one A* run (B61). Reused across calls, and tagged with a
@@ -343,12 +507,13 @@ fn route_impl_with(
     walk: bool,
     rail: bool,
     streets: bool,
+    lanes: bool,
 ) -> Option<Vec<(i32, i32)>> {
     // A sub-route runs on the same thread as its caller (a trip is planned from
     // three legs), so the borrow is released before the heap loop starts.
     ROUTE_SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
-        route_with_scratch(&mut s, map, from, to, allow_water, seed, blocked, walk, rail, streets)
+        route_with_scratch(&mut s, map, from, to, allow_water, seed, blocked, walk, rail, streets, lanes)
     })
 }
 
@@ -364,9 +529,10 @@ fn route_with_scratch(
     walk: bool,
     rail: bool,
     streets: bool,
+    lanes: bool,
 ) -> Option<Vec<(i32, i32)>> {
     const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    const TURN_COST: f32 = 3.0;
+    let turn_cost: f32 = if rail { 9.0 } else { 3.0 };
 
     let (w, h) = (map.w, map.h);
     let n = (w * h) as usize * 4;
@@ -425,7 +591,30 @@ fn route_with_scratch(
         for (d, (dx, dy)) in DIRS.iter().enumerate() {
             let (nx, ny) = (x + dx, y + dy);
             let level = map.at(x, y).min_level();
-            let cost = if rail {
+            let cost = if lanes {
+                // B94: a vehicle stays on the lanes (a closed lane is a wall).
+                if map.in_bounds(nx, ny)
+                    && map.at(nx, ny).kind.is_lane()
+                    && !blocked.contains(&(nx, ny))
+                {
+                    // The highway is the quick way: it is cheaper to take.
+                    let fast = map.at(nx, ny).aux & map::AUX_HIGHWAY != 0;
+                    // B94c item 4: plaza staircases. A vehicle goes round an open
+                    // paved plaza on perimeter streets rather than cutting diagonally
+                    // across it in a staircase of 1-tile turns.
+                    let is_plaza = map.at(nx, ny).kind == map::Kind::Paved
+                        && [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                            .iter()
+                            .all(|(ox, oy)| {
+                                let (px, py) = (nx + ox, ny + oy);
+                                map.in_bounds(px, py) && map.at(px, py).kind.is_lane()
+                            });
+                    let base = if fast { 0.5 } else if is_plaza { 3.5 } else { 1.0 };
+                    Some(base + hash2(nx, ny, seed) * 0.12)
+                } else {
+                    None
+                }
+            } else if rail {
                 tile_cost_rail(map, nx, ny, level, allow_water, seed, blocked)
             } else {
                 tile_cost_mode(map, nx, ny, level, allow_water, seed, blocked, walk, streets)
@@ -442,7 +631,7 @@ fn route_with_scratch(
                     continue;
                 }
                 let v = g[i];
-                let turn = if pd == d { 0.0 } else { TURN_COST };
+                let turn = if pd == d { 0.0 } else { turn_cost };
                 if v + turn < best_prev {
                     best_prev = v + turn;
                     best_pd = pd;
@@ -483,6 +672,10 @@ pub fn lane_tiles(map: &TileMap) -> Vec<(i32, i32)> {
 
 /// Sizes of the connected components of the lane network, largest first
 /// (diagnostics: a network that is not one piece shows up here).
+///
+/// Both walks here stop at the map's edge: `map.at` clamps, so a lane on the
+/// border read as lane off the map forever and the `seen` set grew without
+/// end (B302 r2: seed 5's savanna has a lane on the edge; 6 GB and counting).
 pub fn components(map: &TileMap) -> Vec<usize> {
     let tiles = lane_tiles(map);
     let mut seen = std::collections::BTreeSet::new();
@@ -499,7 +692,7 @@ pub fn components(map: &TileMap) -> Vec<usize> {
             n += 1;
             for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let p = (x + dx, y + dy);
-                if seen.contains(&p) || !map.at(p.0, p.1).kind.is_lane() {
+                if seen.contains(&p) || !map.in_bounds(p.0, p.1) || !map.at(p.0, p.1).kind.is_lane() {
                     continue;
                 }
                 seen.insert(p);
@@ -510,6 +703,46 @@ pub fn components(map: &TileMap) -> Vec<usize> {
     }
     out.sort_unstable_by(|a, b| b.cmp(a));
     out
+}
+
+/// B309: the main lane network: `true` on every tile of the largest connected
+/// piece of lanes (row-major, `map.w * map.h`). The walk stays inside the map
+/// (B302 r2: `map.at` clamps, so a border lane must not be walked past).
+pub fn main_network(map: &TileMap) -> Vec<bool> {
+    let (w, h) = (map.w, map.h);
+    let n = (w.max(0) * h.max(0)) as usize;
+    let lane: Vec<bool> = (0..n).map(|i| map.at(i as i32 % w, i as i32 / w).kind.is_lane()).collect();
+    let mut comp = vec![u32::MAX; n];
+    let (mut best, mut best_n) = (u32::MAX, 0usize);
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if !lane[start] || comp[start] != u32::MAX {
+            continue;
+        }
+        let id = start as u32;
+        comp[start] = id;
+        stack.push(start);
+        let mut size = 0;
+        while let Some(i) = stack.pop() {
+            size += 1;
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue;
+                }
+                let j = (ny * w + nx) as usize;
+                if lane[j] && comp[j] == u32::MAX {
+                    comp[j] = id;
+                    stack.push(j);
+                }
+            }
+        }
+        if size > best_n {
+            (best, best_n) = (id, size);
+        }
+    }
+    comp.iter().map(|&c| c == best && best != u32::MAX).collect()
 }
 
 /// True when every lane tile is reachable from every other one (D32).
@@ -525,7 +758,7 @@ pub fn network_connected(map: &TileMap) -> bool {
     while let Some((x, y)) = queue.pop_front() {
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let p = (x + dx, y + dy);
-            if seen.contains(&p) || !map.at(p.0, p.1).kind.is_lane() {
+            if seen.contains(&p) || !map.in_bounds(p.0, p.1) || !map.at(p.0, p.1).kind.is_lane() {
                 continue;
             }
             seen.insert(p);
@@ -538,6 +771,45 @@ pub fn network_connected(map: &TileMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B302 r2: a lane on the border does not walk off the map (`map.at`
+    /// clamps, so the old walks counted (-1, y), (-2, y), ... as lane and never
+    /// stopped).
+    #[test]
+    fn a_lane_on_the_border_is_a_finite_network() {
+        let mut m = map::TileMap::fill(20, 20, map::Tile::flat(2), 1);
+        for y in 0..20 {
+            let mut t = m.at(0, y);
+            t.kind = map::Kind::Road;
+            m.set(0, y, t);
+        }
+        for x in 0..20 {
+            let mut t = m.at(x, 19);
+            t.kind = map::Kind::Road;
+            m.set(x, 19, t);
+        }
+        assert!(network_connected(&m));
+        assert_eq!(components(&m), vec![39]);
+    }
+
+    #[test]
+    fn main_network_is_the_largest_piece_only() {
+        let mut m = map::TileMap::fill(20, 10, map::Tile::flat(2), 1);
+        for x in 0..12 {
+            let mut t = m.at(x, 2);
+            t.kind = map::Kind::Road;
+            m.set(x, 2, t);
+        }
+        for x in 14..18 {
+            let mut t = m.at(x, 6);
+            t.kind = map::Kind::Paved;
+            m.set(x, 6, t);
+        }
+        let main = main_network(&m);
+        assert!(main[(2 * 20 + 5) as usize] && main[(2 * 20 + 11) as usize]);
+        assert!(!main[(6 * 20 + 15) as usize], "the four-tile piece is not the network");
+        assert_eq!(main.iter().filter(|&&b| b).count(), 12);
+    }
 
     #[test]
     fn routes_across_open_ground() {

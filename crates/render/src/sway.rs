@@ -28,8 +28,10 @@
 //!
 //! Wind comes from the one source the clouds use (`Scene::set_cloud_wind`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use map::TreeSpecies;
 
@@ -42,15 +44,56 @@ use crate::palette::{Color, TRANSPARENT};
 /// fallen leaves. The scratch is just that window, but its origin is moved to
 /// the tree's place in the frame, so the position-hashed speckle on bark and
 /// leaves is exactly what the static layer used to get.
-const WIN_L: i32 = 64;
-const WIN_R: i32 = 64;
-const WIN_UP: i32 = 92;
-const WIN_DOWN: i32 = 24;
+const WIN_L_OLD: i32 = 64;
+const WIN_R_OLD: i32 = 64;
+const WIN_UP_OLD: i32 = 92;
+const WIN_DOWN_OLD: i32 = 24;
+// B109: the real scale's trees are 2.6x taller and wider.
+#[inline]
+fn win_l() -> i32 {
+    crate::worldscale::tk(WIN_L_OLD)
+}
+#[inline]
+fn win_r() -> i32 {
+    crate::worldscale::tk(WIN_R_OLD)
+}
+#[inline]
+fn win_up() -> i32 {
+    crate::worldscale::tk(WIN_UP_OLD)
+}
+#[inline]
+fn win_down() -> i32 {
+    crate::worldscale::pick(WIN_DOWN_OLD, 40)
+}
 
-/// The most a crown can be blown, px at the tip (before the profile).
-const XMAX: f32 = 10.0;
+/// The most a crown can be blown, half-pixels at the tip (before the
+/// profile), at the old art scale. B153a round 2: at the real scale crowns
+/// draw `tree_k()` = 2x taller, so the same cap reads as half the bend; it
+/// scales with the crown so a gale bends a real-scale tree as far **relative
+/// to the crown** as it did the old one.
+const XMAX_OLD: f32 = 20.0;
+#[inline]
+pub fn mean_lean(v: f32, kmh: f32, fx: f32) -> f32 {
+    // B153a round 2: from Beaufort 8 (62 km/h) the *mean* bend grows hard on
+    // top of the breeze scale, capped by `xmax()`: at the gale's peak the
+    // crown bows most of the way and a storm wind pins it at the limit.
+    let gale = ((kmh - 62.0) / 40.0).clamp(0.0, 1.0);
+    0.045 * v * fx * (1.0 + 8.0 * gale)
+}
+
+#[inline]
+fn xmax() -> f32 {
+    crate::worldscale::pick(XMAX_OLD, (XMAX_OLD * crate::worldscale::tree_k()) as f32)
+}
 /// Grid cell of the spatial index, px.
 const CELL: i32 = 32;
+/// B162: the most a tree is hazed. Past this it is a flat air-coloured silhouette; at
+/// this it is paler and greyer but keeps its crown shading (aerial perspective, not a stencil).
+/// B183: a tint, not a veil: at 0.55 the back rows still read as pale translucent
+/// ghosts (the owner, 2026-11-18). The far plain behind them now takes the land's own
+/// colour, so a light tint is enough for distance.
+pub const TREE_HAZE_MAX: f32 = 0.32;
+
 /// Below this eased wind (km/h) the air is calm: no work at all.
 const CALM_KMH: f32 = 1.5;
 
@@ -204,8 +247,9 @@ struct Entry {
     /// The pose being shown: the lean at the tip in half pixels (signed).
     q: i16,
     /// The palette as the current light grades it, and the grade it is for.
-    tp: RefCell<Vec<Color>>,
-    tp_gen: Cell<u32>,
+    /// B269: behind a lock because the composite's workers share it; read-locked to draw, write-locked
+    /// only when the light or the haze moved.
+    tp: RwLock<Tinted>,
     /// Could anything that is not a tree stand in front of this one? Checked
     /// once per repaint of its surroundings (`settle`); a tree in the open (the
     /// common case) is drawn without reading the depth plane at all, which is
@@ -214,10 +258,21 @@ struct Entry {
     checked: bool,
 }
 
+/// B269: a tree's palette as it is drawn.
+struct Tinted {
+    pal: Vec<Color>,
+    /// The light's grade it is for.
+    grade: u32,
+    /// B109c: the distance haze the graded palette was mixed towards (in
+    /// 1/64ths), so a tree near the back of the map dissolves into the air
+    /// without rebuilding its palette every frame.
+    haze: u16,
+}
+
 impl Entry {
     /// The whole footprint including the biggest swing, for the index.
     fn reach(&self) -> Rect {
-        let m = XMAX as i32 + 1;
+        let m = xmax() as i32 + 1;
         Rect::new(self.x0 - m, self.y0, self.x0 + self.w as i32 + m, self.y0 + self.h as i32)
     }
 }
@@ -262,8 +317,8 @@ impl Wind {
         let (tx, ty) = crate::light::toward(self.dir + 180.0);
         self.ux = tx;
         self.uy = ty;
-        let sx = (tx - ty) * map::iso_consts::HALF_W as f32;
-        let sy = (tx + ty) * map::iso_consts::HALF_H as f32;
+        let sx = (tx - ty) * map::iso_consts::half_w() as f32;
+        let sy = (tx + ty) * map::iso_consts::half_h() as f32;
         let n = (sx * sx + sy * sy).sqrt().max(1e-3);
         self.fx = sx / n;
     }
@@ -332,6 +387,12 @@ struct TintCache {
     out: Vec<u32>,
 }
 
+impl Tinted {
+    fn is(&self, grade: u32, haze: u16, len: usize) -> bool {
+        self.grade == grade && self.haze == haze && self.pal.len() == len
+    }
+}
+
 impl Default for TintCache {
     fn default() -> Self {
         Self {
@@ -374,14 +435,18 @@ pub struct TreeLayer {
     leaf_acc: f32,
     rng: u32,
     stats: SwayStats,
-    tint: RefCell<TintCache>,
+    tint: Mutex<TintCache>,
     /// Bumped whenever the light's grade changes (invalidates every `tp`).
-    tint_gen: Cell<u32>,
-    cand: RefCell<Vec<u32>>,
+    tint_gen: AtomicU32,
+    /// B162: the frame row of the horizon line. A tree wholly above it, fully
+    /// in the haze, is not drawn (it would be a flat air-coloured ghost on the sea).
+    horizon_y: AtomicI32,
 }
 
 thread_local! {
     static SINK: RefCell<Option<TreeLayer>> = const { RefCell::new(None) };
+    /// B269: `draw`'s list of trees to draw (scratch).
+    static CAND: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Make `layer` the one the static pass captures trees into (this thread).
@@ -417,6 +482,9 @@ pub fn capture_pixels(
         return false;
     }
     with_sink(|l| {
+        if anchor.1 < l.land_top - 6 {
+            return;
+        }
         let scratch = l.scratch(anchor.0, anchor.1);
         for &(dx, dy, c) in px {
             scratch.put(anchor.0 + dx as i32, anchor.1 + dy as i32, c);
@@ -436,6 +504,11 @@ pub fn forget(x: i32, y: i32) {
 }
 
 impl TreeLayer {
+    /// B162: tell the layer where the horizon line is (frame row).
+    pub fn set_horizon_y(&self, y: i32) {
+        self.horizon_y.store(y, Ordering::Relaxed);
+    }
+
     /// B61f: the bytes the sway sprites and their palettes hold (for the
     /// memory report). The scratch window is included; it is small.
     pub fn bytes(&self) -> usize {
@@ -476,9 +549,9 @@ impl TreeLayer {
     /// coordinates round `(cx, cy)`, cleared for the next tree.
     pub fn scratch(&mut self, cx: i32, cy: i32) -> &mut Framebuffer {
         let s = self.scratch.get_or_insert_with(|| {
-            Framebuffer::new((WIN_L + WIN_R) as usize, (WIN_UP + WIN_DOWN) as usize)
+            Framebuffer::new((win_l() + win_r()) as usize, (win_up() + win_down()) as usize)
         });
-        s.set_origin(cx - WIN_L, cy - WIN_UP);
+        s.set_origin(cx - win_l(), cy - win_up());
         s.clear(TRANSPARENT);
         s
     }
@@ -599,8 +672,8 @@ impl TreeLayer {
             self.over_palette += 1;
         }
         // Where the sprite sits on screen.
-        let (x0, y0) = (cx - WIN_L + bx0, cy - WIN_UP + by0);
-        if !Rect::new(x0 - 12, y0, x0 + w as i32 + 12, y0 + h as i32).intersects(&Rect::from_size(self.fw, self.fh)) {
+        let (x0, y0) = (cx - win_l() + bx0, cy - win_up() + by0);
+        if cy < self.land_top - 6 || !Rect::new(x0 - 12, y0, x0 + w as i32 + 12, y0 + h as i32).intersects(&Rect::from_size(self.fw, self.fh)) {
             return;
         }
         let key = fb.depth_key();
@@ -672,8 +745,7 @@ impl TreeLayer {
             tx: tile.0 as f32 + 0.5,
             ty: tile.1 as f32 + 0.5,
             q: 0,
-            tp: RefCell::new(Vec::new()),
-            tp_gen: Cell::new(0),
+            tp: RwLock::new(Tinted { pal: Vec::new(), grade: 0, haze: u16::MAX }),
             occluded: true,
             checked: false,
         };
@@ -717,7 +789,7 @@ impl TreeLayer {
     /// Work out, for every tree not yet checked, whether anything other than a
     /// tree could stand in front of it anywhere in its swing.
     pub fn settle(&mut self, depth: &[u16], stat: &[Color]) {
-        let m = XMAX as i32 + 1;
+        let m = xmax() as i32 + 1;
         let (fw, fh) = (self.fw as i32, self.fh as i32);
         for e in self.slots.iter_mut().flatten() {
             if e.checked {
@@ -918,7 +990,7 @@ impl TreeLayer {
                 + 0.35 * fsin(s * (std::f32::consts::TAU / 3.1) + 2.1));
         let g = g * g;
         let v = w.kmh * (0.55 + 1.3 * g);
-        let mean = 0.045 * v * w.fx;
+        let mean = mean_lean(v, w.kmh, w.fx);
         let amp = 0.03 * v;
         let ph = w.osc * e.ratio + e.phase + s * 0.35;
         let o = 0.8 * fsin(ph) + 0.2 * fsin(ph * 2.31 + 1.3);
@@ -927,7 +999,7 @@ impl TreeLayer {
         } else {
             0.0
         };
-        ((mean + amp * o + flutter) * e.gain).clamp(-XMAX, XMAX)
+        ((mean + amp * o + flutter) * e.gain).clamp(-xmax(), xmax())
     }
 
     /// Advance the wind and the trees by `dt` seconds; every tree whose picture
@@ -1001,6 +1073,15 @@ impl TreeLayer {
         tint: [f32; 3],
         bulbs: &[Color],
         night: fn(Color, &Lut, &[Color]) -> Color,
+        // B136b: the night grade of what stands on the ground (a crown, a
+        // hedge), so a canopy under the moon is no brighter than the lawn.
+        (gdim, ggrey): (f32, f32),
+        // B109c item 3: the air colour per column and the distance haze at a
+        // screen pixel. A tree at the back of the map dissolves into the far
+        // ground like the land under it, so the map's edge is not a row of
+        // crisp full-size canopies over a small painted treeline.
+        air: &[Color],
+        haze: &dyn Fn(i32, i32) -> f32,
     ) {
         if (self.by_tile.is_empty() && self.leaves.is_empty()) || self.grid.is_empty() {
             return;
@@ -1009,7 +1090,8 @@ impl TreeLayer {
         if clip.is_empty() {
             return;
         }
-        let mut cand = self.cand.borrow_mut();
+        // B269: the list is this thread's scratch, not the layer's.
+        let mut cand = CAND.with(|c| c.take());
         cand.clear();
         for cy in clip.y0 / CELL..=(clip.y1 - 1) / CELL {
             for cx in clip.x0 / CELL..=(clip.x1 - 1) / CELL {
@@ -1021,14 +1103,14 @@ impl TreeLayer {
         cand.sort_unstable();
         cand.dedup();
         // Only trees whose swing reaches the clip; then back to front.
-        let m = XMAX as i32 + 1;
+        let m = xmax() as i32 + 1;
         cand.retain(|&i| {
             self.slots[i as usize].as_ref().is_some_and(|e| {
                 e.y0 < clip.y1 && e.y0 + (e.h as i32) > clip.y0 && e.x0 - m < clip.x1 && e.x0 + e.w as i32 + m > clip.x0
             })
         });
         cand.sort_unstable_by_key(|&i| (self.slots[i as usize].as_ref().map_or(0, |e| e.key), i));
-        let mut tc = self.tint.borrow_mut();
+        let mut tc = self.tint.lock().unwrap_or_else(|e| e.into_inner());
         // Refresh the lut and the cache when the grade moved.
         let l = |v: f32| (v * 1000.0) as u32;
         let sig = [
@@ -1038,43 +1120,92 @@ impl TreeLayer {
             bulbs.len() as u32,
             bulbs.first().copied().unwrap_or(0),
             bulbs.last().copied().unwrap_or(0),
-            0,
-            0,
+            // B269: the night grade is part of what the cached colours were made with; without it
+            // their value depended on which tree was drawn first.
+            gdim.to_bits(),
+            ggrey.to_bits(),
         ];
         if tc.lut.is_none() || tc.sig != sig {
             tc.sig = sig;
             tc.lut = Some(crate::light::lut(tint));
             tc.src.fill(0);
-            self.tint_gen.set(self.tint_gen.get().wrapping_add(1));
+            self.tint_gen.store(self.tint_gen.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
         }
-        let grade = self.tint_gen.get();
-        let TintCache { lut, src, out, .. } = &mut *tc;
-        let lut: &Lut = lut.as_ref().unwrap();
+        let grade = self.tint_gen.load(Ordering::Relaxed);
+        drop(tc);
         let dw = dst.w;
-        let px = dst.px_mut();
+        let (px, band0) = dst.band_mut();
         for &ci in cand.iter() {
             let Some(e) = self.slots[ci as usize].as_ref() else { continue };
             let prof = &self.profiles[e.prof as usize];
             let w = e.w as usize;
+            // B109c: the air the *crown* stands in, read at the sprite's top row
+            // in the trunk's column. A tree whose crown reaches into the band is
+            // in the haze whatever its trunk's depth: that is what makes the
+            // map's last row dissolve into the treeline instead of standing out
+            // of it as a crisp, near-sized canopy.
+            let ax = e.x0 + e.w as i32 / 2;
+            // Only the ones the band has really taken: below 0.55 the crown is
+            // still in the world and keeps its colour.
+            let crown = haze(ax, (e.y0 + e.h as i32 * 2 / 3).max(0)).clamp(0.0, 1.0);
+            let a = ((crown - 0.30) / 0.45).clamp(0.0, 1.0);
+            // B183: a tree is skipped only when it stands *past* the land line
+            // (its foot above the horizon, in the belt). A back-row tree whose
+            // crown merely reaches up past the line is drawn whole and opaque:
+            // skipping it left its silhouette in the static layer as a pale,
+            // ground-coloured ghost (the prop-tagged ground under it is hazed
+            // less than the ground round it), cut flat at the line.
+            if e.y0 + e.h as i32 <= self.horizon_y.load(Ordering::Relaxed) {
+                continue;
+            }
+            let air_c = air.get(ax.max(0) as usize).copied().unwrap_or(0);
+            let hz = if a > 0.02 && air.len() == dw {
+                (a.min(TREE_HAZE_MAX) * 64.0).round() as u16
+            } else {
+                0
+            };
             // The tinted palette, once per tree per grade.
-            if e.tp_gen.get() != grade || e.tp.borrow().len() != e.pal.len() {
-                let mut tp = e.tp.borrow_mut();
+            let mut tp = e.tp.read().unwrap_or_else(|p| p.into_inner());
+            if !tp.is(grade, hz, e.pal.len()) {
+                drop(tp);
+                let mut w = e.tp.write().unwrap_or_else(|p| p.into_inner());
+                // (Another worker may have done it while this one waited.)
+                if !w.is(grade, hz, e.pal.len()) {
+                let mut tc = self.tint.lock().unwrap_or_else(|p| p.into_inner());
+                let TintCache { lut, src, out, .. } = &mut *tc;
+                let lut: &Lut = lut.as_ref().expect("set above");
+                let tp = &mut w.pal;
                 tp.clear();
                 tp.push(0);
                 for &col in e.pal.iter().skip(1) {
                     let h = ((col ^ (col >> 11) ^ (col >> 19)) & 2047) as usize;
-                    tp.push(if src[h] == col {
+                    // B167 r3: the shared cache holds the *unhazed* graded colour
+                    // only. It used to store whichever version the first tree to
+                    // meet a colour wanted, so a far (hazed) canopy could take a
+                    // near tree's crisp colour for a frame, or the other way
+                    // round, whenever the grade changed.
+                    let g = if src[h] == col {
                         out[h]
                     } else {
                         let o = night(col, lut, bulbs);
+                        let o = if gdim > 0.0 { crate::scene::ground_grade(o, gdim, ggrey) } else { o };
                         src[h] = col;
                         out[h] = o;
                         o
+                    };
+                    tp.push(if hz > 0 {
+                        crate::palette::mix(g, air_c, hz as f32 / 64.0)
+                    } else {
+                        g
                     });
                 }
-                e.tp_gen.set(grade);
+                w.grade = grade;
+                w.haze = hz;
+                }
+                drop(w);
+                tp = e.tp.read().unwrap_or_else(|p| p.into_inner());
             }
-            let tp = e.tp.borrow();
+            let tp = &tp.pal;
             let r0 = (clip.y0 - e.y0).max(0) as usize;
             let r1 = ((clip.y1 - e.y0).max(0) as usize).min(e.h as usize);
             for r in r0..r1 {
@@ -1093,7 +1224,7 @@ impl TreeLayer {
                 let base = (y as i64) * dw as i64 + xs as i64;
                 if !e.occluded {
                     // Nothing can be in front: no reads of the depth plane.
-                    let out = &mut px[(base + c0 as i64) as usize..(base + c1 as i64) as usize];
+                    let out = &mut px[(base + c0 as i64) as usize - band0..(base + c1 as i64) as usize - band0];
                     for (o, &p) in out.iter_mut().zip(&row[c0..c1]) {
                         if p != 0 {
                             *o = tp[p as usize];
@@ -1110,11 +1241,19 @@ impl TreeLayer {
                     if depth[i] > e.key && (stat[i] >> 24) as u8 != crate::framebuffer::TAG_PROP {
                         continue;
                     }
-                    px[i] = tp[p as usize];
+                    px[i - band0] = tp[p as usize];
                 }
             }
         }
+        cand.clear();
+        CAND.with(|c| c.replace(cand));
+        if self.leaves.is_empty() {
+            return;
+        }
         // The leaves in the air, 2x2 px.
+        let mut tc = self.tint.lock().unwrap_or_else(|p| p.into_inner());
+        let TintCache { lut, src, out, .. } = &mut *tc;
+        let lut: &Lut = lut.as_ref().expect("set above");
         for l in &self.leaves {
             let (x0, y0) = l.last;
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -1127,10 +1266,11 @@ impl TreeLayer {
                     continue;
                 }
                 let h = ((l.col ^ (l.col >> 11) ^ (l.col >> 19)) & 2047) as usize;
-                px[i] = if src[h] == l.col {
+                px[i - band0] = if src[h] == l.col {
                     out[h]
                 } else {
                     let o = night(l.col, lut, bulbs);
+                    let o = if gdim > 0.0 { crate::scene::ground_grade(o, gdim, ggrey) } else { o };
                     src[h] = l.col;
                     out[h] = o;
                     o
@@ -1166,5 +1306,123 @@ mod tests {
         assert!(p.shift(10, 8) <= p.shift(0, 8), "the shift grows towards the tip");
         assert!(p.diff(0, 0).is_none());
         assert!(p.diff(0, 8).is_some());
+    }
+
+    /// B153a round 2: a gale's mean bend is a real fraction of the blow limit,
+    /// grows into the storm wind, and costs a calm day nothing.
+    #[test]
+    fn the_mean_bend_grows_from_gale_to_storm() {
+        let v = |kmh: f32| kmh * (0.55 + 1.3 * 0.75); // a mid-field gust factor, squared
+        let fx = 0.9f32;
+        let breeze = mean_lean(v(14.0), 14.0, fx);
+        let gale = mean_lean(v(81.6), 81.6, fx);
+        let storm = mean_lean(v(118.0), 118.0, fx);
+        assert!(breeze < 3.0, "a breeze still leans a little ({breeze:.2} px)");
+        assert!(gale > 8.0, "a gale bows the crown hard ({gale:.2} px)");
+        assert!(storm > gale, "storm wind ({storm:.2}) bends past gale ({gale:.2})");
+        assert!((mean_lean(v(20.0), 20.0, fx) - 0.045 * v(20.0) * fx).abs() < 1e-6,
+            "below Beaufort 8 the breeze scale is untouched");
+    }
+
+    /// B167 r3: two canopies of the same colour, one in the haze and one not,
+    /// each keep their own look whichever the layer meets first, and again after
+    /// the grade changes. The shared colour cache once handed a far canopy a
+    /// near tree's crisp colour (or the reverse) for a frame at a light step:
+    /// the far trees flashed to full colour, then went back to blue.
+    #[test]
+    fn a_hazed_canopy_never_takes_an_unhazed_colour_from_the_cache() {
+        let leaf = crate::palette::rgb(210, 120, 30);
+        let air = crate::palette::rgb(90, 130, 190);
+        let (fw, fh) = (400usize, 300usize);
+        let mut l = TreeLayer::default();
+        l.reset(fw, fh, 0);
+        let mut frame = Framebuffer::new(fw, fh);
+        for (k, ax) in [100i32, 300].into_iter().enumerate() {
+            {
+                let sc = l.scratch(ax, 200);
+                for y in 0..14 {
+                    for x in 0..14 {
+                        sc.put(ax - 7 + x, 186 + y, leaf);
+                    }
+                }
+            }
+            l.insert_with(&mut frame, (k as i32, 0), (ax, 200), Class::Broad, 1.0);
+        }
+        l.reindex();
+        assert_eq!(l.by_tile.len(), 2, "both trees must be kept");
+        let night: fn(Color, &Lut, &[Color]) -> Color = |c, _, _| c;
+        let airs = vec![air; fw];
+        let depth = vec![0u16; fw * fh];
+        let stat = vec![TRANSPARENT; fw * fh];
+        let probe = |l: &TreeLayer, tint: [f32; 3], hazed_x: i32| -> (Color, Color) {
+            let mut dst = Framebuffer::new(fw, fh);
+            let haze = move |x: i32, _y: i32| if (x < 200) == (hazed_x < 200) { 1.0 } else { 0.0 };
+            l.draw(&mut dst, Rect::from_size(fw, fh), &depth, &stat, tint, &[], night, (0.0, 0.0), &airs, &haze);
+            (dst.px()[193 * fw + 100], dst.px()[193 * fw + 300])
+        };
+        // Hazed on the left, then on the right, then a new grade, both ways: the
+        // hazed one is always the capped air mix, the other always the leaf.
+        for (n, (tint, hz_x)) in [
+            ([1.0, 1.0, 1.0], 100),
+            ([1.0, 1.0, 1.0], 300),
+            ([0.8, 0.7, 0.9], 100),
+            ([0.6, 0.5, 0.9], 300),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (a, b) = probe(&l, tint, hz_x);
+            let (hz, clear) = if hz_x < 200 { (a, b) } else { (b, a) };
+            // B162: a hazed canopy is at most TREE_HAZE_MAX of the way to the air (it keeps its
+            // shading), and always the same colour whichever tree met the cache first.
+            let want = crate::palette::mix(leaf, air, (TREE_HAZE_MAX * 64.0).round() / 64.0);
+            assert_eq!(hz & 0xFFFFFF, want & 0xFFFFFF, "case {n}: the hazed canopy lost its haze");
+            assert_eq!(clear & 0xFFFFFF, leaf & 0xFFFFFF, "case {n}: the clear canopy took the haze");
+        }
+    }
+
+    /// B183: a back-row tree that stands on the land but whose crown reaches up
+    /// past the horizon line, deep in the haze, is drawn whole and opaque (only
+    /// tinted). It used to be skipped, leaving its silhouette in the static
+    /// layer as a pale ghost cut flat at the line. A tree whose foot is past the
+    /// line (in the belt) is still not drawn.
+    #[test]
+    fn a_back_row_tree_reaching_past_the_horizon_is_drawn_opaque() {
+        let leaf = crate::palette::rgb(40, 110, 50);
+        let air = crate::palette::rgb(200, 210, 220);
+        let (fw, fh) = (300usize, 200usize);
+        let horizon = 100;
+        let mut l = TreeLayer::default();
+        l.reset(fw, fh, 0);
+        let mut frame = Framebuffer::new(fw, fh);
+        // Tree 0: foot at row 110 (on the land), crown from row 80 (above the line).
+        // Tree 1: foot at row 90 (past the line).
+        for (k, (ax, foot)) in [(80i32, 110i32), (220, 90)].into_iter().enumerate() {
+            {
+                let sc = l.scratch(ax, foot);
+                for y in 0..30 {
+                    for x in 0..12 {
+                        sc.put(ax - 6 + x, foot - 30 + y, leaf);
+                    }
+                }
+            }
+            l.insert_with(&mut frame, (k as i32, 0), (ax, foot), Class::Broad, 1.0);
+        }
+        l.reindex();
+        l.set_horizon_y(horizon);
+        let night: fn(Color, &Lut, &[Color]) -> Color = |c, _, _| c;
+        let airs = vec![air; fw];
+        let depth = vec![0u16; fw * fh];
+        let stat = vec![TRANSPARENT; fw * fh];
+        let mut dst = Framebuffer::new(fw, fh);
+        let haze = |_x: i32, _y: i32| 1.0;
+        l.draw(&mut dst, Rect::from_size(fw, fh), &depth, &stat, [1.0; 3], &[], night, (0.0, 0.0), &airs, &haze);
+        let want = crate::palette::mix(leaf, air, (TREE_HAZE_MAX * 64.0).round() / 64.0);
+        for y in [82, 95, 99, 100, 105] {
+            let c = dst.px()[y * fw + 80];
+            assert_eq!(c & 0xFFFFFF, want & 0xFFFFFF, "row {y}: the back-row tree is missing or a ghost");
+        }
+        assert!(TREE_HAZE_MAX <= 0.35, "a far tree is tinted, not veiled");
+        assert_eq!(dst.px()[75 * fw + 220], TRANSPARENT, "a tree past the line is not drawn");
     }
 }

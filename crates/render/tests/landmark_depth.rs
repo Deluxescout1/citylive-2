@@ -50,6 +50,8 @@ fn lot(x: i32, y: i32, w: i32, h: i32, kind: ObjKind, storeys: u8) -> CityObj {
         front: 0,
         t: 0.0,
         kit: 0, wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 

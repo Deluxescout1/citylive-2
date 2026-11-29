@@ -35,7 +35,7 @@ use crate::framebuffer::{Framebuffer, Rect};
 use crate::iso::Camera;
 use crate::light::{LightState, ShadowLut};
 use crate::palette::{self, Color, TRANSPARENT};
-use map::iso_consts::{HALF_H, HALF_W, TILE_W};
+use map::iso_consts::{half_h, half_w, tile_w};
 use map::TileMap;
 
 /// Deterministic hash in `0..1` (the backdrop's, so a world's clouds match the
@@ -110,6 +110,15 @@ pub struct SkyTint {
     /// Where the sun sits across the band: −1 at the left edge, +1 at the right.
     /// A cloud lights up on that side (D72: "lit edges by the sun direction").
     pub sun_x: f32,
+    /// B104: how much the twilight lights the clouds *from below*, 0..1. At a
+    /// sunset the underside is the bright part and the top is the dark one.
+    pub underlit: f32,
+    /// The lit underside (orange, then pink as the light leaves).
+    pub under_base: Color,
+    /// The bright silver/gold edge that faces the sun.
+    pub under_edge: Color,
+    /// The darker top, seen from underneath.
+    pub under_top: Color,
 }
 
 impl SkyTint {
@@ -120,6 +129,10 @@ impl SkyTint {
         glow: 0.03,
         star_alpha: 0.0,
         sun_x: 0.0,
+        underlit: 0.0,
+        under_base: 0xFF9258,
+        under_edge: 0xFFE2AC,
+        under_top: 0x70608A,
     };
 }
 
@@ -154,6 +167,40 @@ pub struct Ink {
     pub warm_k: f32,
     pub warm_edge: Color,
     pub warm_base: Color,
+    /// B104: lit *from below* (0..1). When it is up, the sprite's own shading is
+    /// inverted — the underside goes bright and warm, the top dark — which is
+    /// what a sunset does to a cloud and what makes it look lit rather than
+    /// tinted.
+    pub underlit: f32,
+    /// B117b: the big city's lamplight on the undersides, brightest over
+    /// downtown ([`Ink::at`] applies it per cloud / per deck stripe).
+    pub city: CityLamp,
+}
+
+/// B117b (D116): the lamp colour, its strength, and where downtown stands
+/// across the sky band, so clouds over the city are lit more than clouds over
+/// the countryside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CityLamp {
+    pub colour: Color,
+    /// 0..1 at the very centre of downtown.
+    pub k: f32,
+    /// Downtown's x as a fraction of the band width.
+    pub centre: f32,
+    /// Dome sigma, fraction of the band width.
+    pub spread: f32,
+}
+
+impl CityLamp {
+    pub const OFF: CityLamp = CityLamp { colour: 0, k: 0.0, centre: 0.5, spread: 0.15 };
+}
+
+/// 0.05..1: how much of downtown's light reaches `x` (fraction of the band
+/// width): a bell around downtown over a faint floor. The sky dome, the star
+/// fade and the cloud undersides all use this one shape.
+pub fn dome_weight(x: f32, centre: f32, spread: f32) -> f32 {
+    let d = (x - centre) / spread.max(0.01);
+    0.05 + 0.95 * (-0.5 * d * d).exp()
 }
 
 impl Default for Ink {
@@ -171,6 +218,8 @@ impl Default for Ink {
             warm_k: 0.0,
             warm_edge: palette::rgb(0xFF, 0xD8, 0xA8),
             warm_base: palette::rgb(0xE0, 0x80, 0x60),
+            underlit: 0.0,
+            city: CityLamp::OFF,
         }
     }
 }
@@ -209,7 +258,48 @@ impl Ink {
             warm_k: d.warm_k + (n.warm_k - d.warm_k) * k,
             warm_edge: m(d.warm_edge, n.warm_edge),
             warm_base: m(d.warm_base, n.warm_base),
+            underlit: d.underlit + (n.underlit - d.underlit) * k,
+            city: CityLamp::OFF,
         }
+    }
+
+    /// B117 (D116): a big city's lamps light the cloud undersides from below.
+    /// `colour` is the lamp glow's colour, `k` 0..1 how much of it the clouds
+    /// take (zero by day and below a Metropolis; the host scales it up with
+    /// overcast, rain and snow). Bases and deck undersides take the most, the
+    /// lit tops barely any.
+    pub fn with_city_glow(mut self, colour: Color, k: f32, centre: f32, spread: f32) -> Self {
+        let k = k.clamp(0.0, 1.0);
+        self.city = if k <= 0.003 { CityLamp::OFF } else { CityLamp { colour, k, centre, spread } };
+        self
+    }
+
+    /// The ink for a cloud (or stripe) centred at `x` (fraction of the band
+    /// width): the lamp colour taken in proportion to the dome there.
+    pub fn at(&self, x: f32) -> Ink {
+        let c = self.city;
+        if c.k <= 0.003 {
+            return *self;
+        }
+        let mut ink = *self;
+        ink.city = CityLamp::OFF;
+        ink.lamp_lit(c.colour, c.k * dome_weight(x, c.centre, c.spread))
+    }
+
+    fn lamp_lit(mut self, colour: Color, k: f32) -> Self {
+        let k = k.clamp(0.0, 1.0);
+        if k <= 0.003 {
+            return self;
+        }
+        let lit = palette::shade(colour, 0.80);
+        self.base = palette::mix(self.base, lit, 0.88 * k);
+        self.deck_base = palette::mix(self.deck_base, lit, 0.95 * k);
+        self.body = palette::mix(self.body, palette::shade(lit, 0.72), 0.75 * k);
+        self.deck = palette::mix(self.deck, palette::shade(lit, 0.85), 0.90 * k);
+        self.rim = palette::mix(self.rim, lit, 0.30 * k);
+        self.top = palette::mix(self.top, palette::shade(lit, 0.62), 0.14 * k + 0.55 * k * k);
+        self.rain = palette::mix(self.rain, palette::shade(lit, 0.45), 0.25 * k);
+        self
     }
 
     fn build(t: SkyTint, light: &LightState, cover: f32, storm: f32, night: bool) -> Self {
@@ -260,6 +350,8 @@ impl Ink {
                 warm_k: 0.0,
                 warm_edge: body,
                 warm_base: body,
+                underlit: 0.0,
+                city: CityLamp::OFF,
             }
         } else {
             // B90: a day cloud's lit top is near-white (a cumulus is the whitest
@@ -295,8 +387,52 @@ impl Ink {
                 warm_k: (dusk * 1.25).clamp(0.0, 1.0),
                 warm_edge: palette::mix(warm, palette::rgb(0xFF, 0xF2, 0xD0), 0.55),
                 warm_base: palette::mix(warm, palette::rgb(0xD8, 0x50, 0x48), 0.55),
+                // B104: lit from below. The underside becomes the bright, warm
+                // part and the top the dark one — the inversion is the look, so
+                // the rung ladder below is built the other way round when this
+                // is up.
+                underlit: t.underlit.clamp(0.0, 1.0),
+                city: CityLamp::OFF,
             }
         };
+        // B104: an underlit cloud's own tones. The shade is a *gradient* from a
+        // dark violet top to a hot underside, so a small cloud still reads as
+        // lit bellies without the sprite being re-baked per minute.
+        // A deck has no sun to be lit from below by: under 90 % cover the
+        // inversion is gone and the clouds are the lid's own grey. That is what
+        // keeps an overcast flat instead of a field of pale bubbles.
+        let u_cover = (1.0 - ((cover - 0.50) / 0.35).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if ink.underlit > 0.01 && u_cover > 0.02 {
+            let u = ink.underlit * u_cover;
+            let mut hot = palette::mix(t.under_base, t.under_edge, 0.25);
+            let mut dark = palette::mix(t.under_top, t.zenith, 0.20);
+            // Cloud cover mutes it with the rest of the sky.
+            let mute = 1.0 - 0.35 * ((cover - 0.6) / 0.4).clamp(0.0, 1.0);
+            hot = palette::mix(ink.base, hot, u * 0.95 * mute);
+            dark = palette::mix(ink.top, dark, u * 0.95);
+            ink.base = hot;
+            ink.top = dark;
+            ink.body = palette::mix(ink.body, palette::mix(dark, hot, 0.45), u * 0.85);
+            ink.rim = palette::mix(ink.rim, t.under_edge, u * 0.90 * mute);
+            // The ladder inverts only by the light that actually reaches the
+            // cloud's underside.
+            ink.underlit = u;
+        } else if ink.underlit > 0.0 {
+            ink.underlit = 0.0;
+        }
+        // B104: under a deck the cells are not white-topped puffs against a grey
+        // lid — they are the lid, only thicker. Pulling their tones onto the
+        // deck's own is what stops an overcast reading as a field of bubbles.
+        if (0.70..=1.0).contains(&cover) {
+            let k = ((cover - 0.70) / 0.30).clamp(0.0, 1.0);
+            ink.top = palette::mix(ink.top, ink.deck, 0.75 * k);
+            ink.base = palette::mix(ink.base, ink.deck_base, 0.65 * k);
+            ink.body = palette::mix(ink.body, ink.deck, 0.55 * k);
+            ink.rim = palette::mix(ink.rim, ink.deck, 0.85 * k);
+            // ...and they thin out into it, so a solid deck is texture rather
+            // than a row of lumps floating in front of a lid.
+            ink.alpha *= 1.0 - 0.45 * k;
+        }
         // A storm is a different colour of sky (B57b item 2): a heavy slate deck,
         // cells whose bases go dark and whose tops still catch the light, and
         // grey rain. The `storm` flag is the weather's own thunder, not a guess
@@ -628,6 +764,25 @@ struct Bump {
     ry: f32,
 }
 
+/// Moving-average of `v` over `2r + 1` samples (edges clamp), O(n).
+fn box_blur(v: &[f32], r: usize) -> Vec<f32> {
+    let n = v.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut pre = vec![0.0f32; n + 1];
+    for i in 0..n {
+        pre[i + 1] = pre[i] + v[i];
+    }
+    (0..n)
+        .map(|i| {
+            let a = i.saturating_sub(r);
+            let b = (i + r + 1).min(n);
+            (pre[b] - pre[a]) / (b - a) as f32
+        })
+        .collect()
+}
+
 /// Bake a heap of bumps into a lit sprite: domain-warped edges, a soft dithered
 /// rim and base, and a tone per pixel from the bump's own surface normal (lit on
 /// top, shaded underneath, darkest where the cloud is thick above the base).
@@ -641,8 +796,9 @@ fn bake_heap(bumps: &[Bump], w: usize, h: usize, seed: u64, holes: f32, soft_bas
     let base_wob = |x: f32| (vnoise(x / 47.0, 3.0, seed ^ 0xBA5E) - 0.5) * 5.0;
     // Pass 1: the density field.
     let mut dens = vec![0f32; w * h];
-    let mut nxv = vec![0f32; w * h];
-    let mut nyv = vec![0f32; w * h];
+    let min_bx = bumps.iter().map(|b| b.cx - b.rx).fold(f32::MAX, f32::min);
+    let max_bx = bumps.iter().map(|b| b.cx + b.rx).fold(f32::MIN, f32::max);
+    let base_pad = (h as f32 * 0.22).max(4.0);
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -653,7 +809,6 @@ fn bake_heap(bumps: &[Bump], w: usize, h: usize, seed: u64, holes: f32, soft_bas
                 + (fbm(fx / 4.5 + 7.0, fy / 4.5, seed ^ 0x7A) - 0.5) * 3.2;
             let (px, py) = (fx + wx - mid, fy + wy);
             let mut best = -1.0f32;
-            let (mut bnx, mut bny) = (0.0, 0.0);
             for b in bumps {
                 let dx = (px - b.cx) / b.rx;
                 let dy = (py - (base_y - b.cy)) / b.ry;
@@ -661,27 +816,52 @@ fn bake_heap(bumps: &[Bump], w: usize, h: usize, seed: u64, holes: f32, soft_bas
                 let f = 1.0 - d;
                 if f > best {
                     best = f;
-                    bnx = dx / d.max(0.2);
-                    // Up is negative y: a surface facing up has ny > 0.
-                    bny = -dy / d.max(0.2);
+                }
+            }
+            // Continuous solid base connecting the convective lobes across the base line (B104c)
+            if px >= min_bx && px <= max_bx && py >= base_y - base_pad && py <= base_y + 3.0 {
+                let u_base = 1.0 - ((px - (min_bx + max_bx) * 0.5).abs() / ((max_bx - min_bx) * 0.5 + 4.0)).powi(4);
+                if u_base > 0.0 {
+                    let dy_base = (py - (base_y - base_pad)) / (base_pad + 3.0);
+                    best = best.max(u_base.clamp(0.0, 1.0) * dy_base.clamp(0.0, 1.0) * 0.65);
                 }
             }
             let k = y * w + x;
             dens[k] = best;
-            nxv[k] = bnx;
-            nyv[k] = bny;
         }
     }
-    // Per column: the highest covered row, for "how far under the top" shading.
-    let mut top = vec![h as f32; w];
+
+    // Pass 1b: spatial gradient normals (B104c).
+    // Deriving surface normals from the spatial gradient of the composite density field
+    // eliminates Voronoi column discontinuities and vertical striping ("cloud drips") beneath lobes.
+    let mut nxv = vec![0f32; w * h];
+    let mut nyv = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x;
+            if dens[k] <= 0.0 {
+                continue;
+            }
+            let dx = dens[y * w + (x + 2).min(w - 1)] - dens[y * w + x.saturating_sub(2)];
+            let dy = dens[((y + 2).min(h - 1)) * w + x] - dens[y.saturating_sub(2) * w + x];
+            let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+            nxv[k] = -dx / len;
+            // dy > 0 means density increases downward -> top surface facing UP (ny > 0)
+            // dy < 0 means density decreases downward -> bottom surface facing DOWN (ny < 0)
+            nyv[k] = dy / len;
+        }
+    }
+    // Per column: the highest covered row, smoothed so lobes do not create vertical column steps (B104c)
+    let mut top_raw = vec![h as f32; w];
     for x in 0..w {
         for y in 0..h {
             if dens[y * w + x] > 0.10 {
-                top[x] = y as f32;
+                top_raw[x] = y as f32;
                 break;
             }
         }
     }
+    let top = box_blur(&top_raw, 24);
     for y in 0..h {
         for x in 0..w {
             let k = y * w + x;
@@ -716,10 +896,13 @@ fn bake_heap(bumps: &[Bump], w: usize, h: usize, seed: u64, holes: f32, soft_bas
             cov[k] = (lvl / 3.0 * 255.0) as u8;
             // Light: the bump's normal says lit-from-above; the depth under the
             // column's top and the nearness to the base say shade.
-            let depth = ((fy - top[x]) / (bl - top[x]).max(8.0)).clamp(0.0, 1.0);
+            // B104c: smooth depth and base proximity prevent vertical striping under lobes.
+            let depth = ((fy - top[x]) / (bl - top[x]).max(h as f32 * 0.4)).clamp(0.0, 1.0);
+            let base_dist = (bl - fy).max(0.0);
+            let near_base = (1.0 - base_dist / 8.0).clamp(0.0, 1.0);
             let ny = nyv[k];
-            let s = 0.62 * ny + 0.10 - 1.05 * depth * depth
-                + (fbm(x as f32 / 6.0, fy / 6.0, seed ^ 0x91) - 0.5) * 0.30
+            let s = 0.62 * ny - 0.35 * depth * depth - 0.65 * near_base
+                + (fbm(x as f32 / 6.0, fy / 6.0, seed ^ 0x91) - 0.5) * 0.25
                 + (hash(x as i64 * 7 + y as i64 * 13, seed) - 0.5) * 0.10;
             let rung = if s > 0.52 {
                 0
@@ -784,7 +967,10 @@ fn bake_cumulus(w: usize, h: usize, seed: u64, style: u8) -> Shape {
             .min((wf * 0.5 - 4.0) / wide)
             .max(4.0);
         let rx = rad * wide;
-        let cx = cx.clamp(-(wf * 0.5 - rx - 3.0), wf * 0.5 - rx - 3.0);
+        // A canvas too narrow for the bump leaves no room beside it: the bounds
+        // stay in order and the bump sits centred (B166: same clamp pattern).
+        let lim = (wf * 0.5 - rx - 3.0).max(0.0);
+        let cx = cx.clamp(-lim, lim);
         bumps.push(Bump { cx, cy: rad * 0.62, rx, ry: rad });
     }
     // A few small bumps riding the shoulders: the cauliflower detail.
@@ -1180,6 +1366,9 @@ impl Clouds {
     /// Real cloud cover, in the land's own idiom (D68): a desert's sky is
     /// emptier, a jungle's fuller, a tundra's grey and low. The floor is a couple
     /// of fair-weather cumulus — D72 asks for clouds "all day", never an empty sky.
+    /// B260: `weather_fx::look::for_biome` applies it once to the snapshot, so
+    /// the drawn sky, the light and the washes all read the same cover;
+    /// [`Self::set`] takes the translated cover as it is.
     pub fn translate_cover(biome: map::Biome, cover: f32) -> f32 {
         let c = cover.clamp(0.0, 1.0);
         match biome {
@@ -1209,7 +1398,9 @@ impl Clouds {
         cam: &Camera,
         map: &TileMap,
     ) -> bool {
-        let cover = Self::translate_cover(biome, cover);
+        // B260: `cover` is already in the land's idiom (`translate_cover` runs
+        // once, in the weather's translation, so the light and the sky agree).
+        let cover = cover.clamp(0.0, 1.0);
         self.cover = cover;
         self.storm = storm;
         self.storm_k = smoothstep(0.1, 0.6, storm);
@@ -1375,29 +1566,79 @@ impl Clouds {
         let seed = self.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let r = |k: i64| hash(i * 13 + k, seed);
         let c = Self::SIZE_COVER;
-        // About two and a half times as wide as it is tall — anything flatter
-        // reads as a smear, and these shapes are now only ever seen as shade.
+        // About two to two-and-a-half times as wide as it is tall, built from
+        // unflattened overlapping ellipses on a generous zero-padded canvas so
+        // no shadow ever carries a flat cumulus base or a canvas-edge rectangle.
         let w = (110.0 + r(1) * 100.0 + c * 80.0) as usize;
-        let h = (w as f32 * (0.38 + 0.10 * r(2))) as usize;
+        let h = (w as f32 * (0.42 + 0.14 * r(2))) as usize;
         let alt = 190.0 + r(3) * 110.0;
-        let lobes = lobes_for(Kind::Cumulus, w, h, true, 0.0);
-        let mut shape = bake(&lobes, seed, true);
-        // B90: a cloud shadow on the ground is soft and faint, never a plate: its
-        // mask is blurred over a tenth of its width so the edge is a long gradient.
-        shape.shade = blur_mask(&shape.shade, shape.w, shape.h, (shape.w / 9).max(6));
-        // The blur averages inside the canvas only, so its edge would still be a
-        // rectangle: taper the mask to nothing over the outer 18 % on every side.
-        let (sw, shh) = (shape.w, shape.h);
-        let (mx, my) = ((sw as f32 * 0.18).max(4.0), (shh as f32 * 0.30).max(4.0));
-        for y in 0..shh {
-            for x in 0..sw {
-                let dx = (x.min(sw - 1 - x) as f32 / mx).min(1.0);
-                let dy = (y.min(shh - 1 - y) as f32 / my).min(1.0);
-                let t = smoothstep(0.0, 1.0, dx) * smoothstep(0.0, 1.0, dy);
-                let k = y * sw + x;
-                shape.shade[k] = (shape.shade[k] as f32 * t) as u8;
+        let blur_r = (w / 9).max(6);
+        let pad = blur_r * 2 + 4;
+        let (sw, shh) = (w + 2 * pad, h + 2 * pad);
+        let mut raw = vec![0u8; sw * shh];
+        let n_puffs = 6usize;
+        // The body sits inside the `w x h` box inset by the blur radius, so the
+        // blurred mask (body + radius on every side) stays about `w x h` and the
+        // damage box a moving shadow reports does not grow (tests/clouds.rs).
+        let (iw, ih) = ((w as f32 - 2.0 * blur_r as f32).max(24.0), (h as f32 - 2.0 * blur_r as f32).max(12.0));
+        let (ix, iy) = (pad as f32 + (w as f32 - iw) * 0.5, pad as f32 + (h as f32 - ih) * 0.5);
+        for p in 0..n_puffs {
+            let t = (p as f32 + 0.5) / n_puffs as f32;
+            let cx = ix + iw * (0.18 + 0.64 * t + (r(10 + p as i64) - 0.5) * 0.14);
+            let cy = iy + ih * (0.34 + 0.32 * r(20 + p as i64));
+            let rx = (iw * (0.18 + 0.11 * r(30 + p as i64))).max(8.0);
+            let ry = (ih * (0.28 + 0.16 * r(40 + p as i64))).max(6.0);
+            let rot = (r(50 + p as i64) - 0.5) * 0.6;
+            let (cs, sn) = (rot.cos(), rot.sin());
+            let xa = (cx - rx * 1.45).floor().max(0.0) as usize;
+            let xb = (cx + rx * 1.45).ceil().min(sw as f32 - 1.0) as usize;
+            let ya = (cy - ry * 1.45).floor().max(0.0) as usize;
+            let yb = (cy + ry * 1.45).ceil().min(shh as f32 - 1.0) as usize;
+            for y in ya..=yb {
+                for x in xa..=xb {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
+                    let u = (dx * cs + dy * sn) / rx;
+                    let v = (-dx * sn + dy * cs) / ry;
+                    if u * u + v * v <= 1.0 {
+                        raw[y * sw + x] = 255;
+                    }
+                }
             }
         }
+        // B90: a cloud shadow on the ground is soft and faint, never a plate: its
+        // mask is blurred into the zero-padded border so every side fades smoothly
+        // to 0 with no straight edge.
+        let shade = blur_mask(&raw, sw, shh, blur_r);
+        // Trim the empty border: the shadow's box is where it is not zero.
+        let (mut x0, mut y0, mut x1, mut y1) = (sw, shh, 0usize, 0usize);
+        for y in 0..shh {
+            for x in 0..sw {
+                if shade[y * sw + x] > 0 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        // One zero row and column are kept on every side (the edge is exactly 0).
+        let (x0, y0) = (x0.saturating_sub(1), y0.saturating_sub(1));
+        let (x1, y1) = ((x1 + 1).min(sw - 1), (y1 + 1).min(shh - 1));
+        let (tw, th) = (x1 - x0 + 1, y1 - y0 + 1);
+        let mut trimmed = vec![0u8; tw * th];
+        for y in 0..th {
+            trimmed[y * tw..(y + 1) * tw].copy_from_slice(&shade[(y0 + y) * sw + x0..(y0 + y) * sw + x0 + tw]);
+        }
+        let (sw, shh, shade) = (tw, th, trimmed);
+        let shape = Shape {
+            w: sw,
+            h: shh,
+            cov: Vec::new(),
+            tone: Vec::new(),
+            shade,
+            ladder: false,
+        };
         let shape_idx = self.shapes.len();
         self.shapes.push(shape);
         // Placement: rejection-sample the tile rectangle until the shadow's cloud
@@ -1460,35 +1701,38 @@ impl Clouds {
         } else {
             Kind::Cumulus
         };
-        // B90: three cumulus species (flat humilis, ordinary, tall congestus)
-        // and very different sizes, so a sky is never one puff repeated.
+        // B90/B104b: cumulus species (flat humilis, ordinary, tall congestus,
+        // and long thin streaks low down that catch sunset color longest).
         let style: u8 = {
             let q = r(8);
-            if q < 0.30 {
+            if q < 0.25 {
                 0
-            } else if q < 0.78 {
+            } else if q < 0.65 {
                 1
-            } else {
+            } else if q < 0.82 {
                 2
+            } else {
+                3 // long thin low streak (B104b)
             }
         };
         let w = match kind {
             Kind::Cumulus => (match style {
                 0 => 150.0 + r(1) * 230.0,
                 1 => 110.0 + r(1) * 220.0 + c * 90.0,
-                _ => 90.0 + r(1) * 110.0,
+                2 => 90.0 + r(1) * 110.0,
+                _ => 320.0 + r(1) * 360.0, // long thin streak (B104b)
             }) as usize,
             Kind::Stratus => (260.0 + r(1) * 340.0) as usize,
             Kind::Cirrus => (170.0 + r(1) * 300.0) as usize,
             Kind::Storm => (110.0 + r(1) * 80.0) as usize,
         };
         let h = match kind {
-            Kind::Cumulus => (w as f32
-                * match style {
-                    0 => 0.20 + 0.08 * r(2),
-                    1 => 0.30 + 0.14 * r(2),
-                    _ => 0.62 + 0.20 * r(2),
-                }) as usize,
+            Kind::Cumulus => (match style {
+                0 => (w as f32) * (0.20 + 0.08 * r(2)),
+                1 => (w as f32) * (0.30 + 0.14 * r(2)),
+                2 => (w as f32) * (0.62 + 0.20 * r(2)),
+                _ => 12.0 + 10.0 * r(2), // low aspect ratio streak
+            }) as usize,
             Kind::Stratus => (26.0 + r(2) * 24.0) as usize,
             Kind::Cirrus => (14.0 + r(2) * 14.0) as usize,
             // A cell is a tower, but the band is only so tall: a 110-px tower
@@ -1498,12 +1742,14 @@ impl Clouds {
         };
         // Where it sits in the band, and — since a cloud lower down is further
         // away — how big it is: a big cumulus can only live high up, a small one
-        // can sit near the horizon. Without this every cloud is pinned to the top
-        // of the band by its own height, leaving the lower half of the sky empty.
+        // can sit near the horizon. Long thin streaks sit low down (B104b).
         let bands = self.band_h;
         let base_y = if kind == Kind::Storm {
             // A tower must be tall, so its base stays high.
             bands * (0.62 + 0.16 * r(6))
+        } else if kind == Kind::Cumulus && style == 3 {
+            // Low streaks sit near the horizon where they catch twilight colour longest (B104b)
+            bands * (0.68 + 0.18 * r(4))
         } else {
             // Most of the sky's clouds are up high; the lower ones are further
             // away and smaller.
@@ -1512,7 +1758,11 @@ impl Clouds {
         let max_h = (base_y - 7.0).max(10.0);
         let h_desired = h;
         let h = h.min(max_h as usize).max(10);
-        let w = ((w as f32) * (h as f32 / h_desired.max(1) as f32)).max(22.0) as usize;
+        let w = if kind == Kind::Cumulus && style == 3 {
+            w.max(160)
+        } else {
+            ((w as f32) * (h as f32 / h_desired.max(1) as f32)).max(22.0) as usize
+        };
         let shape = match kind {
             Kind::Storm => {
                 let lobes = lobes_for(kind, w, h, true, 0.0);
@@ -1520,6 +1770,7 @@ impl Clouds {
                 tone_by_height(&mut shape, seed);
                 shape
             }
+            Kind::Cumulus if style == 3 => bake_strato(w, h, seed),
             Kind::Cumulus => bake_cumulus(w, h, seed, style),
             Kind::Stratus => bake_strato(w, h, seed),
             Kind::Cirrus => bake_cirrus(w, h, seed),
@@ -1603,7 +1854,17 @@ impl Clouds {
         let s = 0.018 * kmh.clamp(0.0, 140.0) + 0.030;
         let (tx, ty) = crate::light::toward(dir_deg + 180.0);
         self.vel = (tx * s, ty * s);
-        self.band_vel = 22.0 * s;
+        // B205: the band clouds go the way the real wind goes too. The band
+        // faces south with east on the left, so a cloud moving towards azimuth
+        // `d` slides across it by −sin(d): a wind *from* the east (90°, moving
+        // to 270°) carries them right, the common westerly (from 270°) left.
+        // Wind along the line of sight carries them towards or away from the
+        // viewer, which a flat band cannot show; a 0.25 floor (keeping the
+        // sign) stands in for that slow apparent drift so the sky never
+        // freezes.
+        let lateral = -((dir_deg + 180.0).to_radians()).sin();
+        let lateral = if lateral.abs() < 0.25 { 0.25f32.copysign(lateral) } else { lateral };
+        self.band_vel = 22.0 * s * lateral;
         // The deck is higher and further off, so it slides by more slowly — and a
         // whole-band repaint is the one expensive thing here, so it steps 2 px at
         // a time rather than every pixel.
@@ -1623,7 +1884,11 @@ impl Clouds {
         let span = self.frame_w + 2.0 * EDGE_MARGIN as f32;
         // B90: clouds drift at their own speeds (`Cloud::speed`), so the shared
         // drift is wrapped only at a distance no cloud's wrap can notice.
-        self.band_drift = self.band_drift.rem_euclid(span as f64 * 4096.0);
+        // B205: the drift is signed (an easterly carries the band right, the
+        // common westerly left), so the wrap keeps the sign: `rem_euclid` sent
+        // the first negative step to ~span·4096 px, past f32's exact integers,
+        // and the clouds' drawn and damaged positions parted by a pixel.
+        self.band_drift %= span as f64 * 4096.0;
     }
 
     /// Tile-space position of a shadow-field cloud right now.
@@ -1702,11 +1967,11 @@ impl Clouds {
     pub fn shift(light: &LightState, lift: f32) -> Option<(i32, i32)> {
         let c = light.cloud_caster()?;
         let alt = c.alt.max(1.5).to_radians();
-        let tiles = lift / (alt.tan() * TILE_W as f32);
+        let tiles = lift / (alt.tan() * tile_w() as f32);
         let (dx, dy) = (-c.toward.0 * tiles, -c.toward.1 * tiles);
         Some((
-            ((dx - dy) * HALF_W as f32).round() as i32,
-            ((dx + dy) * HALF_H as f32).round() as i32 + lift.round() as i32,
+            ((dx - dy) * half_w() as f32).round() as i32,
+            ((dx + dy) * half_h() as f32).round() as i32 + lift.round() as i32,
         ))
     }
 
@@ -1861,8 +2126,14 @@ impl Clouds {
     }
 
     /// Darken the frame with every shadow-field cloud's shadow that touches
-    /// `rect` (B57). The mask is the cloud's *blurred* coverage, so the shade has
-    /// no straight edge anywhere.
+    /// Draw the soft cloud shadows covering `rect` (`fb` is full-frame or clipped).
+    ///
+    /// Above the horizon (`y < self.band_h`), shadows fall only on standing
+    /// solids (`stands_up`), swaying trees (`fb != sky`), and the far ground /
+    /// far water / coast sea below `far_top[x]`, feathering to zero above the
+    /// hills' edge so no dark slab ever crosses the upper sky. Below the
+    /// horizon, full cloud shade applies everywhere on the terrain and sea with
+    /// no straight cut at the land line.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_shadows(
         &self,
@@ -1873,15 +2144,13 @@ impl Clouds {
         light: &LightState,
         lut: &ShadowLut,
         static_layer: &Framebuffer,
+        sky: Option<(&Framebuffer, Option<&Framebuffer>, f32)>,
+        far_top: &[f32],
     ) {
         if !self.cast || self.lows.is_empty() {
             return;
         }
-        // B67: a shadow falls on the ground. The sky band is the band's own
-        // clouds (and with the shadows on a fixed plane, one could land across the
-        // horizon haze as a dark slab in the sky), so the shade starts at the land.
         let clip = rect.intersect(&fb.clip());
-        let clip = Rect::new(clip.x0, clip.y0.max(self.band_h as i32), clip.x1, clip.y1);
         if clip.is_empty() {
             return;
         }
@@ -1908,6 +2177,7 @@ impl Clouds {
             for y in r.y0..r.y1 {
                 let src_y = (y - ty) as usize;
                 let row = y as usize * w;
+                let above = (y as f32) < self.band_h;
                 for x in r.x0..r.x1 {
                     let mut cov = sh.shade[src_y * sh.w + (x - tx) as usize];
                     if cov == 0 {
@@ -1922,19 +2192,66 @@ impl Clouds {
                         }
                     }
                     let i = row + x as usize;
-                    // The sky takes no shadow: there is nothing there to darken.
-                    if static_layer.px()[i] == TRANSPARENT {
-                        continue;
-                    }
+                    let sc = static_layer.px()[i];
+                    let (mask, built) = if !above {
+                        if sc == TRANSPARENT {
+                            continue;
+                        }
+                        let tag = palette::alpha(sc);
+                        (1.0f32, tag == crate::framebuffer::TAG_BUILT || tag == crate::framebuffer::TAG_PROP)
+                    } else {
+                        let sd = static_layer.depth().and_then(|d| d.get(i).copied());
+                        if crate::scene::stands_up(sc, sd) {
+                            let tag = palette::alpha(sc);
+                            (1.0f32, tag == crate::framebuffer::TAG_BUILT || tag == crate::framebuffer::TAG_PROP)
+                        } else if sky.is_some_and(|(sk, from, k)| {
+                            // B269: against the band that is on screen: mid light fade that is a mix
+                            // of two, which matches neither, and the open sky took the shade.
+                            let n = sk.px()[i];
+                            let on = from.map_or(n, |o| crate::framebuffer::Fade::new(k).px(n, o.px()[i]));
+                            (fb.at(i) ^ on) & 0x00FF_FFFF != 0
+                        }) {
+                            (1.0f32, true)
+                        } else if let Some(&top) = far_top.get(x as usize) {
+                            if (y as f32) <= top {
+                                continue;
+                            }
+                            let span = (((self.band_h - 1.0) - top) * 0.45).max(1.0);
+                            let t = ((y as f32 - top) / span).clamp(0.0, 1.0);
+                            (t * t * (3.0 - 2.0 * t), false)
+                        } else {
+                            continue;
+                        }
+                    };
                     // B90: faint, not a plate (a cloud's shade is a few tints
                     // darker, and a flat sea shows it worst).
-                    // And it fades in below the horizon, not a cut at the land line.
-                    let below = ((y - self.band_h as i32) as f32 / 36.0).clamp(0.0, 1.0);
-                    let cov = (cov as f32 * 0.59 * below * below * (3.0 - 2.0 * below)) as u8;
+                    let cov = (cov as f32 * 0.59 * mask) as u8;
                     if cov == 0 {
                         continue;
                     }
-                    fb.px_mut()[i] = lut.apply(fb.px()[i], cov);
+                    let under = fb.at(i);
+                    // B136: a cloud's shade darkens what the sun is lighting. The
+                    // coverage is weighted by the pixel's own brightness, so a
+                    // lit wall dips to its shade-face tone while a face already
+                    // in shadow (and the unlit side of a night tower) barely
+                    // moves, and a wall or a roof keeps its hue: the cool cast
+                    // is the ground's, a facade is only dimmed, never greyed.
+                    let lum = (0.30 * palette::r(under) as f32 + 0.55 * palette::g(under) as f32 + 0.15 * palette::b(under) as f32) / 255.0;
+                    let wgt = if built { ((lum - 0.10) / 0.45).clamp(0.25, 1.0) } else { 1.0 };
+                    let cov = (cov as f32 * wgt) as u8;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let mut out = lut.apply(under, cov);
+                    if built {
+                        let lo = (0.30 * palette::r(out) as f32 + 0.55 * palette::g(out) as f32 + 0.15 * palette::b(out) as f32).max(1.0);
+                        let lu = (lum * 255.0).max(1.0);
+                        let k = lo / lu;
+                        let n = |v: u8| (v as f32 * k).clamp(0.0, 255.0) as u8;
+                        let neutral = palette::rgb(n(palette::r(under)), n(palette::g(under)), n(palette::b(under)));
+                        out = palette::with_alpha(palette::mix(out, neutral, 0.75), palette::alpha(out));
+                    }
+                    fb.set_at(i, out);
                 }
             }
         }
@@ -1982,6 +2299,9 @@ impl Clouds {
             }
             let (sx, sy) = self.band_tl(c);
             let sh = &self.shapes[c.shape];
+            // B117b: a cloud over downtown takes more of the lamplight.
+            let here = ink.at((sx as f32 + 0.5 * sh.w as f32) / fb.w.max(1) as f32);
+            let ink = &here;
             if c.shaft > 0.0 {
                 self.draw_shaft(fb, ink, c, sx + sh.w as i32 / 2, sh);
             }
@@ -2006,11 +2326,10 @@ impl Clouds {
         }
         let band = self.band_h;
         let clip = fb.clip();
-        let mut tones = [ink.deck; 8];
-        let lit = palette::mix(ink.deck, ink.top, 0.55);
-        for (i, t) in tones.iter_mut().enumerate() {
-            *t = palette::mix(lit, ink.deck_base, i as f32 / 7.0);
-        }
+        // B117b: the lamplight's weight changes across the lid, so each 16 px
+        // slice of a stripe has its own table (no seams at the stripe edges).
+        const SUB: usize = 16;
+        let mut tabs = vec![[ink.deck; 8]; STRIPE_W / SUB];
         let len = self.deck_u.len() as i32;
         let w = fb.w;
         let rows = (bottom - top).max(0) as usize;
@@ -2035,6 +2354,15 @@ impl Clouds {
             let x1 = ((si + 1) * STRIPE_W).min(clip.x1.max(0) as usize).min(w);
             if x1 <= x0 {
                 continue;
+            }
+            // B117b: the lid is lit more over downtown than over the country.
+            for (j, tab) in tabs.iter_mut().enumerate() {
+                let xc = (si * STRIPE_W + j * SUB) as f32 + 0.5 * SUB as f32;
+                let here = ink.at(xc / w.max(1) as f32);
+                let lit = palette::mix(here.deck, here.top, 0.55);
+                for (i, t) in tab.iter_mut().enumerate() {
+                    *t = palette::mix(lit, here.deck_base, i as f32 / 7.0);
+                }
             }
             let reach = band * (0.45 + 0.55 * heavy);
             for d in 0..=dmax {
@@ -2080,19 +2408,19 @@ impl Clouds {
                     }
                     let mot = self.deck_tex[trow + (x as i32 + roff).rem_euclid(DECK_LEN as i32) as usize] as i32;
                     let v = 4 + depth4[d] + layer + mot + (bay[x & 3] as i32 >> 2);
-                    let col = tones[((v >> 2).clamp(0, 7)) as usize];
+                    let col = tabs[(x - si * STRIPE_W) / SUB][((v >> 2).clamp(0, 7)) as usize];
                     let i = prow + x;
-                    let dst = fb.px()[i];
+                    let dst = fb.at(i);
                     let n = 255 - k8;
                     let m1 = |c: u32, s: u32| ((c * n + s * k8) / 255) as u32;
-                    fb.px_mut()[i] = palette::with_alpha(
+                    fb.set_at(i, palette::with_alpha(
                         palette::rgb(
                             m1(palette::r(dst) as u32, palette::r(col) as u32) as u8,
                             m1(palette::g(dst) as u32, palette::g(col) as u32) as u8,
                             m1(palette::b(dst) as u32, palette::b(col) as u32) as u8,
                         ),
                         palette::alpha(dst),
-                    );
+                    ));
                 }
             }
         }
@@ -2229,16 +2557,30 @@ fn blit(
     let mut rungs = [0 as Color; LADDER];
     let mut shift_of = [0i32; 3];
     if sh.ladder {
-        let top = palette::mix(ink.top, ink.rim, 0.45);
-        rungs = [
-            top,
-            ink.top,
-            palette::mix(ink.top, ink.body, 0.5),
-            ink.body,
-            palette::mix(ink.body, ink.base, 0.5),
-            ink.base,
-            palette::shade(ink.base, 0.86),
-        ];
+        if ink.underlit > 0.05 {
+            // B104c: real underlit clouds have a lit, flat-ish base and lit puff bottoms,
+            // not vertical stripes. Tops and body are dark in the earth's shadow.
+            rungs = [
+                palette::shade(ink.top, 0.75),
+                ink.top,
+                palette::mix(ink.top, ink.body, 0.50),
+                ink.body,
+                palette::mix(ink.body, ink.base, 0.35),
+                palette::mix(ink.body, ink.base, 0.75),
+                palette::mix(ink.base, ink.rim, 0.70),
+            ];
+        } else {
+            let top = palette::mix(ink.top, ink.rim, 0.45);
+            rungs = [
+                top,
+                ink.top,
+                palette::mix(ink.top, ink.body, 0.5),
+                ink.body,
+                palette::mix(ink.body, ink.base, 0.5),
+                ink.base,
+                palette::shade(ink.base, 0.86),
+            ];
+        }
         if dull_k > 0.004 {
             let lid = palette::mix(ink.deck, ink.top, 0.55);
             for c in rungs.iter_mut() {
@@ -2248,8 +2590,12 @@ fn blit(
         }
         if ink.lit.abs() > 0.12 {
             let toward = if ink.lit > 0.0 { 2 } else { 1 };
-            shift_of[toward] = -1;
-            shift_of[3 - toward] = 1;
+            // Which end of the ladder is "lit" follows the ladder's own sense:
+            // with the sun above it is the rung 0 end, with the sun below (an
+            // underlit evening cloud) it is the bright hem at rung 6.
+            let lit_end = if ink.underlit > 0.05 { 1 } else { -1 };
+            shift_of[toward] = lit_end;
+            shift_of[3 - toward] = -lit_end;
         }
     }
     // B90: how much of the sun's dusk glow reaches each column of this cloud: full
@@ -2290,7 +2636,7 @@ fn blit(
         let horizon = ((band - 1 - y) as f32 / 6.0).clamp(0.0, 1.0);
         let ah = alpha * horizon;
         let srow = src_y * sh.w;
-        let px = fb.px_mut();
+        let (px, band0) = fb.band_mut();
         for x in x0..x1 {
             let k_src = srow + (x - sx) as usize;
             let cov = sh.cov[k_src];
@@ -2321,24 +2667,36 @@ fn blit(
                 if glow_on {
                     let toward = glow_cols[(x - x0) as usize];
                     let g = ink.warm_k * (0.10 + 0.90 * toward * toward.sqrt());
-                    if rung >= 4 {
+                    if ink.underlit > 0.05 {
+                        // B104c: At sunset, light from below warms the flat base across all columns,
+                        // avoiding vertical column stripes beneath peaks.
+                        let dist_from_base = (sh.h as f32 - 1.0 - src_y as f32).max(0.0);
+                        let base_k = (1.0 - dist_from_base / 9.0).clamp(0.0, 1.0);
+                        if base_k > 0.0 {
+                            c = palette::mix(c, ink.warm_base, g * 0.85 * base_k);
+                        } else if rung == 6 {
+                            c = palette::mix(c, ink.warm_base, g * 0.50);
+                        }
+                    } else if rung >= 4 {
                         // Bases catch the low sun from underneath: deep orange.
                         c = palette::mix(c, ink.warm_base, g * 0.80);
                     } else {
                         c = palette::mix(c, ink.warm_edge, g * 0.70);
                     }
-                    // The thin dithered rim is where the light comes through.
-                    if cov < 255 {
-                        c = palette::mix(c, ink.warm_edge, g * 0.75);
+                    // The thin dithered rim is where the light comes through —
+                    // stronger near-white/gold edge on the sun side (B104b).
+                    if cov < 210 {
+                        let edge = (210.0 - cov as f32) / 210.0;
+                        c = palette::mix(c, ink.warm_edge, g * 0.95 * edge);
                     }
-                    // Away from the sun the cloud is in the sky's violet shade.
-                    c = palette::mix(c, palette::rgb(0x6A, 0x5C, 0x88), ink.warm_k * (1.0 - toward) * 0.32);
+                    // Away from the sun the cloud is in the sky's deep violet shade (B104b).
+                    c = palette::mix(c, palette::rgb(0x48, 0x3C, 0x64), ink.warm_k * (1.0 - toward) * 0.42);
                 }
                 c
             } else {
                 cols[(x - x0) as usize][sh.tone[k_src] as usize & 3]
             };
-            let i = row + x as usize;
+            let i = row + x as usize - band0;
             let dst = px[i];
             let k = (a.clamp(0.0, 1.0) * 255.0) as u32;
             let n = 255 - k;
@@ -2379,6 +2737,21 @@ fn cov_curve() -> &'static [f32; 256] {
 mod tests {
     use super::*;
     use crate::light::Orb;
+
+    #[test]
+    fn city_glow_lights_the_cloud_underside_and_is_off_at_zero() {
+        let ink = Ink::default();
+        assert_eq!(ink.with_city_glow(palette::rgb(255, 140, 50), 0.0, 0.5, 0.1), ink);
+        let lit = ink.with_city_glow(palette::rgb(255, 140, 50), 0.8, 0.5, 0.1).at(0.5);
+        let r = |c: Color| palette::r(c) as i32 - palette::b(c) as i32;
+        assert!(r(lit.base) > r(ink.base) + 40, "the base takes the lamp colour");
+        assert!(r(lit.deck_base) > r(ink.deck_base) + 40);
+        // Over the countryside the same cloud takes far less.
+        let far = ink.with_city_glow(palette::rgb(255, 140, 50), 0.8, 0.5, 0.1).at(0.02);
+        assert!(r(far.base) < r(lit.base) - 30 && r(far.base) < r(ink.base) + 15);
+        // The tops barely change.
+        assert!((r(lit.top) - r(ink.top)).abs() < (r(lit.base) - r(ink.base)).abs());
+    }
 
     fn field(cover: f32) -> Clouds {
         let vp = map::world_for_viewport(640, 360);
@@ -2571,7 +2944,7 @@ mod tests {
         let mut world = Framebuffer::new(640, 360);
         fb.clear(palette::rgb(0xB0, 0xB0, 0xB0));
         world.clear(palette::rgb(0x40, 0x40, 0x40));
-        c.draw_shadows(&mut fb, Rect::new(0, 0, 640, 360), &cam, &map, &ls, &lut, &world);
+        c.draw_shadows(&mut fb, Rect::new(0, 0, 640, 360), &cam, &map, &ls, &lut, &world, None, &[]);
         let mut tones = [0usize; 8];
         let mut dark = 0;
         for p in fb.px() {
@@ -2584,6 +2957,40 @@ mod tests {
         assert!(dark > 900, "no cloud shadow landed ({dark} px)");
         let bands = tones.iter().filter(|n| **n > 30).count();
         assert!(bands >= 2, "the edge has one tone only: {tones:?}");
+    }
+
+    /// B136: a cloud's shade on a tower dims its lit colour and keeps its hue
+    /// (no blue-grey wash), and leaves an already-dark face almost alone.
+    #[test]
+    fn cloud_shade_on_a_facade_keeps_its_hue() {
+        let vp = map::world_for_viewport(640, 360);
+        let map = TileMap::fill(vp.w, vp.h, map::Tile::flat(2), 5);
+        let mut cam = Camera::for_viewport(&vp);
+        cam.oy += 100;
+        let mut c = Clouds::new(4);
+        c.set_bounds(640, 360, 100, &map);
+        c.set(0.5, 0.0, map::Biome::Temperate, &cam, &map);
+        let ls = light(45.0, 180.0);
+        let lut = ShadowLut::new([0.58, 0.62, 0.72], 0.9);
+        let wall = palette::rgb(0xC8, 0x8C, 0x50); // a warm lit wall
+        let dark = palette::rgb(0x24, 0x18, 0x10); // the same wall in shade
+        let mut world = Framebuffer::new(640, 360);
+        world.clear(palette::with_alpha(wall, crate::framebuffer::TAG_BUILT));
+        let mut fb = Framebuffer::new(640, 360);
+        fb.clear(wall);
+        c.draw_shadows(&mut fb, Rect::new(0, 0, 640, 360), &cam, &map, &ls, &lut, &world, None, &[]);
+        let mut fb2 = Framebuffer::new(640, 360);
+        fb2.clear(dark);
+        c.draw_shadows(&mut fb2, Rect::new(0, 0, 640, 360), &cam, &map, &ls, &lut, &world, None, &[]);
+        let deepest = fb.px().iter().copied().min_by_key(|p| palette::r(*p)).unwrap();
+        assert!(palette::r(deepest) < 0xB4, "the lit wall dims");
+        // Hue kept: the red:blue ratio stays close to the wall's own 2.5:1
+        // (a plain cool multiply would drag it to 2.0:1).
+        let ratio = palette::r(deepest) as f32 / palette::b(deepest).max(1) as f32;
+        assert!(ratio > 2.3, "hue shifted blue: ratio {ratio}");
+        let worst = fb2.px().iter().map(|p| 0x24 - palette::r(*p) as i32).max().unwrap();
+        let lit_worst = 0xC8 - palette::r(deepest) as i32;
+        assert!(worst * 4 < lit_worst * 3 || worst < 6, "a shaded face dims less: {worst} vs {lit_worst}");
     }
 
     /// B67: a cloud sprite is the same pixels wherever it is. Two draws of the
@@ -2600,7 +3007,11 @@ mod tests {
             let mut f = Clouds::new(9);
             f.set_bounds(w, 400, h, &map);
             f.set(cover, 0.0, map::Biome::Temperate, &cam, &map);
-            f.set_wind(250.0, 45.0);
+            // B205: band drift now follows the wind's lateral direction; 70°
+            // gives this fixture the same rightward slide (−sin 250° = 0.94) it
+            // was written against. Direction is tested in
+            // `clouds_and_their_shadows_move_downwind`.
+            f.set_wind(70.0, 45.0);
             let ink = Ink::default();
             let bg = palette::rgb(0x40, 0x80, 0xC0);
             let mut a = Framebuffer::new(w, h);
@@ -2654,6 +3065,7 @@ mod tests {
             glow: 1.0,
             star_alpha: 1.0,
             sun_x: 0.0,
+            ..SkyTint::DAY
         };
         let mut ls = LightState::default();
         ls.sun = Orb::new(-30.0, 180.0);
@@ -2670,6 +3082,7 @@ mod tests {
             glow: 0.9,
             star_alpha: 0.0,
             sun_x: 0.6,
+            ..SkyTint::DAY
         };
         let mut sun = LightState::default();
         sun.sun = Orb::new(3.0, 280.0);
@@ -2694,6 +3107,7 @@ mod tests {
             glow: 0.5,
             star_alpha: a,
             sun_x: 0.3,
+            ..SkyTint::DAY
         };
         let mut prev = Ink::new(tint(0.0), &ls, 0.4, 0.0);
         let mut worst = 0i32;
@@ -2748,6 +3162,31 @@ mod tests {
         c.set_bounds(w, 1440, 480, &map);
         c.set(cover, 0.0, map::Biome::Temperate, &cam, &map);
         (c, cam, map)
+    }
+
+    /// B205: cloud shadows move *downwind* and the band clouds slide the way
+    /// the real wind carries them across a south-facing view.
+    #[test]
+    fn clouds_and_their_shadows_move_downwind() {
+        let mut c = Clouds::new(3);
+        // Wind from the west (270°): the air moves east. In tile space "east" is
+        // `toward(90)`; the shadow velocity must point that way.
+        c.set_wind(270.0, 30.0);
+        let e = crate::light::toward(90.0);
+        assert!(c.vel.0 * e.0 + c.vel.1 * e.1 > 0.0, "westerly: shadows drift east, got {:?}", c.vel);
+        assert!(c.band_vel < 0.0, "westerly: band clouds slide left (east), got {}", c.band_vel);
+        c.set_wind(90.0, 30.0);
+        let w = crate::light::toward(270.0);
+        assert!(c.vel.0 * w.0 + c.vel.1 * w.1 > 0.0, "easterly: shadows drift west");
+        assert!(c.band_vel > 0.0, "easterly: band clouds slide right (west)");
+        // Wind from the north: the shadows go south (up-screen, the far edge).
+        c.set_wind(0.0, 30.0);
+        let south = crate::light::toward(180.0);
+        assert!(c.vel.0 * south.0 + c.vel.1 * south.1 > 0.0);
+        // Faster wind, faster drift.
+        let slow = { c.set_wind(270.0, 10.0); (c.vel.0.hypot(c.vel.1), c.band_vel.abs()) };
+        let fast = { c.set_wind(270.0, 50.0); (c.vel.0.hypot(c.vel.1), c.band_vel.abs()) };
+        assert!(fast.0 > slow.0 && fast.1 > slow.1);
     }
 
     /// B90: the deck's drift step used to repaint the whole 7040 x 480 band in
@@ -2838,6 +3277,44 @@ mod tests {
                 let d = (c.deck_u[(k + 1) % n] - c.deck_u[k]).abs() * reach;
                 assert!(d < 2.0, "underside jumps {d:.2} px at column {k} (cover {cover})");
             }
+        }
+    }
+
+    /// B268: a low cloud's ground shadow mask has no flat horizontal bottom edge
+    /// (unlike the flat cumulus base that drew a straight cut across the sand).
+    #[test]
+    fn low_shadow_shapes_have_no_flat_bottom_edge() {
+        let vp = map::world_for_viewport(1280, 720);
+        let map = TileMap::fill(vp.w, vp.h, map::Tile::flat(2), 7);
+        let mut cam = Camera::for_viewport(&vp);
+        cam.oy += 100;
+        let mut c = Clouds::new(11);
+        c.set_bounds(1280, 720, 216, &map);
+        c.set(0.55, 0.0, map::Biome::Desert, &cam, &map);
+        assert!(!c.lows.is_empty());
+        for cl in &c.lows {
+            let sh = &c.shapes[cl.shape];
+            // Find the lowest row >= 40% coverage in each active column of the middle 60%.
+            let peak = *sh.shade.iter().max().unwrap_or(&0);
+            assert!(peak > 200, "shadow mask peak too weak: {peak}");
+            let thr = peak / 3;
+            let (xa, xb) = (sh.w / 5, sh.w * 4 / 5);
+            let mut bots = Vec::new();
+            for x in xa..xb {
+                if let Some(yb) = (0..sh.h).rev().find(|&y| sh.shade[y * sh.w + x] >= thr) {
+                    bots.push(yb as i32);
+                }
+            }
+            assert!(bots.len() > 20, "too few columns above threshold: {}", bots.len());
+            let span = bots.iter().max().unwrap() - bots.iter().min().unwrap();
+            assert!(
+                span >= 4,
+                "cloud shadow bottom edge is flat (span {span} px over {} cols)",
+                bots.len()
+            );
+            // Also verify the mask decays cleanly to 0 at the canvas border.
+            assert_eq!(sh.shade[0], 0);
+            assert_eq!(sh.shade[(sh.h - 1) * sh.w + sh.w / 2], 0);
         }
     }
 }

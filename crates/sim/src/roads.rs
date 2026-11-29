@@ -282,7 +282,8 @@ impl Sim {
         if t.kind.is_water() || t.kind.is_worked() || t.kind.is_lane() {
             return false;
         }
-        if self.lots.iter().any(|l| l.covers(x, y)) {
+        // B243 round 2: a lane may run through a town wall (a gate).
+        if self.lots.iter().any(|l| l.covers(x, y) && !l.is_wall()) {
             return false;
         }
         t.relief() <= 1

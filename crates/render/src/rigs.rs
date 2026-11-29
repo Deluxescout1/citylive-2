@@ -8,7 +8,7 @@
 use crate::actors::{actor_key, static_key};
 use crate::city::{CityObj, ObjKind, Stage};
 use crate::framebuffer::{Framebuffer, Rect};
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::light::ActorShadow;
 use crate::palette::{self, pal, Color};
 
@@ -76,7 +76,7 @@ pub fn rigs_for(objs: &[CityObj], cam: &Camera, map: &map::TileMap) -> Vec<Rig> 
             continue;
         }
         let h = o.wall_height();
-        let z = o.level as i32 * HEIGHT_UNIT;
+        let z = o.level as i32 * height_unit();
         let (lx, ly, lw, lh) = (o.x as f32, o.y as f32, o.w as f32, o.h as f32);
         let centre = (lx + lw * 0.5, ly + lh * 0.5);
         let (e, out_v, axis, span) = match o.front % 4 {
@@ -374,7 +374,7 @@ impl<'a> Pen<'a> {
         if !self.depth.is_empty() && self.depth[i] > self.key {
             return;
         }
-        self.fb.px_mut()[i] = c;
+        self.fb.set_at(i, c);
     }
 
     pub fn put(&mut self, x: i32, y: i32, c: Color) {
@@ -624,6 +624,32 @@ impl Rig {
             pen.cube(cam, gz, along(-0.22), self.half(0.2, 0.15), 7, 12, faces(pal::BRICK));
             pen.cube(cam, gz, along(0.0), self.half(0.18, 0.15), 7, 10, faces(pal::SHEATHING));
         }
+    }
+
+    /// B123 stage 2: the demolition crew's excavator on a burnt-out plot,
+    /// drawn on its own (the civic layer's clearing, not a building site):
+    /// at tile `(x, y)`, ground `z` px, its arm reaching `inward` into the
+    /// rubble.
+    pub fn draw_clearing_excavator(fb: &mut Framebuffer, depth: &[u16], key: u16, tint: [f32; 3], glow: f32, cam: &Camera, at: (f32, f32), z: i32, inward: (f32, f32), seed: u32, clock: f32) {
+        let r = Rig {
+            kind: Kind::Excavator,
+            x: at.0,
+            y: at.1,
+            z,
+            h: 0,
+            seed,
+            axis: (inward.1.abs(), inward.0.abs()),
+            inward,
+            centre: at,
+            reach: 0.0,
+            late: false,
+            key,
+            bounds: Rect::new(0, 0, 0, 0),
+            sig: 0,
+            last: Rect::new(0, 0, 0, 0),
+        };
+        let mut pen = Pen { fb, depth, key, tint, glow };
+        r.draw_excavator(&mut pen, cam, clock);
     }
 
     fn draw_excavator(&self, pen: &mut Pen, cam: &Camera, clock: f32) {
@@ -894,16 +920,16 @@ fn shadow_line(fb: &mut Framebuffer, depth: &[u16], key: u16, a: (f32, f32), b: 
             let i = fb.index(x, y);
             let d = if depth.is_empty() { 0 } else { depth[i] };
             if !(d != 0 && d & 1 == 0 && d > key) {
-                let c = fb.px()[i];
+                let c = fb.at(i);
                 if c != palette::TRANSPARENT {
-                    fb.px_mut()[i] = palette::with_alpha(
+                    fb.set_at(i, palette::with_alpha(
                         palette::rgb(
                             (palette::r(c) as f32 * f[0]) as u8,
                             (palette::g(c) as f32 * f[1]) as u8,
                             (palette::b(c) as f32 * f[2]) as u8,
                         ),
                         palette::alpha(c),
-                    );
+                    ));
                 }
             }
         }
@@ -948,6 +974,8 @@ mod tests {
             front: 1,
             t: 0.0,
             kit: 0, wear: Default::default(),
+            driveway: 0,
+            arch: 0,
         }
     }
 

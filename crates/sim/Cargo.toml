@@ -8,3 +8,7 @@ publish.workspace = true
 
 [dependencies]
 map = { path = "../map" }
+# B242: the real pump price for this city's place, read through the same
+# shared sign the gas station boards paint (a hook for the economy, no
+# behaviour change yet).
+fuelprice = { path = "../fuelprice" }

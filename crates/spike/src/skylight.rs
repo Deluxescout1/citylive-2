@@ -8,6 +8,31 @@ use sky::{palette::palette, state};
 pub const LAT: f64 = 51.48;
 pub const LON: f64 = 0.0;
 
+/// B211: the frame's place, `CITYLIVE_LATLON=lat,lon` (default Greenwich), for the
+/// sun and the lights. A handback tool; nothing changes without the variable.
+pub fn latlon() -> (f64, f64) {
+    std::env::var("CITYLIVE_LATLON")
+        .ok()
+        .and_then(|v| {
+            let p: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (p.len() == 2).then(|| (p[0], p[1]))
+        })
+        .unwrap_or((LAT, LON))
+}
+
+/// B211: `CITYLIVE_ZONE=Europe/London` makes `--time` the zone's civil clock, daylight
+/// saving included; the sun is then where it really is at that civil time.
+pub fn zone() -> Option<String> {
+    std::env::var("CITYLIVE_ZONE").ok().filter(|z| !z.is_empty())
+}
+
+/// B211: `CITYLIVE_REGION=DE-BY` (or `GB-ENG`, `US`): whose calendar the frame keeps.
+pub fn region() -> Option<world::Region> {
+    let v = std::env::var("CITYLIVE_REGION").ok()?;
+    let (cc, sub) = v.split_once('-').unwrap_or((v.as_str(), ""));
+    Some(world::Region::new(cc, sub))
+}
+
 /// Epoch milliseconds for "today at HH:MM", or a fixed `--date`.
 pub fn clock_ms(time: Option<&str>, date: Option<&str>) -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,11 +53,22 @@ pub fn clock_ms(time: Option<&str>, date: Option<&str>) -> i64 {
             // `--time` is *local* time at the location: convert to UTC by
             // subtracting the timezone offset. the test site is at lon -75, so
             // round(lon/15) = -5 h (standard time; DST is ignored on purpose).
-            let tz = (LON / 15.0).round() as i64;
+            if let Some(z) = zone() {
+                let (y, m, d, _) = civil_of_day(day);
+                if let Some(ms) = world::civil::utc_ms(&z, y, m, d, parts[0] as u8, parts[1] as u8) {
+                    return ms;
+                }
+            }
+            let tz = (latlon().1 / 15.0).round() as i64;
             secs = day * 86400 + parts[0] * 3600 + parts[1] * 60 - tz * 3600;
         }
     }
     secs * 1000
+}
+
+fn civil_of_day(day: i64) -> (i32, u8, u8, u8) {
+    let (y, m, d) = world::model::civil_from_days(day);
+    (y, m as u8, d as u8, 0)
 }
 
 /// Howard Hinnant's civil-from-days.
@@ -56,7 +92,7 @@ pub fn apply_weather(scene: &mut render::Scene, st: &sky::SkyState, look: render
         return;
     }
     let mut fb = Framebuffer::new(scene.width(), scene.sky_height());
-    scene.set_horizon_air(sky::backdrop::air_colour(&pal));
+    scene.set_horizon_air(sky::backdrop::ground_air(&pal));
     // A one-shot render: a throwaway night cache, a small town's glow.
     let mut night = sky::draw::NightSky::default();
     sky::draw::draw_with_treatment(
@@ -100,7 +136,16 @@ pub fn apply_season(scene: &mut render::Scene, date: Option<&str>, lat: f64) {
         Some(v) => v,
         None => today_ymd(),
     };
-    let sl = world::SeasonLook::at(&world::Date::new(y, m, d, 12), lat);
+    // B207: the season is the place's own. `CITYLIVE_SEASON_LATLON="35.68,139.7"`
+    // renders the same city as Tokyo (default: the caller's latitude, lon 0).
+    let (lat, lon) = std::env::var("CITYLIVE_SEASON_LATLON")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .unwrap_or((lat, 0.0));
+    let sl = world::SeasonLook::at_place(&world::Date::new(y, m, d, 12), lat, lon, 0.0);
     let look = render::terrain::SeasonLook {
         autumn: sl.autumn,
         bareness: sl.bareness,
@@ -111,6 +156,11 @@ pub fn apply_season(scene: &mut render::Scene, date: Option<&str>, lat: f64) {
         field_stage: sl.field_stage,
         green: sl.green,
         turn: sl.turn,
+        blossom_early: sl.blossom_early,
+        blossom_late: sl.blossom_late,
+        autumn_late: sl.autumn_late,
+        bareness_late: sl.bareness_late,
+        petals: sl.petals,
     };
     // D68: the land's own expression of the real date.
     let look = render::biome::season_for(scene.biome(), look);
@@ -183,12 +233,14 @@ pub fn holiday_look(
         .unwrap_or(12);
     let day = world::model::Date::new(y, m, d, hour);
     // B76 r2: the dressing follows the light season (1 Dec - 6 Jan).
-    let in_season = calendar::holiday_lights(m, d) > 0.0;
-    let decorated = calendar::decorated(&day).or(if in_season {
-        Some(calendar::Holiday::Xmas)
-    } else {
-        None
-    });
+    let reg = region();
+    let in_season = calendar::holiday_lights(m, d) > 0.0
+        && reg.as_ref().map_or(true, |r| world::pubhol::holidays_for(r, &world::model::Date::new(y, 12, 20, 12)).contains(&calendar::Holiday::Xmas));
+    let decorated = match &reg {
+        Some(r) => world::pubhol::decorated_for(r, &day),
+        None => calendar::decorated(&day),
+    }
+    .or(if in_season { Some(calendar::Holiday::Xmas) } else { None });
     let look = match decorated {
         Some(h) => match calendar::decor(h) {
             Some(dc) => render::holiday::HolidayLook::new(
@@ -235,7 +287,7 @@ pub fn side_zones() -> Vec<render::Rect> {
 /// sprites' day/night bucket follows).
 pub fn glow_at(time: Option<&str>, date: Option<&str>) -> f32 {
     let ms = clock_ms(time, date);
-    palette(&state(ms, LAT, LON)).window_glow
+    palette(&state(ms, latlon().0, latlon().1)).window_glow
 }
 
 /// Draw the sky layer and hand the scene its ambient light.
@@ -246,14 +298,34 @@ pub fn apply(
     water_anim: bool,
 ) -> sky::SkyState {
     let ms = clock_ms(time, date);
-    let st = state(ms, LAT, LON);
+    let st = state(ms, latlon().0, latlon().1);
     let pal = palette(&st);
+    // B255: apply light before the sky band so `regrade_far_plain` sees this
+    // hour's tint and night ground grade on the first pass.
+    let mut ls = render::light::LightState::from_sky(
+        st.sun_alt,
+        st.sun_az,
+        st.moon_alt,
+        st.moon_az,
+        st.moon_illum,
+    );
+    ls.ambient = pal.ambient_tint;
+    ls.glow = pal.window_glow;
+    ls.cloud = st.cloud;
+    ls.dir_strength = pal.light_dir_strength;
+    // B99: which windows are lit follows the clock (B58b item 7); the spike left
+    // the default (noon), so its night stills lit the wrong share of windows.
+    ls.hour = match zone().and_then(|z| world::civil::local(&z, ms)) {
+        Some(l) => f32::from(l.date.hour) + f32::from(l.minute) / 60.0,
+        None => sky::local_hour(ms, latlon().1),
+    };
+    scene.set_light_state(ls);
     // A scene with no sky band (sky_height 0) still needs the light, but no sky.
     if scene.sky_height() > 0 {
         let mut fb = Framebuffer::new(scene.width(), scene.sky_height());
         // D43: the sky ends at the land's top edge, so the sun sets behind the
         // distant ridges rather than over the city.
-        scene.set_horizon_air(sky::backdrop::air_colour(&pal));
+        scene.set_horizon_air(sky::backdrop::ground_air(&pal));
         // A one-shot render: a throwaway night cache, a small town's glow.
         let mut night = sky::draw::NightSky::default();
         sky::draw::draw_with_treatment(
@@ -269,23 +341,6 @@ pub fn apply(
         );
         scene.set_sky(fb);
     }
-    // B60/D74: the whole light model, so the spike's PNG shows what the
-    // wallpaper shows — shadows that turn with the real sun.
-    let mut ls = render::light::LightState::from_sky(
-        st.sun_alt,
-        st.sun_az,
-        st.moon_alt,
-        st.moon_az,
-        st.moon_illum,
-    );
-    ls.ambient = pal.ambient_tint;
-    ls.glow = pal.window_glow;
-    ls.cloud = st.cloud;
-    ls.dir_strength = pal.light_dir_strength;
-    // B99: which windows are lit follows the clock (B58b item 7); the spike left
-    // the default (noon), so its night stills lit the wrong share of windows.
-    ls.hour = sky::local_hour(ms, LON);
-    scene.set_light_state(ls);
     // B57/D72: clouds — the cover, the wind and this hour's ink. Drawn per frame
     // by the scene, so a still PNG shows the same weather the wallpaper does.
     let wx = scene.weather();
@@ -347,7 +402,7 @@ pub fn apply(
     }
     // B62: the spectacle (festival, parade, shows, balloons, rainbow, side moments).
     let zones = side_zones();
-    crate::spec::apply(scene, &st, date, hour_f, &zones, LAT, LON, 0.0);
+    crate::spec::apply(scene, &st, date, hour_f, &zones, latlon().0, latlon().1, 0.0);
     // B21 item 4: water takes the sky's colour (and goes dark at night).
     let t = pal.ambient_tint;
     scene.set_water_brightness(

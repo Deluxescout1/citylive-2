@@ -1,0 +1,690 @@
+city,lat,lon,date_ut,body,phen,value
+Reykjavik,64.1466,-21.9426,2026-01-15,sun,Begin Civil Twilight,09:48
+Reykjavik,64.1466,-21.9426,2026-01-15,sun,Rise,10:55
+Reykjavik,64.1466,-21.9426,2026-01-15,sun,Upper Transit,13:37
+Reykjavik,64.1466,-21.9426,2026-01-15,sun,Set,16:20
+Reykjavik,64.1466,-21.9426,2026-01-15,sun,End Civil Twilight,17:27
+Reykjavik,64.1466,-21.9426,2026-01-15,moon,Object continuously below the Horizon,
+Reykjavik,64.1466,-21.9426,2026-01-15,moon,fracillum,10
+Reykjavik,64.1466,-21.9426,2026-02-15,sun,Begin Civil Twilight,08:32
+Reykjavik,64.1466,-21.9426,2026-02-15,sun,Rise,09:23
+Reykjavik,64.1466,-21.9426,2026-02-15,sun,Upper Transit,13:42
+Reykjavik,64.1466,-21.9426,2026-02-15,sun,Set,18:02
+Reykjavik,64.1466,-21.9426,2026-02-15,sun,End Civil Twilight,18:53
+Reykjavik,64.1466,-21.9426,2026-02-15,moon,Rise,10:09
+Reykjavik,64.1466,-21.9426,2026-02-15,moon,Upper Transit,12:10
+Reykjavik,64.1466,-21.9426,2026-02-15,moon,Set,14:25
+Reykjavik,64.1466,-21.9426,2026-02-15,moon,fracillum,4
+Reykjavik,64.1466,-21.9426,2026-03-20,sun,Begin Civil Twilight,06:41
+Reykjavik,64.1466,-21.9426,2026-03-20,sun,Rise,07:29
+Reykjavik,64.1466,-21.9426,2026-03-20,sun,Upper Transit,13:35
+Reykjavik,64.1466,-21.9426,2026-03-20,sun,Set,19:43
+Reykjavik,64.1466,-21.9426,2026-03-20,sun,End Civil Twilight,20:31
+Reykjavik,64.1466,-21.9426,2026-03-20,moon,Rise,07:14
+Reykjavik,64.1466,-21.9426,2026-03-20,moon,Upper Transit,14:46
+Reykjavik,64.1466,-21.9426,2026-03-20,moon,Set,22:58
+Reykjavik,64.1466,-21.9426,2026-03-20,moon,fracillum,3
+Reykjavik,64.1466,-21.9426,2026-04-15,sun,Begin Civil Twilight,05:01
+Reykjavik,64.1466,-21.9426,2026-04-15,sun,Rise,05:56
+Reykjavik,64.1466,-21.9426,2026-04-15,sun,Upper Transit,13:28
+Reykjavik,64.1466,-21.9426,2026-04-15,sun,Set,21:01
+Reykjavik,64.1466,-21.9426,2026-04-15,sun,End Civil Twilight,21:57
+Reykjavik,64.1466,-21.9426,2026-04-15,moon,Rise,05:40
+Reykjavik,64.1466,-21.9426,2026-04-15,moon,Upper Transit,11:45
+Reykjavik,64.1466,-21.9426,2026-04-15,moon,Set,18:21
+Reykjavik,64.1466,-21.9426,2026-04-15,moon,fracillum,5
+Reykjavik,64.1466,-21.9426,2026-05-15,sun,End Civil Twilight,00:16
+Reykjavik,64.1466,-21.9426,2026-05-15,sun,Begin Civil Twilight,02:31
+Reykjavik,64.1466,-21.9426,2026-05-15,sun,Rise,04:13
+Reykjavik,64.1466,-21.9426,2026-05-15,sun,Upper Transit,13:24
+Reykjavik,64.1466,-21.9426,2026-05-15,sun,Set,22:38
+Reykjavik,64.1466,-21.9426,2026-05-15,moon,Rise,03:26
+Reykjavik,64.1466,-21.9426,2026-05-15,moon,Upper Transit,12:03
+Reykjavik,64.1466,-21.9426,2026-05-15,moon,Set,21:33
+Reykjavik,64.1466,-21.9426,2026-05-15,moon,fracillum,3
+Reykjavik,64.1466,-21.9426,2026-06-21,sun,Object continuously above the Twilight Limit,
+Reykjavik,64.1466,-21.9426,2026-06-21,sun,Set,00:04
+Reykjavik,64.1466,-21.9426,2026-06-21,sun,Rise,02:55
+Reykjavik,64.1466,-21.9426,2026-06-21,sun,Upper Transit,13:30
+Reykjavik,64.1466,-21.9426,2026-06-21,moon,Set,01:11
+Reykjavik,64.1466,-21.9426,2026-06-21,moon,Rise,13:14
+Reykjavik,64.1466,-21.9426,2026-06-21,moon,Upper Transit,19:21
+Reykjavik,64.1466,-21.9426,2026-06-21,moon,fracillum,46
+Reykjavik,64.1466,-21.9426,2026-07-15,sun,Object continuously above the Twilight Limit,
+Reykjavik,64.1466,-21.9426,2026-07-15,sun,Rise,03:41
+Reykjavik,64.1466,-21.9426,2026-07-15,sun,Upper Transit,13:34
+Reykjavik,64.1466,-21.9426,2026-07-15,sun,Set,23:24
+Reykjavik,64.1466,-21.9426,2026-07-15,moon,Set,00:02
+Reykjavik,64.1466,-21.9426,2026-07-15,moon,Rise,04:47
+Reykjavik,64.1466,-21.9426,2026-07-15,moon,Upper Transit,14:46
+Reykjavik,64.1466,-21.9426,2026-07-15,moon,Set,23:46
+Reykjavik,64.1466,-21.9426,2026-07-15,moon,fracillum,2
+Reykjavik,64.1466,-21.9426,2026-08-15,sun,Begin Civil Twilight,04:13
+Reykjavik,64.1466,-21.9426,2026-08-15,sun,Rise,05:19
+Reykjavik,64.1466,-21.9426,2026-08-15,sun,Upper Transit,13:32
+Reykjavik,64.1466,-21.9426,2026-08-15,sun,Set,21:43
+Reykjavik,64.1466,-21.9426,2026-08-15,sun,End Civil Twilight,22:48
+Reykjavik,64.1466,-21.9426,2026-08-15,moon,Rise,09:51
+Reykjavik,64.1466,-21.9426,2026-08-15,moon,Upper Transit,15:50
+Reykjavik,64.1466,-21.9426,2026-08-15,moon,Set,21:23
+Reykjavik,64.1466,-21.9426,2026-08-15,moon,fracillum,10
+Reykjavik,64.1466,-21.9426,2026-09-22,sun,Begin Civil Twilight,06:23
+Reykjavik,64.1466,-21.9426,2026-09-22,sun,Rise,07:11
+Reykjavik,64.1466,-21.9426,2026-09-22,sun,Upper Transit,13:20
+Reykjavik,64.1466,-21.9426,2026-09-22,sun,Set,19:29
+Reykjavik,64.1466,-21.9426,2026-09-22,sun,End Civil Twilight,20:16
+Reykjavik,64.1466,-21.9426,2026-09-22,moon,Set,00:09
+Reykjavik,64.1466,-21.9426,2026-09-22,moon,Rise,19:19
+Reykjavik,64.1466,-21.9426,2026-09-22,moon,Upper Transit,22:32
+Reykjavik,64.1466,-21.9426,2026-09-22,moon,fracillum,82
+Reykjavik,64.1466,-21.9426,2026-10-15,sun,Begin Civil Twilight,07:29
+Reykjavik,64.1466,-21.9426,2026-10-15,sun,Rise,08:18
+Reykjavik,64.1466,-21.9426,2026-10-15,sun,Upper Transit,13:14
+Reykjavik,64.1466,-21.9426,2026-10-15,sun,Set,18:08
+Reykjavik,64.1466,-21.9426,2026-10-15,sun,End Civil Twilight,18:56
+Reykjavik,64.1466,-21.9426,2026-10-15,moon,Object continuously below the Horizon,
+Reykjavik,64.1466,-21.9426,2026-10-15,moon,fracillum,22
+Reykjavik,64.1466,-21.9426,2026-11-20,sun,Begin Civil Twilight,09:09
+Reykjavik,64.1466,-21.9426,2026-11-20,sun,Rise,10:13
+Reykjavik,64.1466,-21.9426,2026-11-20,sun,Upper Transit,13:13
+Reykjavik,64.1466,-21.9426,2026-11-20,sun,Set,16:13
+Reykjavik,64.1466,-21.9426,2026-11-20,sun,End Civil Twilight,17:16
+Reykjavik,64.1466,-21.9426,2026-11-20,moon,Set,03:38
+Reykjavik,64.1466,-21.9426,2026-11-20,moon,Rise,15:02
+Reykjavik,64.1466,-21.9426,2026-11-20,moon,Upper Transit,21:55
+Reykjavik,64.1466,-21.9426,2026-11-20,moon,fracillum,79
+Reykjavik,64.1466,-21.9426,2026-12-21,sun,Begin Civil Twilight,10:03
+Reykjavik,64.1466,-21.9426,2026-12-21,sun,Rise,11:22
+Reykjavik,64.1466,-21.9426,2026-12-21,sun,Upper Transit,13:26
+Reykjavik,64.1466,-21.9426,2026-12-21,sun,Set,15:29
+Reykjavik,64.1466,-21.9426,2026-12-21,sun,End Civil Twilight,16:49
+Reykjavik,64.1466,-21.9426,2026-12-21,moon,Set,08:42
+Reykjavik,64.1466,-21.9426,2026-12-21,moon,Rise,12:32
+Reykjavik,64.1466,-21.9426,2026-12-21,moon,Upper Transit,23:14
+Reykjavik,64.1466,-21.9426,2026-12-21,moon,fracillum,90
+London,51.5074,-0.1278,2026-01-15,sun,Begin Civil Twilight,07:21
+London,51.5074,-0.1278,2026-01-15,sun,Rise,07:59
+London,51.5074,-0.1278,2026-01-15,sun,Upper Transit,12:10
+London,51.5074,-0.1278,2026-01-15,sun,Set,16:21
+London,51.5074,-0.1278,2026-01-15,sun,End Civil Twilight,16:59
+London,51.5074,-0.1278,2026-01-15,moon,Rise,06:00
+London,51.5074,-0.1278,2026-01-15,moon,Upper Transit,09:21
+London,51.5074,-0.1278,2026-01-15,moon,Set,12:40
+London,51.5074,-0.1278,2026-01-15,moon,fracillum,10
+London,51.5074,-0.1278,2026-02-15,sun,Begin Civil Twilight,06:40
+London,51.5074,-0.1278,2026-02-15,sun,Rise,07:14
+London,51.5074,-0.1278,2026-02-15,sun,Upper Transit,12:15
+London,51.5074,-0.1278,2026-02-15,sun,Set,17:15
+London,51.5074,-0.1278,2026-02-15,sun,End Civil Twilight,17:50
+London,51.5074,-0.1278,2026-02-15,moon,Rise,06:44
+London,51.5074,-0.1278,2026-02-15,moon,Upper Transit,10:40
+London,51.5074,-0.1278,2026-02-15,moon,Set,14:45
+London,51.5074,-0.1278,2026-02-15,moon,fracillum,4
+London,51.5074,-0.1278,2026-03-20,sun,Begin Civil Twilight,05:30
+London,51.5074,-0.1278,2026-03-20,sun,Rise,06:03
+London,51.5074,-0.1278,2026-03-20,sun,Upper Transit,12:08
+London,51.5074,-0.1278,2026-03-20,sun,Set,18:13
+London,51.5074,-0.1278,2026-03-20,sun,End Civil Twilight,18:47
+London,51.5074,-0.1278,2026-03-20,moon,Rise,06:17
+London,51.5074,-0.1278,2026-03-20,moon,Upper Transit,13:15
+London,51.5074,-0.1278,2026-03-20,moon,Set,20:35
+London,51.5074,-0.1278,2026-03-20,moon,fracillum,3
+London,51.5074,-0.1278,2026-04-15,sun,Begin Civil Twilight,04:30
+London,51.5074,-0.1278,2026-04-15,sun,Rise,05:05
+London,51.5074,-0.1278,2026-04-15,sun,Upper Transit,12:01
+London,51.5074,-0.1278,2026-04-15,sun,Set,18:57
+London,51.5074,-0.1278,2026-04-15,sun,End Civil Twilight,19:33
+London,51.5074,-0.1278,2026-04-15,moon,Rise,04:10
+London,51.5074,-0.1278,2026-04-15,moon,Upper Transit,10:15
+London,51.5074,-0.1278,2026-04-15,moon,Set,16:39
+London,51.5074,-0.1278,2026-04-15,moon,fracillum,5
+London,51.5074,-0.1278,2026-05-15,sun,Begin Civil Twilight,03:27
+London,51.5074,-0.1278,2026-05-15,sun,Rise,04:09
+London,51.5074,-0.1278,2026-05-15,sun,Upper Transit,11:57
+London,51.5074,-0.1278,2026-05-15,sun,Set,19:46
+London,51.5074,-0.1278,2026-05-15,sun,End Civil Twilight,20:28
+London,51.5074,-0.1278,2026-05-15,moon,Rise,02:56
+London,51.5074,-0.1278,2026-05-15,moon,Upper Transit,10:32
+London,51.5074,-0.1278,2026-05-15,moon,Set,18:32
+London,51.5074,-0.1278,2026-05-15,moon,fracillum,3
+London,51.5074,-0.1278,2026-06-21,sun,Begin Civil Twilight,02:55
+London,51.5074,-0.1278,2026-06-21,sun,Rise,03:43
+London,51.5074,-0.1278,2026-06-21,sun,Upper Transit,12:02
+London,51.5074,-0.1278,2026-06-21,sun,Set,20:22
+London,51.5074,-0.1278,2026-06-21,sun,End Civil Twilight,21:09
+London,51.5074,-0.1278,2026-06-21,moon,Rise,11:41
+London,51.5074,-0.1278,2026-06-21,moon,Upper Transit,17:51
+London,51.5074,-0.1278,2026-06-21,moon,Set,23:46
+London,51.5074,-0.1278,2026-06-21,moon,fracillum,46
+London,51.5074,-0.1278,2026-07-15,sun,Begin Civil Twilight,03:16
+London,51.5074,-0.1278,2026-07-15,sun,Rise,04:01
+London,51.5074,-0.1278,2026-07-15,sun,Upper Transit,12:07
+London,51.5074,-0.1278,2026-07-15,sun,Set,20:11
+London,51.5074,-0.1278,2026-07-15,sun,End Civil Twilight,20:56
+London,51.5074,-0.1278,2026-07-15,moon,Rise,04:58
+London,51.5074,-0.1278,2026-07-15,moon,Upper Transit,13:15
+London,51.5074,-0.1278,2026-07-15,moon,Set,21:08
+London,51.5074,-0.1278,2026-07-15,moon,fracillum,2
+London,51.5074,-0.1278,2026-08-15,sun,Begin Civil Twilight,04:08
+London,51.5074,-0.1278,2026-08-15,sun,Rise,04:46
+London,51.5074,-0.1278,2026-08-15,sun,Upper Transit,12:05
+London,51.5074,-0.1278,2026-08-15,sun,Set,19:23
+London,51.5074,-0.1278,2026-08-15,sun,End Civil Twilight,20:00
+London,51.5074,-0.1278,2026-08-15,moon,Rise,08:14
+London,51.5074,-0.1278,2026-08-15,moon,Upper Transit,14:20
+London,51.5074,-0.1278,2026-08-15,moon,Set,20:10
+London,51.5074,-0.1278,2026-08-15,moon,fracillum,10
+London,51.5074,-0.1278,2026-09-22,sun,Begin Civil Twilight,05:13
+London,51.5074,-0.1278,2026-09-22,sun,Rise,05:47
+London,51.5074,-0.1278,2026-09-22,sun,Upper Transit,11:53
+London,51.5074,-0.1278,2026-09-22,sun,Set,17:59
+London,51.5074,-0.1278,2026-09-22,sun,End Civil Twilight,18:32
+London,51.5074,-0.1278,2026-09-22,moon,Set,00:23
+London,51.5074,-0.1278,2026-09-22,moon,Rise,16:35
+London,51.5074,-0.1278,2026-09-22,moon,Upper Transit,21:02
+London,51.5074,-0.1278,2026-09-22,moon,fracillum,82
+London,51.5074,-0.1278,2026-10-15,sun,Begin Civil Twilight,05:51
+London,51.5074,-0.1278,2026-10-15,sun,Rise,06:24
+London,51.5074,-0.1278,2026-10-15,sun,Upper Transit,11:46
+London,51.5074,-0.1278,2026-10-15,sun,Set,17:07
+London,51.5074,-0.1278,2026-10-15,sun,End Civil Twilight,17:41
+London,51.5074,-0.1278,2026-10-15,moon,Rise,12:15
+London,51.5074,-0.1278,2026-10-15,moon,Upper Transit,15:36
+London,51.5074,-0.1278,2026-10-15,moon,Set,18:56
+London,51.5074,-0.1278,2026-10-15,moon,fracillum,22
+London,51.5074,-0.1278,2026-11-20,sun,Begin Civil Twilight,06:49
+London,51.5074,-0.1278,2026-11-20,sun,Rise,07:27
+London,51.5074,-0.1278,2026-11-20,sun,Upper Transit,11:46
+London,51.5074,-0.1278,2026-11-20,sun,Set,16:05
+London,51.5074,-0.1278,2026-11-20,sun,End Civil Twilight,16:43
+London,51.5074,-0.1278,2026-11-20,moon,Set,01:59
+London,51.5074,-0.1278,2026-11-20,moon,Rise,13:50
+London,51.5074,-0.1278,2026-11-20,moon,Upper Transit,20:25
+London,51.5074,-0.1278,2026-11-20,moon,fracillum,79
+London,51.5074,-0.1278,2026-12-21,sun,Begin Civil Twilight,07:23
+London,51.5074,-0.1278,2026-12-21,sun,Rise,08:04
+London,51.5074,-0.1278,2026-12-21,sun,Upper Transit,11:59
+London,51.5074,-0.1278,2026-12-21,sun,Set,15:53
+London,51.5074,-0.1278,2026-12-21,sun,End Civil Twilight,16:34
+London,51.5074,-0.1278,2026-12-21,moon,Set,05:07
+London,51.5074,-0.1278,2026-12-21,moon,Rise,13:09
+London,51.5074,-0.1278,2026-12-21,moon,Upper Transit,21:43
+London,51.5074,-0.1278,2026-12-21,moon,fracillum,90
+Buffalo,42.8864,-78.8784,2026-01-15,sun,Begin Civil Twilight,12:12
+Buffalo,42.8864,-78.8784,2026-01-15,sun,Rise,12:44
+Buffalo,42.8864,-78.8784,2026-01-15,sun,Upper Transit,17:25
+Buffalo,42.8864,-78.8784,2026-01-15,sun,Set,22:07
+Buffalo,42.8864,-78.8784,2026-01-15,sun,End Civil Twilight,22:38
+Buffalo,42.8864,-78.8784,2026-01-15,moon,Rise,10:37
+Buffalo,42.8864,-78.8784,2026-01-15,moon,Upper Transit,14:48
+Buffalo,42.8864,-78.8784,2026-01-15,moon,Set,18:56
+Buffalo,42.8864,-78.8784,2026-01-15,moon,fracillum,10
+Buffalo,42.8864,-78.8784,2026-02-15,sun,Begin Civil Twilight,11:44
+Buffalo,42.8864,-78.8784,2026-02-15,sun,Rise,12:13
+Buffalo,42.8864,-78.8784,2026-02-15,sun,Upper Transit,17:30
+Buffalo,42.8864,-78.8784,2026-02-15,sun,Set,22:47
+Buffalo,42.8864,-78.8784,2026-02-15,sun,End Civil Twilight,23:16
+Buffalo,42.8864,-78.8784,2026-02-15,moon,Rise,11:28
+Buffalo,42.8864,-78.8784,2026-02-15,moon,Upper Transit,16:06
+Buffalo,42.8864,-78.8784,2026-02-15,moon,Set,20:51
+Buffalo,42.8864,-78.8784,2026-02-15,moon,fracillum,4
+Buffalo,42.8864,-78.8784,2026-03-20,sun,Begin Civil Twilight,10:50
+Buffalo,42.8864,-78.8784,2026-03-20,sun,Rise,11:19
+Buffalo,42.8864,-78.8784,2026-03-20,sun,Upper Transit,17:23
+Buffalo,42.8864,-78.8784,2026-03-20,sun,Set,23:28
+Buffalo,42.8864,-78.8784,2026-03-20,sun,End Civil Twilight,23:56
+Buffalo,42.8864,-78.8784,2026-03-20,moon,Set,00:32
+Buffalo,42.8864,-78.8784,2026-03-20,moon,Rise,11:49
+Buffalo,42.8864,-78.8784,2026-03-20,moon,Upper Transit,18:41
+Buffalo,42.8864,-78.8784,2026-03-20,moon,fracillum,3
+Buffalo,42.8864,-78.8784,2026-04-15,sun,End Civil Twilight,00:26
+Buffalo,42.8864,-78.8784,2026-04-15,sun,Begin Civil Twilight,10:04
+Buffalo,42.8864,-78.8784,2026-04-15,sun,Rise,10:34
+Buffalo,42.8864,-78.8784,2026-04-15,sun,Upper Transit,17:15
+Buffalo,42.8864,-78.8784,2026-04-15,sun,Set,23:58
+Buffalo,42.8864,-78.8784,2026-04-15,moon,Rise,09:28
+Buffalo,42.8864,-78.8784,2026-04-15,moon,Upper Transit,15:41
+Buffalo,42.8864,-78.8784,2026-04-15,moon,Set,22:07
+Buffalo,42.8864,-78.8784,2026-04-15,moon,fracillum,5
+Buffalo,42.8864,-78.8784,2026-05-15,sun,Set,00:31
+Buffalo,42.8864,-78.8784,2026-05-15,sun,End Civil Twilight,01:03
+Buffalo,42.8864,-78.8784,2026-05-15,sun,Begin Civil Twilight,09:20
+Buffalo,42.8864,-78.8784,2026-05-15,sun,Rise,09:53
+Buffalo,42.8864,-78.8784,2026-05-15,sun,Upper Transit,17:12
+Buffalo,42.8864,-78.8784,2026-05-15,moon,Rise,08:39
+Buffalo,42.8864,-78.8784,2026-05-15,moon,Upper Transit,16:00
+Buffalo,42.8864,-78.8784,2026-05-15,moon,Set,23:36
+Buffalo,42.8864,-78.8784,2026-05-15,moon,fracillum,3
+Buffalo,42.8864,-78.8784,2026-06-21,sun,Set,00:58
+Buffalo,42.8864,-78.8784,2026-06-21,sun,End Civil Twilight,01:33
+Buffalo,42.8864,-78.8784,2026-06-21,sun,Begin Civil Twilight,09:02
+Buffalo,42.8864,-78.8784,2026-06-21,sun,Rise,09:37
+Buffalo,42.8864,-78.8784,2026-06-21,sun,Upper Transit,17:17
+Buffalo,42.8864,-78.8784,2026-06-21,moon,Set,04:50
+Buffalo,42.8864,-78.8784,2026-06-21,moon,Rise,17:10
+Buffalo,42.8864,-78.8784,2026-06-21,moon,Upper Transit,23:15
+Buffalo,42.8864,-78.8784,2026-06-21,moon,fracillum,46
+Buffalo,42.8864,-78.8784,2026-07-15,sun,Set,00:53
+Buffalo,42.8864,-78.8784,2026-07-15,sun,End Civil Twilight,01:27
+Buffalo,42.8864,-78.8784,2026-07-15,sun,Begin Civil Twilight,09:16
+Buffalo,42.8864,-78.8784,2026-07-15,sun,Rise,09:51
+Buffalo,42.8864,-78.8784,2026-07-15,sun,Upper Transit,17:22
+Buffalo,42.8864,-78.8784,2026-07-15,moon,Set,01:30
+Buffalo,42.8864,-78.8784,2026-07-15,moon,Rise,11:06
+Buffalo,42.8864,-78.8784,2026-07-15,moon,Upper Transit,18:42
+Buffalo,42.8864,-78.8784,2026-07-15,moon,fracillum,2
+Buffalo,42.8864,-78.8784,2026-08-15,sun,Set,00:19
+Buffalo,42.8864,-78.8784,2026-08-15,sun,End Civil Twilight,00:50
+Buffalo,42.8864,-78.8784,2026-08-15,sun,Begin Civil Twilight,09:51
+Buffalo,42.8864,-78.8784,2026-08-15,sun,Rise,10:22
+Buffalo,42.8864,-78.8784,2026-08-15,sun,Upper Transit,17:20
+Buffalo,42.8864,-78.8784,2026-08-15,moon,Set,01:14
+Buffalo,42.8864,-78.8784,2026-08-15,moon,Rise,13:43
+Buffalo,42.8864,-78.8784,2026-08-15,moon,Upper Transit,19:45
+Buffalo,42.8864,-78.8784,2026-08-15,moon,fracillum,10
+Buffalo,42.8864,-78.8784,2026-09-22,sun,Begin Civil Twilight,10:35
+Buffalo,42.8864,-78.8784,2026-09-22,sun,Rise,11:03
+Buffalo,42.8864,-78.8784,2026-09-22,sun,Upper Transit,17:08
+Buffalo,42.8864,-78.8784,2026-09-22,sun,Set,23:13
+Buffalo,42.8864,-78.8784,2026-09-22,sun,End Civil Twilight,23:41
+Buffalo,42.8864,-78.8784,2026-09-22,moon,Upper Transit,01:40
+Buffalo,42.8864,-78.8784,2026-09-22,moon,Set,06:27
+Buffalo,42.8864,-78.8784,2026-09-22,moon,Rise,21:28
+Buffalo,42.8864,-78.8784,2026-09-22,moon,fracillum,82
+Buffalo,42.8864,-78.8784,2026-10-15,sun,Begin Civil Twilight,11:00
+Buffalo,42.8864,-78.8784,2026-10-15,sun,Rise,11:29
+Buffalo,42.8864,-78.8784,2026-10-15,sun,Upper Transit,17:01
+Buffalo,42.8864,-78.8784,2026-10-15,sun,Set,22:33
+Buffalo,42.8864,-78.8784,2026-10-15,sun,End Civil Twilight,23:01
+Buffalo,42.8864,-78.8784,2026-10-15,moon,Set,00:25
+Buffalo,42.8864,-78.8784,2026-10-15,moon,Rise,16:52
+Buffalo,42.8864,-78.8784,2026-10-15,moon,Upper Transit,21:02
+Buffalo,42.8864,-78.8784,2026-10-15,moon,fracillum,22
+Buffalo,42.8864,-78.8784,2026-11-20,sun,Begin Civil Twilight,11:43
+Buffalo,42.8864,-78.8784,2026-11-20,sun,Rise,12:14
+Buffalo,42.8864,-78.8784,2026-11-20,sun,Upper Transit,17:01
+Buffalo,42.8864,-78.8784,2026-11-20,sun,Set,21:48
+Buffalo,42.8864,-78.8784,2026-11-20,sun,End Civil Twilight,22:19
+Buffalo,42.8864,-78.8784,2026-11-20,moon,Upper Transit,01:05
+Buffalo,42.8864,-78.8784,2026-11-20,moon,Set,07:27
+Buffalo,42.8864,-78.8784,2026-11-20,moon,Rise,19:16
+Buffalo,42.8864,-78.8784,2026-11-20,moon,fracillum,79
+Buffalo,42.8864,-78.8784,2026-12-21,sun,Begin Civil Twilight,12:11
+Buffalo,42.8864,-78.8784,2026-12-21,sun,Rise,12:43
+Buffalo,42.8864,-78.8784,2026-12-21,sun,Upper Transit,17:14
+Buffalo,42.8864,-78.8784,2026-12-21,sun,Set,21:44
+Buffalo,42.8864,-78.8784,2026-12-21,sun,End Civil Twilight,22:17
+Buffalo,42.8864,-78.8784,2026-12-21,moon,Upper Transit,02:11
+Buffalo,42.8864,-78.8784,2026-12-21,moon,Set,10:03
+Buffalo,42.8864,-78.8784,2026-12-21,moon,Rise,19:12
+Buffalo,42.8864,-78.8784,2026-12-21,moon,fracillum,90
+Singapore,1.3521,103.8198,2026-01-15,sun,Upper Transit,05:14
+Singapore,1.3521,103.8198,2026-01-15,sun,Set,11:16
+Singapore,1.3521,103.8198,2026-01-15,sun,End Civil Twilight,11:38
+Singapore,1.3521,103.8198,2026-01-15,sun,Begin Civil Twilight,22:51
+Singapore,1.3521,103.8198,2026-01-15,sun,Rise,23:13
+Singapore,1.3521,103.8198,2026-01-15,moon,Upper Transit,02:11
+Singapore,1.3521,103.8198,2026-01-15,moon,Set,08:20
+Singapore,1.3521,103.8198,2026-01-15,moon,Rise,20:53
+Singapore,1.3521,103.8198,2026-01-15,moon,fracillum,10
+Singapore,1.3521,103.8198,2026-02-15,sun,Upper Transit,05:19
+Singapore,1.3521,103.8198,2026-02-15,sun,Set,11:21
+Singapore,1.3521,103.8198,2026-02-15,sun,End Civil Twilight,11:42
+Singapore,1.3521,103.8198,2026-02-15,sun,Begin Civil Twilight,22:55
+Singapore,1.3521,103.8198,2026-02-15,sun,Rise,23:17
+Singapore,1.3521,103.8198,2026-02-15,moon,Upper Transit,03:30
+Singapore,1.3521,103.8198,2026-02-15,moon,Set,09:39
+Singapore,1.3521,103.8198,2026-02-15,moon,Rise,22:10
+Singapore,1.3521,103.8198,2026-02-15,moon,fracillum,4
+Singapore,1.3521,103.8198,2026-03-20,sun,Upper Transit,05:12
+Singapore,1.3521,103.8198,2026-03-20,sun,Set,11:15
+Singapore,1.3521,103.8198,2026-03-20,sun,End Civil Twilight,11:36
+Singapore,1.3521,103.8198,2026-03-20,sun,Begin Civil Twilight,22:48
+Singapore,1.3521,103.8198,2026-03-20,sun,Rise,23:09
+Singapore,1.3521,103.8198,2026-03-20,moon,Upper Transit,06:05
+Singapore,1.3521,103.8198,2026-03-20,moon,Set,12:18
+Singapore,1.3521,103.8198,2026-03-20,moon,fracillum,3
+Singapore,1.3521,103.8198,2026-04-15,sun,Upper Transit,05:05
+Singapore,1.3521,103.8198,2026-04-15,sun,Set,11:09
+Singapore,1.3521,103.8198,2026-04-15,sun,End Civil Twilight,11:30
+Singapore,1.3521,103.8198,2026-04-15,sun,Begin Civil Twilight,22:39
+Singapore,1.3521,103.8198,2026-04-15,sun,Rise,23:00
+Singapore,1.3521,103.8198,2026-04-15,moon,Upper Transit,03:06
+Singapore,1.3521,103.8198,2026-04-15,moon,Set,09:17
+Singapore,1.3521,103.8198,2026-04-15,moon,Rise,21:42
+Singapore,1.3521,103.8198,2026-04-15,moon,fracillum,5
+Singapore,1.3521,103.8198,2026-05-15,sun,Upper Transit,05:01
+Singapore,1.3521,103.8198,2026-05-15,sun,Set,11:06
+Singapore,1.3521,103.8198,2026-05-15,sun,End Civil Twilight,11:28
+Singapore,1.3521,103.8198,2026-05-15,sun,Begin Civil Twilight,22:34
+Singapore,1.3521,103.8198,2026-05-15,sun,Rise,22:56
+Singapore,1.3521,103.8198,2026-05-15,moon,Upper Transit,03:21
+Singapore,1.3521,103.8198,2026-05-15,moon,Set,09:36
+Singapore,1.3521,103.8198,2026-05-15,moon,Rise,22:02
+Singapore,1.3521,103.8198,2026-05-15,moon,fracillum,3
+Singapore,1.3521,103.8198,2026-06-21,sun,Upper Transit,05:06
+Singapore,1.3521,103.8198,2026-06-21,sun,Set,11:12
+Singapore,1.3521,103.8198,2026-06-21,sun,End Civil Twilight,11:35
+Singapore,1.3521,103.8198,2026-06-21,sun,Begin Civil Twilight,22:38
+Singapore,1.3521,103.8198,2026-06-21,sun,Rise,23:01
+Singapore,1.3521,103.8198,2026-06-21,moon,Rise,04:32
+Singapore,1.3521,103.8198,2026-06-21,moon,Upper Transit,10:43
+Singapore,1.3521,103.8198,2026-06-21,moon,Set,16:53
+Singapore,1.3521,103.8198,2026-06-21,moon,fracillum,46
+Singapore,1.3521,103.8198,2026-07-15,sun,Upper Transit,05:11
+Singapore,1.3521,103.8198,2026-07-15,sun,Set,11:16
+Singapore,1.3521,103.8198,2026-07-15,sun,End Civil Twilight,11:39
+Singapore,1.3521,103.8198,2026-07-15,sun,Begin Civil Twilight,22:43
+Singapore,1.3521,103.8198,2026-07-15,sun,Rise,23:05
+Singapore,1.3521,103.8198,2026-07-15,moon,Upper Transit,06:02
+Singapore,1.3521,103.8198,2026-07-15,moon,Set,12:18
+Singapore,1.3521,103.8198,2026-07-15,moon,fracillum,2
+Singapore,1.3521,103.8198,2026-08-15,sun,Upper Transit,05:09
+Singapore,1.3521,103.8198,2026-08-15,sun,Set,11:14
+Singapore,1.3521,103.8198,2026-08-15,sun,End Civil Twilight,11:35
+Singapore,1.3521,103.8198,2026-08-15,sun,Begin Civil Twilight,22:43
+Singapore,1.3521,103.8198,2026-08-15,sun,Rise,23:04
+Singapore,1.3521,103.8198,2026-08-15,moon,Rise,01:01
+Singapore,1.3521,103.8198,2026-08-15,moon,Upper Transit,07:11
+Singapore,1.3521,103.8198,2026-08-15,moon,Set,13:22
+Singapore,1.3521,103.8198,2026-08-15,moon,fracillum,10
+Singapore,1.3521,103.8198,2026-09-22,sun,Upper Transit,04:58
+Singapore,1.3521,103.8198,2026-09-22,sun,Set,11:01
+Singapore,1.3521,103.8198,2026-09-22,sun,End Civil Twilight,11:21
+Singapore,1.3521,103.8198,2026-09-22,sun,Begin Civil Twilight,22:33
+Singapore,1.3521,103.8198,2026-09-22,sun,Rise,22:54
+Singapore,1.3521,103.8198,2026-09-22,moon,Rise,07:44
+Singapore,1.3521,103.8198,2026-09-22,moon,Upper Transit,13:53
+Singapore,1.3521,103.8198,2026-09-22,moon,Set,20:02
+Singapore,1.3521,103.8198,2026-09-22,moon,fracillum,82
+Singapore,1.3521,103.8198,2026-10-15,sun,Upper Transit,04:51
+Singapore,1.3521,103.8198,2026-10-15,sun,Set,10:53
+Singapore,1.3521,103.8198,2026-10-15,sun,End Civil Twilight,11:14
+Singapore,1.3521,103.8198,2026-10-15,sun,Begin Civil Twilight,22:27
+Singapore,1.3521,103.8198,2026-10-15,sun,Rise,22:48
+Singapore,1.3521,103.8198,2026-10-15,moon,Rise,02:16
+Singapore,1.3521,103.8198,2026-10-15,moon,Upper Transit,08:25
+Singapore,1.3521,103.8198,2026-10-15,moon,Set,14:35
+Singapore,1.3521,103.8198,2026-10-15,moon,fracillum,22
+Singapore,1.3521,103.8198,2026-11-20,sun,Upper Transit,04:50
+Singapore,1.3521,103.8198,2026-11-20,sun,Set,10:52
+Singapore,1.3521,103.8198,2026-11-20,sun,End Civil Twilight,11:14
+Singapore,1.3521,103.8198,2026-11-20,sun,Begin Civil Twilight,22:27
+Singapore,1.3521,103.8198,2026-11-20,sun,Rise,22:49
+Singapore,1.3521,103.8198,2026-11-20,moon,Rise,07:05
+Singapore,1.3521,103.8198,2026-11-20,moon,Upper Transit,13:16
+Singapore,1.3521,103.8198,2026-11-20,moon,Set,19:28
+Singapore,1.3521,103.8198,2026-11-20,moon,fracillum,79
+Singapore,1.3521,103.8198,2026-12-21,sun,Upper Transit,05:03
+Singapore,1.3521,103.8198,2026-12-21,sun,Set,11:04
+Singapore,1.3521,103.8198,2026-12-21,sun,End Civil Twilight,11:27
+Singapore,1.3521,103.8198,2026-12-21,sun,Begin Civil Twilight,22:39
+Singapore,1.3521,103.8198,2026-12-21,sun,Rise,23:02
+Singapore,1.3521,103.8198,2026-12-21,moon,Rise,08:13
+Singapore,1.3521,103.8198,2026-12-21,moon,Upper Transit,14:30
+Singapore,1.3521,103.8198,2026-12-21,moon,Set,20:47
+Singapore,1.3521,103.8198,2026-12-21,moon,fracillum,90
+Sydney,-33.8688,151.2093,2026-01-15,sun,Upper Transit,02:04
+Sydney,-33.8688,151.2093,2026-01-15,sun,Set,09:09
+Sydney,-33.8688,151.2093,2026-01-15,sun,End Civil Twilight,09:37
+Sydney,-33.8688,151.2093,2026-01-15,sun,Begin Civil Twilight,18:32
+Sydney,-33.8688,151.2093,2026-01-15,sun,Rise,19:00
+Sydney,-33.8688,151.2093,2026-01-15,moon,Set,06:32
+Sydney,-33.8688,151.2093,2026-01-15,moon,Rise,16:07
+Sydney,-33.8688,151.2093,2026-01-15,moon,Upper Transit,23:46
+Sydney,-33.8688,151.2093,2026-01-15,moon,fracillum,10
+Sydney,-33.8688,151.2093,2026-02-15,sun,Upper Transit,02:09
+Sydney,-33.8688,151.2093,2026-02-15,sun,Set,08:48
+Sydney,-33.8688,151.2093,2026-02-15,sun,End Civil Twilight,09:14
+Sydney,-33.8688,151.2093,2026-02-15,sun,Begin Civil Twilight,19:05
+Sydney,-33.8688,151.2093,2026-02-15,sun,Rise,19:31
+Sydney,-33.8688,151.2093,2026-02-15,moon,Upper Transit,00:14
+Sydney,-33.8688,151.2093,2026-02-15,moon,Set,07:35
+Sydney,-33.8688,151.2093,2026-02-15,moon,Rise,17:48
+Sydney,-33.8688,151.2093,2026-02-15,moon,fracillum,4
+Sydney,-33.8688,151.2093,2026-03-20,sun,Upper Transit,02:03
+Sydney,-33.8688,151.2093,2026-03-20,sun,Set,08:07
+Sydney,-33.8688,151.2093,2026-03-20,sun,End Civil Twilight,08:32
+Sydney,-33.8688,151.2093,2026-03-20,sun,Begin Civil Twilight,19:34
+Sydney,-33.8688,151.2093,2026-03-20,sun,Rise,19:59
+Sydney,-33.8688,151.2093,2026-03-20,moon,Upper Transit,02:49
+Sydney,-33.8688,151.2093,2026-03-20,moon,Set,08:34
+Sydney,-33.8688,151.2093,2026-03-20,moon,Rise,22:05
+Sydney,-33.8688,151.2093,2026-03-20,moon,fracillum,3
+Sydney,-33.8688,151.2093,2026-04-15,sun,Upper Transit,01:55
+Sydney,-33.8688,151.2093,2026-04-15,sun,Set,07:33
+Sydney,-33.8688,151.2093,2026-04-15,sun,End Civil Twilight,07:58
+Sydney,-33.8688,151.2093,2026-04-15,sun,Begin Civil Twilight,19:53
+Sydney,-33.8688,151.2093,2026-04-15,sun,Rise,20:18
+Sydney,-33.8688,151.2093,2026-04-15,moon,Set,06:02
+Sydney,-33.8688,151.2093,2026-04-15,moon,Rise,18:35
+Sydney,-33.8688,151.2093,2026-04-15,moon,fracillum,5
+Sydney,-33.8688,151.2093,2026-05-15,sun,Upper Transit,01:51
+Sydney,-33.8688,151.2093,2026-05-15,sun,Set,07:03
+Sydney,-33.8688,151.2093,2026-05-15,sun,End Civil Twilight,07:29
+Sydney,-33.8688,151.2093,2026-05-15,sun,Begin Civil Twilight,20:14
+Sydney,-33.8688,151.2093,2026-05-15,sun,Rise,20:41
+Sydney,-33.8688,151.2093,2026-05-15,moon,Upper Transit,00:04
+Sydney,-33.8688,151.2093,2026-05-15,moon,Set,05:31
+Sydney,-33.8688,151.2093,2026-05-15,moon,Rise,19:43
+Sydney,-33.8688,151.2093,2026-05-15,moon,fracillum,3
+Sydney,-33.8688,151.2093,2026-06-21,sun,Upper Transit,01:57
+Sydney,-33.8688,151.2093,2026-06-21,sun,Set,06:54
+Sydney,-33.8688,151.2093,2026-06-21,sun,End Civil Twilight,07:22
+Sydney,-33.8688,151.2093,2026-06-21,sun,Begin Civil Twilight,20:32
+Sydney,-33.8688,151.2093,2026-06-21,sun,Rise,21:00
+Sydney,-33.8688,151.2093,2026-06-21,moon,Rise,01:25
+Sydney,-33.8688,151.2093,2026-06-21,moon,Upper Transit,07:28
+Sydney,-33.8688,151.2093,2026-06-21,moon,Set,13:39
+Sydney,-33.8688,151.2093,2026-06-21,moon,fracillum,46
+Sydney,-33.8688,151.2093,2026-07-15,sun,Upper Transit,02:01
+Sydney,-33.8688,151.2093,2026-07-15,sun,Set,07:04
+Sydney,-33.8688,151.2093,2026-07-15,sun,End Civil Twilight,07:31
+Sydney,-33.8688,151.2093,2026-07-15,sun,Begin Civil Twilight,20:31
+Sydney,-33.8688,151.2093,2026-07-15,sun,Rise,20:58
+Sydney,-33.8688,151.2093,2026-07-15,moon,Upper Transit,02:45
+Sydney,-33.8688,151.2093,2026-07-15,moon,Set,07:57
+Sydney,-33.8688,151.2093,2026-07-15,moon,Rise,22:21
+Sydney,-33.8688,151.2093,2026-07-15,moon,fracillum,2
+Sydney,-33.8688,151.2093,2026-08-15,sun,Upper Transit,02:00
+Sydney,-33.8688,151.2093,2026-08-15,sun,Set,07:25
+Sydney,-33.8688,151.2093,2026-08-15,sun,End Civil Twilight,07:51
+Sydney,-33.8688,151.2093,2026-08-15,sun,Begin Civil Twilight,20:08
+Sydney,-33.8688,151.2093,2026-08-15,sun,Rise,20:34
+Sydney,-33.8688,151.2093,2026-08-15,moon,Upper Transit,03:56
+Sydney,-33.8688,151.2093,2026-08-15,moon,Set,10:10
+Sydney,-33.8688,151.2093,2026-08-15,moon,Rise,22:18
+Sydney,-33.8688,151.2093,2026-08-15,moon,fracillum,10
+Sydney,-33.8688,151.2093,2026-09-22,sun,Upper Transit,01:48
+Sydney,-33.8688,151.2093,2026-09-22,sun,Set,07:51
+Sydney,-33.8688,151.2093,2026-09-22,sun,End Civil Twilight,08:16
+Sydney,-33.8688,151.2093,2026-09-22,sun,Begin Civil Twilight,19:19
+Sydney,-33.8688,151.2093,2026-09-22,sun,Rise,19:44
+Sydney,-33.8688,151.2093,2026-09-22,moon,Rise,03:24
+Sydney,-33.8688,151.2093,2026-09-22,moon,Upper Transit,10:37
+Sydney,-33.8688,151.2093,2026-09-22,moon,Set,17:42
+Sydney,-33.8688,151.2093,2026-09-22,moon,fracillum,82
+Sydney,-33.8688,151.2093,2026-10-15,sun,Upper Transit,01:41
+Sydney,-33.8688,151.2093,2026-10-15,sun,Set,08:08
+Sydney,-33.8688,151.2093,2026-10-15,sun,End Civil Twilight,08:34
+Sydney,-33.8688,151.2093,2026-10-15,sun,Begin Civil Twilight,18:48
+Sydney,-33.8688,151.2093,2026-10-15,sun,Rise,19:13
+Sydney,-33.8688,151.2093,2026-10-15,moon,Upper Transit,05:09
+Sydney,-33.8688,151.2093,2026-10-15,moon,Set,12:47
+Sydney,-33.8688,151.2093,2026-10-15,moon,Rise,22:22
+Sydney,-33.8688,151.2093,2026-10-15,moon,fracillum,22
+Sydney,-33.8688,151.2093,2026-11-20,sun,Upper Transit,01:41
+Sydney,-33.8688,151.2093,2026-11-20,sun,Set,08:41
+Sydney,-33.8688,151.2093,2026-11-20,sun,End Civil Twilight,09:09
+Sydney,-33.8688,151.2093,2026-11-20,sun,Begin Civil Twilight,18:13
+Sydney,-33.8688,151.2093,2026-11-20,sun,Rise,18:40
+Sydney,-33.8688,151.2093,2026-11-20,moon,Rise,03:56
+Sydney,-33.8688,151.2093,2026-11-20,moon,Upper Transit,10:01
+Sydney,-33.8688,151.2093,2026-11-20,moon,Set,15:57
+Sydney,-33.8688,151.2093,2026-11-20,moon,fracillum,79
+Sydney,-33.8688,151.2093,2026-12-21,sun,Upper Transit,01:53
+Sydney,-33.8688,151.2093,2026-12-21,sun,Set,09:05
+Sydney,-33.8688,151.2093,2026-12-21,sun,End Civil Twilight,09:35
+Sydney,-33.8688,151.2093,2026-12-21,sun,Begin Civil Twilight,18:12
+Sydney,-33.8688,151.2093,2026-12-21,sun,Rise,18:41
+Sydney,-33.8688,151.2093,2026-12-21,moon,Rise,06:06
+Sydney,-33.8688,151.2093,2026-12-21,moon,Upper Transit,11:12
+Sydney,-33.8688,151.2093,2026-12-21,moon,Set,16:13
+Sydney,-33.8688,151.2093,2026-12-21,moon,fracillum,90
+Rio,-22.9068,-43.1729,2026-01-15,sun,Begin Civil Twilight,07:56
+Rio,-22.9068,-43.1729,2026-01-15,sun,Rise,08:21
+Rio,-22.9068,-43.1729,2026-01-15,sun,Upper Transit,15:02
+Rio,-22.9068,-43.1729,2026-01-15,sun,Set,21:44
+Rio,-22.9068,-43.1729,2026-01-15,sun,End Civil Twilight,22:08
+Rio,-22.9068,-43.1729,2026-01-15,moon,Rise,05:14
+Rio,-22.9068,-43.1729,2026-01-15,moon,Upper Transit,12:20
+Rio,-22.9068,-43.1729,2026-01-15,moon,Set,19:26
+Rio,-22.9068,-43.1729,2026-01-15,moon,fracillum,10
+Rio,-22.9068,-43.1729,2026-02-15,sun,Begin Civil Twilight,08:18
+Rio,-22.9068,-43.1729,2026-02-15,sun,Rise,08:41
+Rio,-22.9068,-43.1729,2026-02-15,sun,Upper Transit,15:07
+Rio,-22.9068,-43.1729,2026-02-15,sun,Set,21:32
+Rio,-22.9068,-43.1729,2026-02-15,sun,End Civil Twilight,21:55
+Rio,-22.9068,-43.1729,2026-02-15,moon,Rise,06:43
+Rio,-22.9068,-43.1729,2026-02-15,moon,Upper Transit,13:38
+Rio,-22.9068,-43.1729,2026-02-15,moon,Set,20:29
+Rio,-22.9068,-43.1729,2026-02-15,moon,fracillum,4
+Rio,-22.9068,-43.1729,2026-03-20,sun,Begin Civil Twilight,08:34
+Rio,-22.9068,-43.1729,2026-03-20,sun,Rise,08:56
+Rio,-22.9068,-43.1729,2026-03-20,sun,Upper Transit,15:00
+Rio,-22.9068,-43.1729,2026-03-20,sun,Set,21:03
+Rio,-22.9068,-43.1729,2026-03-20,sun,End Civil Twilight,21:26
+Rio,-22.9068,-43.1729,2026-03-20,moon,Rise,10:19
+Rio,-22.9068,-43.1729,2026-03-20,moon,Upper Transit,16:14
+Rio,-22.9068,-43.1729,2026-03-20,moon,Set,22:02
+Rio,-22.9068,-43.1729,2026-03-20,moon,fracillum,3
+Rio,-22.9068,-43.1729,2026-04-15,sun,Begin Civil Twilight,08:43
+Rio,-22.9068,-43.1729,2026-04-15,sun,Rise,09:06
+Rio,-22.9068,-43.1729,2026-04-15,sun,Upper Transit,14:53
+Rio,-22.9068,-43.1729,2026-04-15,sun,Set,20:39
+Rio,-22.9068,-43.1729,2026-04-15,sun,End Civil Twilight,21:02
+Rio,-22.9068,-43.1729,2026-04-15,moon,Rise,07:02
+Rio,-22.9068,-43.1729,2026-04-15,moon,Upper Transit,13:13
+Rio,-22.9068,-43.1729,2026-04-15,moon,Set,19:19
+Rio,-22.9068,-43.1729,2026-04-15,moon,fracillum,5
+Rio,-22.9068,-43.1729,2026-05-15,sun,Begin Civil Twilight,08:55
+Rio,-22.9068,-43.1729,2026-05-15,sun,Rise,09:18
+Rio,-22.9068,-43.1729,2026-05-15,sun,Upper Transit,14:49
+Rio,-22.9068,-43.1729,2026-05-15,sun,Set,20:19
+Rio,-22.9068,-43.1729,2026-05-15,sun,End Civil Twilight,20:43
+Rio,-22.9068,-43.1729,2026-05-15,moon,Rise,07:48
+Rio,-22.9068,-43.1729,2026-05-15,moon,Upper Transit,13:31
+Rio,-22.9068,-43.1729,2026-05-15,moon,Set,19:09
+Rio,-22.9068,-43.1729,2026-05-15,moon,fracillum,3
+Rio,-22.9068,-43.1729,2026-06-21,sun,Begin Civil Twilight,09:08
+Rio,-22.9068,-43.1729,2026-06-21,sun,Rise,09:33
+Rio,-22.9068,-43.1729,2026-06-21,sun,Upper Transit,14:55
+Rio,-22.9068,-43.1729,2026-06-21,sun,Set,20:16
+Rio,-22.9068,-43.1729,2026-06-21,sun,End Civil Twilight,20:41
+Rio,-22.9068,-43.1729,2026-06-21,moon,Set,02:11
+Rio,-22.9068,-43.1729,2026-06-21,moon,Rise,14:37
+Rio,-22.9068,-43.1729,2026-06-21,moon,Upper Transit,20:48
+Rio,-22.9068,-43.1729,2026-06-21,moon,fracillum,46
+Rio,-22.9068,-43.1729,2026-07-15,sun,Begin Civil Twilight,09:09
+Rio,-22.9068,-43.1729,2026-07-15,sun,Rise,09:33
+Rio,-22.9068,-43.1729,2026-07-15,sun,Upper Transit,14:59
+Rio,-22.9068,-43.1729,2026-07-15,sun,Set,20:24
+Rio,-22.9068,-43.1729,2026-07-15,sun,End Civil Twilight,20:49
+Rio,-22.9068,-43.1729,2026-07-15,moon,Rise,10:38
+Rio,-22.9068,-43.1729,2026-07-15,moon,Upper Transit,16:14
+Rio,-22.9068,-43.1729,2026-07-15,moon,Set,21:54
+Rio,-22.9068,-43.1729,2026-07-15,moon,fracillum,2
+Rio,-22.9068,-43.1729,2026-08-15,sun,Begin Civil Twilight,08:55
+Rio,-22.9068,-43.1729,2026-08-15,sun,Rise,09:18
+Rio,-22.9068,-43.1729,2026-08-15,sun,Upper Transit,14:57
+Rio,-22.9068,-43.1729,2026-08-15,sun,Set,20:37
+Rio,-22.9068,-43.1729,2026-08-15,sun,End Civil Twilight,21:00
+Rio,-22.9068,-43.1729,2026-08-15,moon,Rise,11:04
+Rio,-22.9068,-43.1729,2026-08-15,moon,Upper Transit,17:18
+Rio,-22.9068,-43.1729,2026-08-15,moon,Set,23:37
+Rio,-22.9068,-43.1729,2026-08-15,moon,fracillum,10
+Rio,-22.9068,-43.1729,2026-09-22,sun,Begin Civil Twilight,08:20
+Rio,-22.9068,-43.1729,2026-09-22,sun,Rise,08:42
+Rio,-22.9068,-43.1729,2026-09-22,sun,Upper Transit,14:45
+Rio,-22.9068,-43.1729,2026-09-22,sun,Set,20:49
+Rio,-22.9068,-43.1729,2026-09-22,sun,End Civil Twilight,21:11
+Rio,-22.9068,-43.1729,2026-09-22,moon,Set,06:02
+Rio,-22.9068,-43.1729,2026-09-22,moon,Rise,17:15
+Rio,-22.9068,-43.1729,2026-09-22,moon,Upper Transit,23:59
+Rio,-22.9068,-43.1729,2026-09-22,moon,fracillum,82
+Rio,-22.9068,-43.1729,2026-10-15,sun,Begin Civil Twilight,07:57
+Rio,-22.9068,-43.1729,2026-10-15,sun,Rise,08:20
+Rio,-22.9068,-43.1729,2026-10-15,sun,Upper Transit,14:38
+Rio,-22.9068,-43.1729,2026-10-15,sun,Set,20:57
+Rio,-22.9068,-43.1729,2026-10-15,sun,End Civil Twilight,21:20
+Rio,-22.9068,-43.1729,2026-10-15,moon,Set,00:47
+Rio,-22.9068,-43.1729,2026-10-15,moon,Rise,11:29
+Rio,-22.9068,-43.1729,2026-10-15,moon,Upper Transit,18:34
+Rio,-22.9068,-43.1729,2026-10-15,moon,fracillum,22
+Rio,-22.9068,-43.1729,2026-11-20,sun,Begin Civil Twilight,07:35
+Rio,-22.9068,-43.1729,2026-11-20,sun,Rise,08:00
+Rio,-22.9068,-43.1729,2026-11-20,sun,Upper Transit,14:38
+Rio,-22.9068,-43.1729,2026-11-20,sun,Set,21:17
+Rio,-22.9068,-43.1729,2026-11-20,sun,End Civil Twilight,21:42
+Rio,-22.9068,-43.1729,2026-11-20,moon,Set,04:44
+Rio,-22.9068,-43.1729,2026-11-20,moon,Rise,17:22
+Rio,-22.9068,-43.1729,2026-11-20,moon,Upper Transit,23:23
+Rio,-22.9068,-43.1729,2026-11-20,moon,fracillum,79
+Rio,-22.9068,-43.1729,2026-12-21,sun,Begin Civil Twilight,07:39
+Rio,-22.9068,-43.1729,2026-12-21,sun,Rise,08:04
+Rio,-22.9068,-43.1729,2026-12-21,sun,Upper Transit,14:51
+Rio,-22.9068,-43.1729,2026-12-21,sun,Set,21:37
+Rio,-22.9068,-43.1729,2026-12-21,sun,End Civil Twilight,22:02
+Rio,-22.9068,-43.1729,2026-12-21,moon,Set,05:14
+Rio,-22.9068,-43.1729,2026-12-21,moon,Rise,19:15
+Rio,-22.9068,-43.1729,2026-12-21,moon,fracillum,90
+,,,2026-01-03,moon,Full Moon,10:03
+,,,2026-01-10,moon,Last Quarter,15:48
+,,,2026-01-18,moon,New Moon,19:52
+,,,2026-01-26,moon,First Quarter,04:47
+,,,2026-02-01,moon,Full Moon,22:09
+,,,2026-02-09,moon,Last Quarter,12:43
+,,,2026-02-17,moon,New Moon,12:01
+,,,2026-02-24,moon,First Quarter,12:27
+,,,2026-03-03,moon,Full Moon,11:38
+,,,2026-03-11,moon,Last Quarter,09:38
+,,,2026-03-19,moon,New Moon,01:23
+,,,2026-03-25,moon,First Quarter,19:18
+,,,2026-04-02,moon,Full Moon,02:12
+,,,2026-04-10,moon,Last Quarter,04:51
+,,,2026-04-17,moon,New Moon,11:52
+,,,2026-04-24,moon,First Quarter,02:32
+,,,2026-05-01,moon,Full Moon,17:23
+,,,2026-05-09,moon,Last Quarter,21:10
+,,,2026-05-16,moon,New Moon,20:01
+,,,2026-05-23,moon,First Quarter,11:11
+,,,2026-05-31,moon,Full Moon,08:45
+,,,2026-06-08,moon,Last Quarter,10:00
+,,,2026-06-15,moon,New Moon,02:54
+,,,2026-06-21,moon,First Quarter,21:55
+,,,2026-06-29,moon,Full Moon,23:56
+,,,2026-07-07,moon,Last Quarter,19:29
+,,,2026-07-14,moon,New Moon,09:43
+,,,2026-07-21,moon,First Quarter,11:05
+,,,2026-07-29,moon,Full Moon,14:36
+,,,2026-08-06,moon,Last Quarter,02:21
+,,,2026-08-12,moon,New Moon,17:37
+,,,2026-08-20,moon,First Quarter,02:46
+,,,2026-08-28,moon,Full Moon,04:18
+,,,2026-09-04,moon,Last Quarter,07:51
+,,,2026-09-11,moon,New Moon,03:27
+,,,2026-09-18,moon,First Quarter,20:44
+,,,2026-09-26,moon,Full Moon,16:49
+,,,2026-10-03,moon,Last Quarter,13:25
+,,,2026-10-10,moon,New Moon,15:50
+,,,2026-10-18,moon,First Quarter,16:12
+,,,2026-10-26,moon,Full Moon,04:12
+,,,2026-11-01,moon,Last Quarter,20:28
+,,,2026-11-09,moon,New Moon,07:02
+,,,2026-11-17,moon,First Quarter,11:48
+,,,2026-11-24,moon,Full Moon,14:53
+,,,2026-12-01,moon,Last Quarter,06:08
+,,,2026-12-09,moon,New Moon,00:52
+,,,2026-12-17,moon,First Quarter,05:42
+,,,2026-12-24,moon,Full Moon,01:28
+,,,2026-12-30,moon,Last Quarter,18:59

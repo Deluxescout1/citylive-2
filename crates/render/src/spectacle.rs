@@ -11,9 +11,14 @@ use crate::iso::Camera;
 use crate::palette::{self, Color, pal};
 use crate::tex;
 
+mod calendar;
+mod fireworks;
 mod moving;
 mod places;
 mod square;
+pub use calendar::*;
+pub use fireworks::*;
+use fireworks::hsh;
 pub use moving::*;
 pub use places::*;
 pub use square::*;
@@ -26,6 +31,20 @@ pub struct Events {
     pub parade: Option<f32>,
     pub fireworks: Option<f32>,
     pub night_market: Option<f32>,
+    /// B212: the show's length in seconds (0 = the usual 20 minutes) and its
+    /// shell rate (0 = a city display; a long hanabi or a town with private
+    /// firework limits fires fewer).
+    pub show_secs: f32,
+    pub show_rate: f32,
+    /// B212 stage 2: the calendar's events, 0..1 through each slot.
+    pub christmas_market: Option<f32>,
+    pub halloween: Option<f32>,
+    /// How much of a thing Halloween is here (1 = door to door, 0.25 = light).
+    pub halloween_scale: f32,
+    pub marathon: Option<f32>,
+    pub countdown: Option<f32>,
+    /// Private rockets over the houses during the show (New Year), 0..1.
+    pub private: f32,
 }
 
 impl Events {
@@ -33,7 +52,10 @@ impl Events {
     pub fn dress(&self) -> Dress {
         Dress {
             festival: self.festival.is_some(),
-            night_market: self.night_market.is_some(),
+            night_market: self.night_market.is_some() && self.christmas_market.is_none(),
+            xmas: self.christmas_market.is_some(),
+            closure: self.parade.is_some() || self.marathon.is_some(),
+            pumpkins: self.halloween.is_some() && self.halloween_scale >= 0.5,
         }
     }
 }
@@ -43,11 +65,17 @@ impl Events {
 pub struct Dress {
     pub festival: bool,
     pub night_market: bool,
+    /// B212: the Christmas market's huts and tree replace the stalls.
+    pub xmas: bool,
+    /// B212: barriers along a closed route; pumpkins on the doorsteps. Not
+    /// baked into the static layer, but their coming and going repaints it all.
+    pub closure: bool,
+    pub pumpkins: bool,
 }
 
 impl Dress {
     pub fn any(&self) -> bool {
-        self.festival || self.night_market
+        self.festival || self.night_market || self.xmas
     }
 }
 
@@ -70,15 +98,14 @@ fn clamp8(v: f32) -> u8 {
 
 /// Add light to one pixel (saturating), the way a lamp adds to a dark street.
 #[inline]
-fn add_rgb(fb: &mut Framebuffer, x: i32, y: i32, rgb: [f32; 3]) {
+pub(crate) fn add_rgb(fb: &mut Framebuffer, x: i32, y: i32, rgb: [f32; 3]) {
     let c = fb.clip();
     if x < c.x0 || x >= c.x1 || y < c.y0 || y >= c.y1 {
         return;
     }
     let i = fb.index(x, y);
-    let p = fb.px_mut();
-    let d = p[i];
-    p[i] = palette::with_alpha(
+    let d = fb.at(i);
+    let lit = palette::with_alpha(
         palette::rgb(
             clamp8(palette::r(d) as f32 + rgb[0]),
             clamp8(palette::g(d) as f32 + rgb[1]),
@@ -86,6 +113,7 @@ fn add_rgb(fb: &mut Framebuffer, x: i32, y: i32, rgb: [f32; 3]) {
         ),
         palette::alpha(d),
     );
+    fb.set_at(i, lit);
 }
 
 // ---- lights ---------------------------------------------------------------
@@ -140,7 +168,7 @@ pub fn apply_lights(fb: &mut Framebuffer, lights: &[Light], dark: f32) {
                 // bright (a pale lot must not turn into a lavender slab) and
                 // only a little to water (a glint, not a glowing surface).
                 let i = fb.index(x, y);
-                let d = fb.px()[i];
+                let d = fb.at(i);
                 let (dr, dg, db) = (palette::r(d) as f32, palette::g(d) as f32, palette::b(d) as f32);
                 let luma = (0.3 * dr + 0.59 * dg + 0.11 * db) / 255.0;
                 let mut a = f * f * f * l.k * dark * 48.0 * (1.0 - luma * 0.75);
@@ -148,308 +176,6 @@ pub fn apply_lights(fb: &mut Framebuffer, lights: &[Light], dark: f32) {
                     a *= 0.3;
                 }
                 add_rgb(fb, x, y, [l.rgb[0] * a, l.rgb[1] * a, l.rgb[2] * a]);
-            }
-        }
-    }
-}
-
-// ---- fireworks --------------------------------------------------------------
-
-/// Where a show goes up.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Show {
-    /// Screen x of the launch point and screen y of the ground there.
-    pub cx: f32,
-    pub ground_y: f32,
-    /// Horizontal spread of the bursts, px.
-    pub span: f32,
-    /// True over water: the bursts are mirrored faintly in it.
-    pub water: bool,
-    /// The band of screen y the bursts open in (the sky, above the roofs).
-    pub burst_top: f32,
-    pub burst_bot: f32,
-}
-
-/// Seconds a show runs once begun.
-pub const SHOW_SECS: f32 = 1200.0;
-const PERIOD: f32 = 1.35;
-const RISE: f32 = 0.9;
-const LIFE: f32 = 3.2;
-
-fn hsh(a: u32, b: u32) -> f32 {
-    tex::hash1(a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B).rotate_left(7))
-}
-
-/// The burst numbers that can be airborne at `t`: the regular ones around `t`,
-/// then the whole finale salvo (its bursts are 0.55 s apart, closer than the
-/// regular `PERIOD`, so they cannot be found by dividing `t` by `PERIOD`).
-fn burst_indices(t: f32, dur: f32) -> impl Iterator<Item = i32> {
-    let main = ((dur * 0.88) / PERIOD) as i32;
-    let first = ((t - RISE - LIFE) / PERIOD).floor() as i32 - 2;
-    let last = ((t / PERIOD).ceil() as i32 + 1).min(main - 1);
-    let finale = if t >= dur * 0.88 - 1.0 { main..main + 14 } else { 0..0 };
-    (first.max(0)..=last).chain(finale)
-}
-
-/// Start time of burst `i`, or `None` past the end of the show. The last tenth
-/// of the show is a finale: a quick salvo.
-fn burst_start(i: i32, dur: f32, seed: u32) -> Option<f32> {
-    let main = ((dur * 0.88) / PERIOD) as i32;
-    if i < 0 {
-        return None;
-    }
-    if i < main {
-        Some(i as f32 * PERIOD + hsh(seed, i as u32) * 0.5)
-    } else {
-        let k = i - main;
-        (k < 14).then(|| dur * 0.88 + k as f32 * 0.55 + hsh(seed, 77 + i as u32) * 0.2)
-    }
-}
-
-const PALETTES: [(Color, Color); 7] = [
-    (palette::rgb(0xff, 0x5a, 0x4a), palette::rgb(0xff, 0xc8, 0x60)),
-    (palette::rgb(0x58, 0xa8, 0xff), palette::rgb(0xe8, 0xf4, 0xff)),
-    (palette::rgb(0x6a, 0xff, 0x8a), palette::rgb(0xff, 0xf0, 0x80)),
-    (palette::rgb(0xff, 0x70, 0xd0), palette::rgb(0xff, 0xd8, 0xf0)),
-    (palette::rgb(0xff, 0xd0, 0x50), palette::rgb(0xff, 0x9a, 0x30)),
-    (palette::rgb(0xb0, 0x80, 0xff), palette::rgb(0x70, 0xe0, 0xff)),
-    (palette::rgb(0xff, 0xff, 0xff), palette::rgb(0xff, 0xe0, 0x90)),
-];
-
-/// The screen box a show can paint into (for damage).
-pub fn show_bounds(s: &Show) -> Rect {
-    let r = 190.0;
-    Rect::new(
-        (s.cx - s.span - r) as i32,
-        (s.burst_top - r) as i32,
-        (s.cx + s.span + r) as i32,
-        (s.ground_y + if s.water { 60.0 } else { 20.0 }) as i32,
-    )
-}
-
-const GRAV: [f32; 5] = [18.0, 16.0, 48.0, 16.0, 24.0];
-
-/// The screen boxes the show paints into at `t`: a short box round each
-/// climbing shell's head, a box round each opening burst (with the drop of its
-/// falling sparks), and the circles its flashes light. Far smaller than
-/// [`show_bounds`], so a frame of the show repaints a few hundred thousand
-/// pixels, not a million.
-pub fn show_rects(s: &Show, t: f32, dur: f32, seed: u32) -> Vec<Rect> {
-    let mut out = Vec::new();
-    for i in burst_indices(t, dur) {
-        let Some(t0) = burst_start(i, dur, seed) else { continue };
-        let age = t - t0;
-        if age < 0.0 || age > RISE + LIFE {
-            continue;
-        }
-        let h = seed ^ (i as u32).wrapping_mul(0x2545_F491);
-        let lx = s.cx + (hsh(h, 1) - 0.5) * s.span * 0.5;
-        let bx = s.cx + (hsh(h, 2) - 0.5) * s.span;
-        let by = s.burst_top + hsh(h, 3) * (s.burst_bot - s.burst_top);
-        let kind = (hsh(h, 5) * 5.0) as u32 % 5;
-        let big = 115.0 + hsh(h, 6) * 85.0;
-        if age < RISE {
-            let u = age / RISE;
-            let ee = |u: f32| 1.0 - (1.0 - u.max(0.0)) * (1.0 - u.max(0.0));
-            let (e1, e0) = (ee(u), ee(u - 0.25));
-            let (y1, y0) = (s.ground_y + (by - s.ground_y) * e1, s.ground_y + (by - s.ground_y) * e0);
-            let x1 = lx + (bx - lx) * e1;
-            let x0 = lx + (bx - lx) * e0;
-            out.push(Rect::new(x0.min(x1) as i32 - 8, y1.min(y0) as i32 - 6, x0.max(x1) as i32 + 9, y1.max(y0) as i32 + 6));
-            if u < 0.25 {
-                out.push(Light { x: lx, y: s.ground_y - 6.0, r: 46.0, rgb: [0.0; 3], k: 1.0 }.bounds());
-            }
-            continue;
-        }
-        let a = age - RISE;
-        let r = big * 1.05 + 8.0;
-        let drop = GRAV[kind as usize] * a * a;
-        let bottom = (by + r * 0.84 + drop + 8.0).min(s.ground_y + if s.water { 40.0 } else { 4.0 });
-        out.push(Rect::new((bx - r) as i32, (by - r * 0.84 - 8.0) as i32, (bx + r) as i32 + 1, bottom as i32 + 1));
-        // The flashes light for the first second or so.
-        if a < 1.3 {
-            out.push(Light { x: bx, y: s.ground_y - 120.0, r: big * 1.6, rgb: [0.0; 3], k: 1.0 }.bounds());
-            out.push(Light { x: bx, y: by, r: big * 1.2, rgb: [0.0; 3], k: 1.0 }.bounds());
-        }
-    }
-    out
-}
-
-/// Paint the show at `t` seconds in, pushing the lights it casts. Returns true
-/// when anything is airborne.
-pub fn draw_show(
-    fb: &mut Framebuffer,
-    s: &Show,
-    t: f32,
-    dur: f32,
-    seed: u32,
-    lights: &mut Vec<Light>,
-) -> bool {
-    let mut any = false;
-    for i in burst_indices(t, dur) {
-        let Some(t0) = burst_start(i, dur, seed) else { continue };
-        let age = t - t0;
-        if age < 0.0 || age > RISE + LIFE {
-            continue;
-        }
-        any = true;
-        let h = seed ^ (i as u32).wrapping_mul(0x2545_F491);
-        // Launch near the middle, burst up and a little to the side.
-        let lx = s.cx + (hsh(h, 1) - 0.5) * s.span * 0.5;
-        let bx = s.cx + (hsh(h, 2) - 0.5) * s.span;
-        let by = s.burst_top + hsh(h, 3) * (s.burst_bot - s.burst_top);
-        let (c1, c2) = PALETTES[(hsh(h, 4) * PALETTES.len() as f32) as usize % PALETTES.len()];
-        let kind = (hsh(h, 5) * 5.0) as u32 % 5;
-        let big = 115.0 + hsh(h, 6) * 85.0;
-        if age < RISE {
-            // The shell climbs on a fading trail of gold sparks.
-            let u = age / RISE;
-            let e = 1.0 - (1.0 - u) * (1.0 - u);
-            for k in 0..9 {
-                let uu = (u - k as f32 * 0.025).max(0.0);
-                let ee = 1.0 - (1.0 - uu) * (1.0 - uu);
-                let x = lx + (bx - lx) * ee + ((k as f32 * 7.0 + age * 40.0).sin()) * 0.8;
-                let y = s.ground_y + (by - s.ground_y) * ee;
-                let a = (1.0 - k as f32 / 9.0) * 0.85;
-                fb.put_blended(x as i32, y as i32, palette::rgb(0xff, 0xd8, 0x90), a);
-                if k < 2 {
-                    fb.put_blended(x as i32 + 1, y as i32, palette::rgb(0xff, 0xf0, 0xc0), a * 0.6);
-                }
-            }
-            let _ = e;
-            // A faint glow at the foot of the climb.
-            if u < 0.25 {
-                lights.push(Light {
-                    x: lx,
-                    y: s.ground_y - 6.0,
-                    r: 46.0,
-                    rgb: [1.0, 0.7, 0.35],
-                    k: 0.35 * (1.0 - u * 4.0),
-                });
-            }
-            continue;
-        }
-        let a = age - RISE;
-        burst(fb, bx, by, big, a, kind, c1, c2, h, s.ground_y, s.water);
-        // The flash lights what it overlooks: brightest at the pop, easing off.
-        let k = (-a * 1.9).exp() * 0.95 + if a < 0.12 { 0.5 } else { 0.0 };
-        // Two lights: the sky round the burst, and the ground it overlooks.
-        lights.push(Light {
-            x: bx,
-            y: by,
-            r: big * 1.2,
-            rgb: [0.5, 0.5, 0.55],
-            k: k * 0.5,
-        });
-        lights.push(Light {
-            x: bx,
-            y: s.ground_y - 120.0,
-            r: big * 1.6,
-            rgb: [
-                palette::r(c1) as f32 / 255.0 * 0.8 + 0.25,
-                palette::g(c1) as f32 / 255.0 * 0.8 + 0.25,
-                palette::b(c1) as f32 / 255.0 * 0.8 + 0.25,
-            ],
-            k,
-        });
-    }
-    any
-}
-
-#[allow(clippy::too_many_arguments)]
-fn burst(
-    fb: &mut Framebuffer,
-    cx: f32,
-    cy: f32,
-    big: f32,
-    a: f32,
-    kind: u32,
-    c1: Color,
-    c2: Color,
-    h: u32,
-    ground_y: f32,
-    water: bool,
-) {
-    // How far out a spark has flown after `a` seconds: fast, then easing.
-    let reach = |a: f32| 1.0 - (-3.1 * a).exp();
-    let (n, grav, tail, life) = match kind {
-        0 => (96usize, 18.0f32, 6usize, 2.6f32), // peony
-        1 => (84, 16.0, 8, 2.8),                  // chrysanthemum
-        2 => (72, 48.0, 12, 3.0),                 // willow: gold, long falling trails
-        3 => (60, 16.0, 5, 2.5),                  // ring
-        _ => (56, 24.0, 8, 2.7),                  // palm: eight fat arms
-    };
-    let fade = |a: f32| (1.0 - a / life).clamp(0.0, 1.0);
-    if a > life {
-        return;
-    }
-    for i in 0..n {
-        let ang = match kind {
-            3 => i as f32 / n as f32 * std::f32::consts::TAU,
-            4 => (i % 8) as f32 / 8.0 * std::f32::consts::TAU + (i / 8) as f32 * 0.035 - 0.08,
-            _ => i as f32 / n as f32 * std::f32::consts::TAU + hsh(h, 300 + i as u32) * 0.4,
-        };
-        let sp = match kind {
-            3 => 1.0,
-            4 => 0.45 + (i / 8) as f32 * 0.13,
-            _ => 0.62 + hsh(h, 400 + i as u32) * 0.46,
-        };
-        let col = if kind == 2 {
-            palette::rgb(0xff, 0xcc, 0x58)
-        } else if i % 3 == 0 {
-            c2
-        } else {
-            c1
-        };
-        for k in 0..=tail {
-            let aa = a - k as f32 * 0.04;
-            if aa < 0.0 {
-                break;
-            }
-            let r = big * sp * reach(aa);
-            let x = cx + ang.cos() * r;
-            // The sky is seen at a slant: bursts are slightly flattened, and
-            // gravity drags every spark down over time.
-            let y = cy + ang.sin() * r * 0.82 + grav * aa * aa;
-            if y > ground_y {
-                continue;
-            }
-            let f = fade(aa);
-            let tailk = 1.0 - k as f32 / (tail as f32 + 1.0);
-            // Hot white at the birth, the colour in the middle, an ember at the end.
-            let hot = palette::mix(col, palette::rgb(0xff, 0xff, 0xf0), (1.0 - aa * 2.5).clamp(0.0, 1.0));
-            let c = palette::mix(hot, palette::rgb(0xd0, 0x40, 0x20), ((aa - life * 0.55) / (life * 0.45)).clamp(0.0, 1.0));
-            // Late sparks twinkle out.
-            let tw = if aa > life * 0.6 && tex::hash2(i as i32, (aa * 18.0) as i32, h) < 0.4 { 0.2 } else { 1.0 };
-            let cov = (f * tailk * tw).clamp(0.0, 1.0);
-            let (ix, iy) = (x as i32, y as i32);
-            fb.put_blended(ix, iy, c, (cov * 1.15).min(1.0));
-            fb.put_blended(ix + 1, iy, c, (cov * 0.9).min(1.0));
-            if k < 2 {
-                // The head of a spark is 2x2 with a soft halo.
-                fb.put_blended(ix, iy + 1, c, (cov * 0.9).min(1.0));
-                fb.put_blended(ix + 1, iy + 1, c, (cov * 0.7).min(1.0));
-                for (hx, hy) in [(-1, 0), (2, 0), (0, -1), (1, -1), (0, 2), (1, 2)] {
-                    fb.put_blended(ix + hx, iy + hy, c, cov * 0.22);
-                }
-            }
-            // Over water: a stretched, fainter mirror below the shore line.
-            if water && k == 0 {
-                let ry = ground_y + (ground_y - y) * 0.16;
-                fb.put_blended(x as i32, ry as i32, c, cov * 0.22);
-                fb.put_blended(x as i32, ry as i32 + 1, c, cov * 0.12);
-            }
-        }
-    }
-    // The pop: a bright disc that shrinks away.
-    if a < 0.14 {
-        let rr = 7.0 * (1.0 - a / 0.14);
-        for dy in -8..=8 {
-            for dx in -8..=8 {
-                let d = ((dx * dx + dy * dy) as f32).sqrt();
-                if d <= rr {
-                    fb.put_blended(cx as i32 + dx, cy as i32 + dy, palette::rgb(0xff, 0xf8, 0xe0), 1.0 - d / (rr + 1.0) * 0.4);
-                }
             }
         }
     }
@@ -856,7 +582,7 @@ pub fn bunting(
 /// A tent canopy (a 4-sided pyramid roof on poles), `(x, y)` its centre on
 /// the ground, striped in two colours.
 pub fn tent(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, a: Color, b: Color) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let p = |dx: f32, dy: f32, z: i32| cam.project(x + dx, y + dy, base + z);
     let (hx, hy) = (0.42, 0.42);
     let pole = palette::rgb(0xe8, 0xe8, 0xe8);
@@ -881,7 +607,7 @@ pub fn tent(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, a: Co
 
 /// A grill with embers and a thread of smoke.
 pub fn grill(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, t: f32) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (gx, gy) = cam.project(x, y, base);
     let (gx, gy) = (gx as i32, gy as i32);
     let steel = palette::rgb(0x2c, 0x2c, 0x34);
@@ -903,7 +629,7 @@ pub fn grill(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, t: f
 
 /// A parked pickup truck (about 17 x 9 px), nose toward `dir` (+1 right).
 pub fn pickup(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, dir: i32, body: Color) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (px, py) = cam.project(x, y, base);
     let (px, py) = (px as i32, py as i32);
     let mut q = |dx: i32, dy: i32, c: Color| fb.put(px + dx * dir, py + dy, c);
@@ -954,28 +680,5 @@ pub fn lantern(fb: &mut Framebuffer, x: i32, y: i32, c: Color, lit: bool) {
         fb.put(x, y, c);
         fb.put(x + 1, y, palette::shade(c, 0.7));
         fb.put(x, y + 1, palette::shade(c, 0.6));
-    }
-}
-
-#[cfg(test)]
-mod finale_tests {
-    use super::*;
-
-    /// Every burst that is airborne at `t` (by its own start time) must be one
-    /// the draw and damage loops visit, finale salvo included.
-    #[test]
-    fn every_airborne_burst_is_visited_in_the_finale() {
-        let dur = SHOW_SECS;
-        for step in 0..((dur + 10.0) / 0.25) as i32 {
-            let t = step as f32 * 0.25;
-            let seen: Vec<i32> = burst_indices(t, dur).collect();
-            for i in 0..1100 {
-                let Some(t0) = burst_start(i, dur, 7) else { continue };
-                let age = t - t0;
-                if (0.0..=RISE + LIFE).contains(&age) {
-                    assert!(seen.contains(&i), "burst {i} (age {age}) is airborne at t={t} but never drawn");
-                }
-            }
-        }
     }
 }

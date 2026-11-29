@@ -190,7 +190,13 @@ pub fn draw_cross_braced(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
     // so these 50-storey towers read as blank slabs by day and never lit at night.
     parts::paint_glass_curtain(&lf, sprite, light, 7, 6, FACE_L, spec.seed + 19);
     parts::paint_glass_curtain(&rf, sprite, light, 7, 6, FACE_R, spec.seed);
-    // Matte black structural steel with massive X-bracing truss on both faces.
+    // Matte black structural steel with a massive bracing truss on both faces.
+    // B105 item 7: the 50-storey mega towers were all fitted with the same X and
+    // belt truss, so a row of them read as one texture copied across the skyline.
+    // The truss comes in three patterns from the building's own seed: the X with
+    // its belt truss, a chevron leaning one way, and a diamond between light
+    // belts.
+    let truss = color::hash_seed(spec.seed, 0x7A55) % 3;
     for face in [&rf, &lf] {
         face.paint(sprite, &mut |u, v_win, _x, _y| {
             // `u` counts half-pixel steps along the face (Quad::paint samples
@@ -200,12 +206,29 @@ pub fn draw_cross_braced(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
             let len = (face.top_len() * 2).max(1);
             let depth = (z_top - v_win) as u16;
             let u_rel = u as f32 / len as f32;
-            let v_rel = (v_win % 32) as f32 / 32.0;
-            let is_diag_a = (u_rel - v_rel).abs() < 0.05;
-            let is_diag_b = (u_rel - (1.0 - v_rel)).abs() < 0.05;
-            let is_belt_truss = (v_win % 32) <= 2;
+            let brace = match truss {
+                0 => {
+                    let v_rel = (v_win % 32) as f32 / 32.0;
+                    (u_rel - v_rel).abs() < 0.05
+                        || (u_rel - (1.0 - v_rel)).abs() < 0.05
+                        || (v_win % 32) <= 2
+                }
+                1 => {
+                    // One direction only, with a light belt every eight floors.
+                    let v_rel = (v_win % 24) as f32 / 24.0;
+                    (u_rel - v_rel).abs() < 0.05 || (v_win % 24) <= 1
+                }
+                _ => {
+                    // Diamonds: the brace turns at mid-band, so it reads as a
+                    // lattice of rhombuses rather than as X after X.
+                    let band = 20;
+                    let t = (v_win % band) as f32 / band as f32;
+                    let zig = if t <= 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+                    (u_rel - zig).abs() < 0.05 || (v_win % band) <= 1
+                }
+            };
             let is_corner_col = u <= 3 || u >= len - 4;
-            if is_diag_a || is_diag_b || is_belt_truss || is_corner_col {
+            if brace || is_corner_col {
                 Some((color::surf(pal::METAL_STEEL_DARK, light, 1.15), depth))
             } else {
                 None
@@ -313,15 +336,16 @@ pub fn draw_reflective_bands(spec: &BuildingSpec, light: &Light, sprite: &mut Sp
 
     let (lf, rf) = box_faces(0.0, 0.0, w, d, 0, z_top, ox, oy);
 
-    rf.paint(sprite, &mut |_u, v_win, x, y| {
+    rf.paint(sprite, &mut |u, v_win, x, y| {
         let is_granite_band = (v_win % 10) < 4;
         let depth = (z_top - v_win) as u16;
         if is_granite_band {
             let c = pal::STONE_GRANITE;
             Some((color::surf(c, light, FACE_R), depth))
         } else if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (v_win / 10 * 37) as u32) % 100) < 50;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 10);
+            let lit = (u % 6) != 0 && color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             let diag = (x * 2 - y) / 8;
@@ -331,15 +355,16 @@ pub fn draw_reflective_bands(spec: &BuildingSpec, light: &Light, sprite: &mut Sp
         }
     });
 
-    lf.paint(sprite, &mut |_u, v_win, x, y| {
+    lf.paint(sprite, &mut |u, v_win, x, y| {
         let is_granite_band = (v_win % 10) < 4;
         let depth = (z_top - v_win) as u16;
         if is_granite_band {
             let c = pal::STONE_GRANITE;
             Some((color::surf(c, light, FACE_L), depth))
         } else if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (v_win / 10 * 37 + 13) as u32) % 100) < 50;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 10);
+            let lit = (u % 6) != 0 && color::pane_lit(spec.seed, cx, fy, 13);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             let diag = (x * 2 - y) / 8;
@@ -379,8 +404,13 @@ pub fn draw_slender_pinnacle(spec: &BuildingSpec, light: &Light, sprite: &mut Sp
             return Some((color::surf(pal::METAL_CHAMPAGNE, light, 1.1), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 5 + v_win / 8 * 29) as u32) % 100) < 55;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 5, v_win / 8);
+            if v_win % 8 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BRONZE, light, FACE_R), depth))
@@ -397,8 +427,13 @@ pub fn draw_slender_pinnacle(spec: &BuildingSpec, light: &Light, sprite: &mut Sp
             return Some((color::surf(pal::METAL_CHAMPAGNE, light, 1.1), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 5 + v_win / 8 * 29 + 17) as u32) % 100) < 55;
-            let c = if lit { color::WIN_WARM } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 5, v_win / 8);
+            if v_win % 8 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 17);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BRONZE, light, FACE_L), depth))
@@ -434,8 +469,13 @@ pub fn draw_teal_obelisk(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
             return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 7 * 31) as u32) % 100) < 45;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 7);
+            if v_win % 7 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(teal_c, light, FACE_R), depth))
@@ -449,8 +489,13 @@ pub fn draw_teal_obelisk(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite
             return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 7 * 31 + 7) as u32) % 100) < 45;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 7);
+            if v_win % 7 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 7);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(teal_c, light, FACE_L), depth))
@@ -696,18 +741,36 @@ pub fn draw_diagrid_hex(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite,
 
     let (lf, rf) = box_faces(0.0, 0.0, w, d, 0, z_top, ox, oy);
 
-    // Diamond diagrid exterior structural skeleton on both faces
+    // Diamond diagrid exterior structural skeleton on both faces. B105 item 7:
+    // the plan saw "several adjacent towers share identical diagonal criss-cross
+    // lattice textures", so the lattice comes in three patterns from the
+    // building's own seed — the wide diamond, a tight diamond, and a
+    // single-direction brace between vertical mullions.
     let steel_diag_c = pal::METAL_STEEL_DARK;
+    let lattice = (color::hash_seed(spec.seed, 0xD1A6) % 3) as u64;
     rf.paint(sprite, &mut |u, v_win, _x, _y| {
-        let is_diag_a = ((u + v_win) % 12) <= 1;
-        let is_diag_b = ((u as i32 - v_win as i32).abs() % 12) <= 1;
         let depth = (z_top - v_win) as u16;
-        if is_diag_a || is_diag_b {
+        let is_diag = match lattice {
+            0 => ((u + v_win) % 12) <= 1 || ((u as i32 - v_win as i32).abs() % 12) <= 1,
+            1 => ((u + v_win) % 8) <= 1 || ((u as i32 - v_win as i32).abs() % 8) <= 1,
+            _ => {
+                if u % 9 <= 1 {
+                    return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
+                }
+                ((u as i32 + v_win * 2).rem_euclid(15)) <= 1
+            }
+        };
+        if is_diag {
             return Some((color::surf(steel_diag_c, light, 1.25), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 6 * 31) as u32) % 100) < 40;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 6);
+            if v_win % 6 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 0);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BLUE_SKY, light, FACE_R), depth))
@@ -715,15 +778,28 @@ pub fn draw_diagrid_hex(spec: &BuildingSpec, light: &Light, sprite: &mut Sprite,
     });
 
     lf.paint(sprite, &mut |u, v_win, _x, _y| {
-        let is_diag_a = ((u + v_win) % 12) <= 1;
-        let is_diag_b = ((u as i32 - v_win as i32).abs() % 12) <= 1;
         let depth = (z_top - v_win) as u16;
-        if is_diag_a || is_diag_b {
+        let is_diag = match lattice {
+            0 => ((u + v_win) % 12) <= 1 || ((u as i32 - v_win as i32).abs() % 12) <= 1,
+            1 => ((u + v_win) % 8) <= 1 || ((u as i32 - v_win as i32).abs() % 8) <= 1,
+            _ => {
+                if u % 9 <= 1 {
+                    return Some((color::surf(pal::METAL_WHITE, light, 1.15), depth));
+                }
+                ((u as i32 + v_win * 2).rem_euclid(15)) <= 1
+            }
+        };
+        if is_diag {
             return Some((color::surf(steel_diag_c, light, 1.25), depth));
         }
         if light.is_night {
-            let lit = (color::hash_seed(spec.seed, (u / 6 + v_win / 6 * 31 + 9) as u32) % 100) < 40;
-            let c = if lit { color::WIN_COOL } else { color::WIN_OFF_NIGHT };
+            let (cx, fy) = (u / 6, v_win / 6);
+            if v_win % 6 == 0 {
+                // the floor slab between two rows of windows
+                return Some((color::shade(color::WIN_OFF_NIGHT, 0.55), depth));
+            }
+            let lit = color::pane_lit(spec.seed, cx, fy, 9);
+            let c = if lit { color::pane_glow(spec.seed, cx, fy) } else { color::WIN_OFF_NIGHT };
             Some((c, depth))
         } else {
             Some((color::surf(pal::GLASS_BLUE_SKY, light, FACE_L), depth))

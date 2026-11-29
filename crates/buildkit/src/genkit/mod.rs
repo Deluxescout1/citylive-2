@@ -22,10 +22,12 @@
 //!   two frames of the same world never disagree.
 //! * [`Design::key`] is the triple a touching neighbour may not share.
 
+pub mod arch;
 pub mod building;
 pub mod paint;
 pub mod pick;
 pub mod roofs;
+pub mod rooftop;
 pub mod tower;
 
 #[cfg(test)]
@@ -107,6 +109,14 @@ pub enum Plan {
     Stilts,
     /// A shop with an arcade through it.
     Arcade,
+    /// Paired or triplet terrace row across the lot (stepped party walls).
+    Row,
+    /// Stepped terrace setbacks rising up storeys.
+    Stepped,
+    /// Corner chamfer / corner turret prominent massing.
+    Corner,
+    /// Twin linked gables (courtyard/farmhouse/villa pair).
+    TwinGable,
 }
 
 /// The form of a roof. The numbers the picker fills (`rise`, eave) come from the
@@ -134,6 +144,53 @@ pub enum RoofForm {
     Pyramid,
     /// A parapet and a flat deck.
     Flat,
+    /// Steep A-frame triangular prism rising from low wall/plinth to high ridge.
+    AFrame,
+    /// Raised clerestory monitor roof with glazed side lantern.
+    Monitor,
+    /// Low copper/stone dome or barrel vault pavilion.
+    Dome,
+    /// Inverted V gull-wing butterfly roof.
+    Butterfly,
+}
+
+/// Architectural window and ground-floor opening idiom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpeningStyle {
+    /// Traditional vertical sash windows with sill & lintel.
+    Sash,
+    /// Arched head stone/brick openings.
+    Arched,
+    /// Multi-storey projecting bay windows.
+    Bay,
+    /// Continuous horizontal modern ribbon glazing.
+    Ribbon,
+    /// Full-height French windows with iron balconettes.
+    FrenchBalcony,
+    /// Wide multi-pane casements paired with coloured shutters.
+    Casement,
+    /// Arched/columnar retail storefront arcade.
+    StorefrontArcade,
+}
+
+/// Primary architectural ornament / silhouette modifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ornament {
+    None,
+    /// Projecting bracketed cornice under eaves/parapet.
+    Cornice,
+    /// Contrasting corner quoins on brick/stone masonry.
+    Quoins,
+    /// Dutch/Flemish stepped gable or pediment parapet.
+    StepGable,
+    /// Cantilevered balconies with flower boxes or railings.
+    Balconies,
+    /// Projecting corner turret / cupola accent.
+    Turret,
+    /// Columned entrance portico / gable hood.
+    Portico,
+    /// Shaded timber/adobe pergola trellis.
+    Pergola,
 }
 
 /// What a roof is covered with.
@@ -228,6 +285,14 @@ pub enum Body {
     Stacked,
     /// A wedge: one face leans back to a sloped top.
     Wedge,
+    /// B299b: the wedding-cake shaft — five setbacks, each with a terrace,
+    /// whether or not the massing rule asked for one.
+    Setback,
+    /// B299b: a broad podium over the lot with a slim slab rising from it.
+    PodiumSlab,
+    /// B299b: an ellipse plan (the drum, stretched): a round tower that is not
+    /// a circle.
+    Oval,
 }
 
 /// How the body steps as it rises (brief §2, ≥ 6).
@@ -312,6 +377,12 @@ pub enum Top {
     AntennaCluster,
     /// A lit sign box with invented glyphs (B73's signs).
     LightBox,
+    /// B299a: a furnished rooftop deck — the bar, the roof garden, the pool, the
+    /// court or the working roof of D177, drawn by `genkit::rooftop` on a flat
+    /// deck. The kitchen's plant room (`FlatPlant`) is a different crown: this
+    /// one exists so "every tall roof is the same plant deck" can be counted
+    /// honestly, and it is never picked by [`tops`] — a lot's venue decides it.
+    VenueDeck,
 }
 
 /// The material palette of a design (walls, glass, metal).
@@ -333,25 +404,83 @@ pub enum Material {
     GlassGreen,
     GlassBronze,
     GlassGrey,
+    /// B299b: terracotta baguette / faience panels — the warm solid wall of the
+    /// art bible's render row, and the one material the palette was missing.
+    Terracotta,
 }
 
 // -----------------------------------------------------------------------------
 // The design
 // -----------------------------------------------------------------------------
 
-/// What a touching neighbour may not share (brief §3). A tower keeps the
-/// original shaft+facade+material triple (the rest of the fields stay at their
-/// tower defaults); a house adds its plan, roof, cladding and paint, so two
-/// neighbours can never be the same building.
+/// B299: what two buildings that *look* the same share, whatever their paint,
+/// trim and roof-tint indices say. Two lots with the same visual key read as one
+/// building to the eye at any height, so the repeat rule uses this rather than
+/// [`DesignKey`], which counts indices the draw never shows (a tower has one
+/// paint, one trim and one roof, all of them invisible).
+///
+/// The axes are the brief's: the facade system, the material, the top (a tower's
+/// crown, a low-rise building's roof), and the plan (a tower's body and how it
+/// steps; a low-rise building's plan and roof form). The family is in the key so
+/// a house and a shop are never "the same building".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VisualKey {
+    pub family: Family,
+    /// The facade system: curtain wall, exoskeleton, punched stone, ...
+    pub facade: Facade,
+    /// The wall material: glass, brick, stone, panel, ...
+    pub material: Material,
+    /// A tower's body — a square shaft, a slab, a drum, a twist, ...
+    pub body: Body,
+    /// How the body steps: a straight shaft, a setback, a sky garden, ...
+    pub massing: Massing,
+    /// The top: a tower's crown, a flat-roofed block's roof kit.
+    pub top: Top,
+    /// The plan of the volumes (low-rise; a tower's plan is its `body`).
+    pub plan: Plan,
+    /// The roof form (low-rise; a tower's roof is its `top`).
+    pub roof: RoofForm,
+}
+
+/// What a touching or nearby neighbour may not share: a tower encodes its
+/// body, massing, facade, material, crown top, and lattice variant; low/mid-rise
+/// buildings encode plan, roof, roof colour, cladding, wall paint, trim accent,
+/// openings, ornament, and facade system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesignKey {
+    /// B299: the family, so a house and a shop that happen to share every other
+    /// axis are still two different buildings.
+    pub family: Family,
     pub body: Body,
+    pub massing: Massing,
     pub facade: Facade,
     pub material: Material,
+    pub top: Top,
     pub plan: Plan,
     pub roof: RoofForm,
+    pub roof_tint: u8,
     pub finish: Finish,
     pub paint: u8,
+    pub trim: u8,
+    pub opening: OpeningStyle,
+    pub ornament: Ornament,
+    pub variant_id: u8,
+}
+
+impl DesignKey {
+    /// B299: the part of the key the eye can see (see [`VisualKey`]).
+    pub fn visual(&self) -> VisualKey {
+        VisualKey {
+            family: self.family,
+            facade: self.facade,
+            material: self.material,
+            body: self.body,
+            massing: self.massing,
+            top: self.top,
+            plan: self.plan,
+            roof: self.roof,
+        }
+    }
 }
 
 /// Everything about one generated building that the draw needs.
@@ -396,21 +525,33 @@ pub struct Design {
     /// A thin LED line up the tower's corner at night (modern glass only).
     pub led_edge: bool,
 
-    // ---- B73c: the low-rise families -------------------------------------
+    // ---- B73c + B110: the low-rise & parametric design axes ---------------
     /// Which civic program (a school's yard, a fire station's bays).
     pub civic: CivicKind,
+    /// B123: the era the lot was built in (a fire station's programme
+    /// follows it: the village shed, the town's brick station, the
+    /// metropolis's three-bay central station).
+    pub era: Era,
     /// The plan of the volume(s).
     pub plan: Plan,
     /// The roof's form.
     pub roof: RoofForm,
     /// What the roof is covered with.
     pub roof_mat: RoofMat,
-    /// Which roof colour (index into [`pick::ROOF_TINTS`]).
+    /// Which roof colour.
     pub roof_tint: u8,
     /// How the walls are clad.
     pub finish: Finish,
     /// Which paint of that finish's palette.
     pub paint: u8,
+    /// Accent trim/door/shutter/awning colour index.
+    pub trim: u8,
+    /// Window and opening idiom.
+    pub opening: OpeningStyle,
+    /// Architectural ornament / silhouette feature.
+    pub ornament: Ornament,
+    /// Sub-archetype / lattice pattern / awning pattern identifier.
+    pub variant_id: u8,
     /// Front feature: 0 none, 1 stoop/steps, 2 porch, 3 veranda.
     pub porch: u8,
     /// Dormers on the near slope (0-2).
@@ -431,9 +572,20 @@ pub struct Design {
     /// Roof pitch as a percentage of the roof's short side (35-105).
     pub pitch: u8,
     /// The wall colour the design's cladding paints (0 = the material's own).
-    /// B73c: the facade painters take the material's palette, so a *painted*
-    /// brick house still wears its own colour through this.
     pub wall: usize,
+    /// Biome hint.
+    pub biome: BiomeStyle,
+    /// Which side the street is on (0=+x, 1=+y, 2=-x, 3=-y).
+    pub front: u8,
+    /// Packed `map::driveways::DrivewaySpec` (0 = none).
+    pub driveway: u8,
+    /// B195: the rooftop venue furnished on the main deck (`map::rooftop::pack`,
+    /// 0 = none).
+    pub venue: u16,
+    /// B230: a style set's shutters — `None` keeps the kit's own choice (a
+    /// legacy lot, bit for bit); `Some((on, colour))` is the set's rule: the
+    /// green and blue louvres of a Mediterranean street, none on an adobe wall.
+    pub shutters: Option<(bool, render::palette::Color)>,
 }
 
 /// The crown-lamp palettes, two colours each (the second is the accent row or
@@ -474,15 +626,28 @@ impl Design {
 }
 
 impl Design {
+    /// B299: the part of the key that the eye can see (see [`VisualKey`]).
+    pub fn visual(&self) -> VisualKey {
+        self.key().visual()
+    }
+
     pub fn key(&self) -> DesignKey {
         DesignKey {
+            family: self.family,
             body: self.body,
+            massing: self.massing,
             facade: self.facade,
             material: self.material,
+            top: self.top,
             plan: self.plan,
             roof: self.roof,
+            roof_tint: self.roof_tint,
             finish: self.finish,
             paint: self.paint,
+            trim: self.trim,
+            opening: self.opening,
+            ornament: self.ornament,
+            variant_id: self.variant_id,
         }
     }
 }
@@ -503,6 +668,13 @@ pub struct Ctx {
     /// of houses shares a paint and a roof family but no two are the same
     /// building (brief §4).
     pub theme: u8,
+    pub front: u8,
+    pub driveway: u8,
+    /// B195: the rooftop venue (`map::rooftop::pack`, 0 = none).
+    pub venue: u16,
+    /// B230: the lot's style set, parent city and build era (`Legacy` = the
+    /// pre-B230 kit, bit for bit).
+    pub arch: map::arch::LotArch,
 }
 
 impl Ctx {
@@ -524,6 +696,13 @@ impl Ctx {
             age: spec.age,
             seed: spec.seed,
             theme: spec.variant,
+            front: spec.front,
+            driveway: spec.driveway,
+            venue: match family {
+                Family::Apartment | Family::Office | Family::Tower => spec.roof_venue,
+                _ => 0,
+            },
+            arch: map::arch::LotArch::unpack(spec.arch),
         }
     }
 }
@@ -616,38 +795,52 @@ pub(crate) fn bases(style: BuildingStyle, storeys: u8) -> &'static [(Base, u32)]
 
 pub(crate) fn bodies(style: BuildingStyle) -> &'static [(Body, u32)] {
     match style {
+        // B299b: the square shaft was a fifth of every glass district and the
+        // subtle plans read as boxes. The five strong plans (setback, podium
+        // and slab, twin, L, oval) now carry most of the row.
         BuildingStyle::ModernGlass => &[
-            (Body::Square, 4),
-            (Body::Slab, 3),
-            (Body::Chamfered, 2),
+            (Body::Square, 2),
+            (Body::Slab, 2),
+            (Body::Chamfered, 1),
             (Body::Octagon, 1),
+            (Body::Oval, 1),
             (Body::Drum, 1),
-            (Body::Tapered, 2),
+            (Body::Tapered, 1),
             (Body::Twisting, 1),
-            (Body::Twin, 1),
+            (Body::Twin, 2),
             (Body::Stacked, 2),
             (Body::Wedge, 1),
-            (Body::LPlan, 1),
+            (Body::LPlan, 2),
             (Body::Cross, 1),
+            (Body::Setback, 3),
+            (Body::PodiumSlab, 3),
         ],
         BuildingStyle::HighEnd => &[
-            (Body::Square, 3),
+            (Body::Square, 2),
             (Body::Chamfered, 2),
             (Body::Octagon, 2),
-            (Body::Twin, 1),
+            (Body::Oval, 1),
+            (Body::Twin, 2),
             (Body::Tapered, 2),
             (Body::Stacked, 1),
             (Body::Wedge, 1),
             (Body::Drum, 1),
+            (Body::LPlan, 1),
+            (Body::Setback, 2),
+            (Body::PodiumSlab, 2),
         ],
         BuildingStyle::BrickMainStreet | BuildingStyle::European => &[
-            (Body::Square, 4),
+            (Body::Square, 3),
             (Body::Chamfered, 2),
             (Body::Octagon, 1),
             (Body::Slab, 1),
             (Body::Tapered, 2),
             (Body::Stacked, 1),
             (Body::Wedge, 1),
+            // The masonry idiom: a wedding cake, a podium and a wing.
+            (Body::Setback, 3),
+            (Body::LPlan, 1),
+            (Body::PodiumSlab, 1),
         ],
         BuildingStyle::Industrial => &[
             (Body::Square, 3),
@@ -656,6 +849,8 @@ pub(crate) fn bodies(style: BuildingStyle) -> &'static [(Body, u32)] {
             (Body::LPlan, 2),
             (Body::Cross, 1),
             (Body::Stacked, 1),
+            (Body::PodiumSlab, 2),
+            (Body::Twin, 1),
         ],
         BuildingStyle::NewEngland | BuildingStyle::Suburban => {
             &[(Body::Square, 3), (Body::Slab, 1), (Body::Chamfered, 1), (Body::Tapered, 1)]
@@ -688,6 +883,9 @@ pub(crate) fn massings(style: BuildingStyle, era: Era, storeys: u8) -> &'static 
 
 pub(crate) fn facades(style: BuildingStyle) -> &'static [(Facade, u32)] {
     match style {
+        // B299b: a downtown built only in curtain walls was the blue wall the owner
+        // objected to; the punched, brutalist, baguette and checker systems are
+        // the solid half of the district.
         BuildingStyle::ModernGlass => &[
             (Facade::Curtain, 6),
             (Facade::VerticalFins, 3),
@@ -695,6 +893,11 @@ pub(crate) fn facades(style: BuildingStyle) -> &'static [(Facade, u32)] {
             (Facade::Exoskeleton, 2),
             (Facade::Louvres, 2),
             (Facade::StripWindows, 2),
+            (Facade::PunchedStone, 2),
+            (Facade::Brutalist, 1),
+            (Facade::Terracotta, 2),
+            (Facade::Checker, 1),
+            (Facade::BrickTrim, 1),
         ],
         BuildingStyle::HighEnd => &[
             (Facade::Curtain, 3),
@@ -732,6 +935,10 @@ pub(crate) fn facades(style: BuildingStyle) -> &'static [(Facade, u32)] {
 pub(crate) fn materials(style: BuildingStyle, era: Era) -> &'static [Material] {
     let modern = !matches!(era, Era::Settlement | Era::Village | Era::Town);
     match style {
+        // B299b: the glass district is not only glass. Stone, brick, precast
+        // concrete, terracotta, dark bronze and white panel are the rest of a
+        // downtown; the 45% ceiling in `lots` is what keeps glass in the
+        // minority of tall lots.
         BuildingStyle::ModernGlass if modern => &[
             Material::GlassBlue,
             Material::GlassGreen,
@@ -742,6 +949,12 @@ pub(crate) fn materials(style: BuildingStyle, era: Era) -> &'static [Material] {
             Material::Bronze,
             Material::BlackGranite,
             Material::Champagne,
+            Material::Concrete,
+            Material::Terracotta,
+            Material::Limestone,
+            Material::Sandstone,
+            Material::RedBrick,
+            Material::BuffBrick,
         ],
         BuildingStyle::ModernGlass => &[
             Material::WhitePanel,
@@ -801,49 +1014,59 @@ pub(crate) fn wears(f: Facade, m: Material) -> bool {
         Material::Limestone | Material::Sandstone | Material::Brownstone | Material::BlackGranite
     );
     let masonry = matches!(m, Material::RedBrick | Material::BuffBrick);
+    // B299b: terracotta is a warm solid wall — it wears the punched, brick-trim
+    // and baguette systems, never a curtain of glass.
+    let warm = m == Material::Terracotta;
     match f {
         Facade::Curtain => glass || metal || stone || m == Material::Concrete,
-        Facade::PunchedStone => stone || masonry || m == Material::Concrete,
-        Facade::BrickTrim => masonry || matches!(m, Material::Limestone | Material::Concrete),
+        Facade::PunchedStone => stone || masonry || warm || m == Material::Concrete,
+        Facade::BrickTrim => masonry || warm || matches!(m, Material::Limestone | Material::Concrete),
         Facade::StripWindows => true,
         Facade::VerticalFins => glass || metal || stone,
         Facade::Louvres => glass || metal || stone,
-        Facade::Balconies => masonry || metal || m == Material::Concrete,
+        Facade::Balconies => masonry || warm || metal || m == Material::Concrete,
         Facade::Diagrid => glass || metal || stone,
         Facade::Exoskeleton => glass || metal || stone,
         Facade::Brutalist => m == Material::Concrete || stone,
-        Facade::Sawtooth => m == Material::Concrete || metal || masonry,
-        Facade::Terracotta => masonry || m == Material::Copper || stone,
+        Facade::Sawtooth => m == Material::Concrete || metal || masonry || warm,
+        Facade::Terracotta => masonry || warm || m == Material::Copper || stone,
         Facade::Perforated => metal || stone,
         // A checker of glass and solid panels needs both halves: the metal,
         // stone and masonry materials supply the solid one.
-        Facade::Checker => metal || stone || masonry || m == Material::Concrete,
+        Facade::Checker => metal || stone || masonry || warm || m == Material::Concrete,
     }
 }
 
 pub(crate) fn tops(style: BuildingStyle, m: Material, body: Body, storeys: u8) -> Vec<(Top, u32)> {
+    // B299a: the flat plant deck was the modal crown (58 of 68 downtown towers in
+    // H299's crop — most of them because a venue deck is drawn as `FlatPlant`).
+    // Weighted 2-3 against 1 for every other top, it still took most of the rest:
+    // FlatPlant is now the lightest entry in every row and the other forms —
+    // roof gardens, lanterns, rings, ziggurats, spires — carry the skyline.
     let table: &[(Top, u32)] = match style {
         BuildingStyle::Industrial => &[
-            (Top::FlatPlant, 3),
+            (Top::FlatPlant, 1),
             (Top::CoolingTowers, 2),
             (Top::AntennaCluster, 1),
-            (Top::WaterTank, 1),
+            (Top::WaterTank, 2),
             (Top::RoofGarden, 1),
+            (Top::LightBox, 1),
         ],
         BuildingStyle::BrickMainStreet | BuildingStyle::European => &[
-            (Top::FlatPlant, 3),
+            (Top::FlatPlant, 1),
             (Top::WaterTank, 2),
             (Top::DecoSpire, 2),
-            (Top::PyramidCap, 1),
+            (Top::PyramidCap, 2),
             (Top::Ziggurat, 1),
-            (Top::RoofGarden, 1),
+            (Top::RoofGarden, 2),
             (Top::AntennaCluster, 1),
+            (Top::Lantern, 1),
         ],
         BuildingStyle::HighEnd => &[
-            (Top::FlatPlant, 2),
+            (Top::FlatPlant, 1),
             (Top::DecoSpire, 2),
             (Top::Lantern, 2),
-            (Top::PyramidCap, 1),
+            (Top::PyramidCap, 2),
             (Top::Ziggurat, 1),
             (Top::RoofGarden, 2),
             (Top::CrownRing, 1),
@@ -851,16 +1074,17 @@ pub(crate) fn tops(style: BuildingStyle, m: Material, body: Body, storeys: u8) -
             (Top::LightBox, 1),
         ],
         _ => &[
-            (Top::FlatPlant, 2),
+            (Top::FlatPlant, 1),
             (Top::Lantern, 2),
             (Top::SlopedGlass, 1),
-            (Top::CrownRing, 1),
+            (Top::CrownRing, 2),
             (Top::AntennaCluster, 1),
             (Top::Helipad, 1),
             (Top::OpenLattice, 1),
             (Top::NeedleMast, 1),
             (Top::PyramidCap, 1),
-            (Top::RoofGarden, 1),
+            (Top::RoofGarden, 2),
+            (Top::Ziggurat, 1),
             (Top::LightBox, 1),
         ],
     };
@@ -876,30 +1100,41 @@ pub(crate) fn tops(style: BuildingStyle, m: Material, body: Body, storeys: u8) -
         m,
         Material::Limestone | Material::Sandstone | Material::Brownstone | Material::BlackGranite
     );
-    let big = storeys >= 20;
     let _ = (glass, metal, stone);
+    let signs = matches!(style, BuildingStyle::ModernGlass | BuildingStyle::HighEnd);
     table
         .iter()
-        .map(|&(t, w)| {
-            // The height/plan compatibility rule: a helipad needs a flat top and
-            // a tall enough tower; a sloped cap wants a square-ish body; a lit
-            // sign box is a downtown/high-end thing.
-            let ok = match t {
-                Top::Helipad => big && !matches!(body, Body::Wedge | Body::Twisting),
-                // The sloped-glass "sail" is a signature look: only a tall
-                // modern glass tower gets one, and rarely (round 2, Q5).
-                Top::SlopedGlass => glass && storeys >= 24 && !matches!(body, Body::Wedge | Body::Drum),
-                Top::PyramidCap => !matches!(body, Body::Wedge | Body::Drum),
-                Top::LightBox => matches!(style, BuildingStyle::ModernGlass | BuildingStyle::HighEnd),
-                Top::OpenLattice | Top::CrownRing | Top::NeedleMast | Top::AntennaCluster
-                | Top::DecoSpire => big,
-                Top::WaterTank => stone || !glass,
-                _ => true,
-            };
-            (t, if ok { w } else { 0 })
-        })
-    .filter(|(_, w)| *w > 0)
-    .collect()
+        .map(|&(t, w)| (t, if top_fits(t, signs, m, body, storeys) { w } else { 0 }))
+        .filter(|(_, w)| *w > 0)
+        .collect()
+}
+
+/// The height/plan compatibility rule: a helipad needs a flat top and a tall
+/// enough tower; a sloped cap wants a square-ish body; a lit sign box is a
+/// downtown/high-end thing (`signs`).
+pub(crate) fn top_fits(t: Top, signs: bool, m: Material, body: Body, storeys: u8) -> bool {
+    let glass = matches!(
+        m,
+        Material::GlassBlue | Material::GlassGreen | Material::GlassGrey | Material::GlassBronze
+    );
+    let stone = matches!(
+        m,
+        Material::Limestone | Material::Sandstone | Material::Brownstone | Material::BlackGranite
+    );
+    let big = storeys >= 20;
+    match t {
+        Top::Helipad => big && !matches!(body, Body::Wedge | Body::Twisting),
+        // The sloped-glass "sail" is a signature look: only a tall modern glass
+        // tower gets one, and rarely (round 2, Q5).
+        Top::SlopedGlass => glass && storeys >= 24 && !matches!(body, Body::Wedge | Body::Drum | Body::Oval),
+        Top::PyramidCap => !matches!(body, Body::Wedge | Body::Drum | Body::Oval),
+        Top::LightBox => signs,
+        Top::OpenLattice | Top::CrownRing | Top::NeedleMast | Top::AntennaCluster | Top::DecoSpire => big,
+        Top::WaterTank => stone || !glass,
+        // Never picked: a lot's venue sets it (see `rooftop::fit_design`).
+        Top::VenueDeck => false,
+        _ => true,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -909,29 +1144,86 @@ pub(crate) fn tops(style: BuildingStyle, m: Material, body: Body, storeys: u8) -
 /// Pick a design for a context: a tower from the tower kit (B73b), or a
 /// low-rise building from its family's kit (B73c).
 pub fn pick(ctx: &Ctx) -> Design {
-    match ctx.family {
+    let mut d = match ctx.family {
         Family::Tower => pick_tower(ctx),
         _ => pick::building(ctx),
-    }
+    };
+    rooftop::fit_design(&mut d, ctx.venue);
+    d
 }
 
 fn pick_tower(ctx: &Ctx) -> Design {
     let seed = ctx.seed;
-    let base = wpick(seed, 11, bases(ctx.style, ctx.storeys));
-    let body = wpick(seed, 21, bodies(ctx.style));
+    // B230: a tower in a style set takes its set's manner for the era it went
+    // up in (the masonry and Deco age, or the glass age with regional cues).
+    let set = arch::resolve(&ctx.arch);
+    let row = set.as_ref().map(|r| (&r.def.tower[arch::tower_band(r.era)], r.fl, r.era));
+    let mut base = match &row {
+        Some((t, fl, _)) => wpick(seed, 11, &arch::mix(t.bases, fl.tower_base, 1)),
+        None => wpick(seed, 11, bases(ctx.style, ctx.storeys)),
+    };
+    let body = match &row {
+        // A Deco or masonry tower is a square shaft that steps back, never a twist.
+        Some((_, _, era)) if *era <= 3 => wpick(
+            seed,
+            21,
+            &[(Body::Square, 5), (Body::Chamfered, 2), (Body::Slab, 2), (Body::Octagon, 1), (Body::Setback, 2), (Body::Tapered, 1)],
+        ),
+        _ => wpick(seed, 21, bodies(ctx.style)),
+    };
+    // B299b: the podium *is* the base of a podium-and-slab tower; a second
+    // lobby under it would stack two podiums on one another.
+    if matches!(body, Body::PodiumSlab) {
+        base = Base::None;
+    }
     // A twisting, twin or stacked body carries its own massing; a setback rule
-    // on top of it would fight it.
-    let massing = if matches!(body, Body::Twisting | Body::Twin | Body::Stacked | Body::Drum | Body::Wedge) {
+    // on top of it would fight it. B299b adds the plans that carry their own
+    // shape (a wedding-cake setback, a podium and its slab, an oval).
+    let massing = if matches!(
+        body,
+        Body::Twisting
+            | Body::Twin
+            | Body::Stacked
+            | Body::Drum
+            | Body::Wedge
+            | Body::Setback
+            | Body::PodiumSlab
+            | Body::Oval
+            | Body::LPlan
+    ) {
         Massing::None
     } else {
-        wpick(seed, 31, massings(ctx.style, ctx.era, ctx.storeys))
+        match &row {
+            Some((t, fl, _)) => wpick(seed, 31, &arch::mix(t.massings, fl.tower_massing, 1)),
+            None => wpick(seed, 31, massings(ctx.style, ctx.era, ctx.storeys)),
+        }
     };
-    let facade = wpick(seed, 41, facades(ctx.style));
-    let material = pick_material(seed, ctx.style, ctx.era, facade);
+    let facade = match &row {
+        Some((t, fl, _)) => wpick(seed, 41, &arch::mix(t.facades, fl.tower_fac, 1)),
+        None => wpick(seed, 41, facades(ctx.style)),
+    };
+    let material = match &row {
+        Some((t, fl, _)) => {
+            let ok: Vec<(Material, u32)> =
+                arch::mix(t.materials, fl.tower_mat, 1).into_iter().filter(|(m, _)| wears(facade, *m)).collect();
+            if ok.is_empty() {
+                pick_material(seed, ctx.style, ctx.era, facade)
+            } else {
+                wpick(seed, 61, &ok)
+            }
+        }
+        None => pick_material(seed, ctx.style, ctx.era, facade),
+    };
     // A wedge's roof is its own top: it slopes, so a crown would have to float
     // over the low end of it.
     let top = if matches!(body, Body::Wedge) {
         Top::FlatPlant
+    } else if let Some((t, fl, _)) = &row {
+        let ok: Vec<(Top, u32)> = arch::mix(t.tops, fl.tower_top, 1)
+            .into_iter()
+            .filter(|(tp, _)| top_fits(*tp, true, material, body, ctx.storeys))
+            .collect();
+        if ok.is_empty() { Top::FlatPlant } else { wpick(seed, 51, &ok) }
     } else {
         pick_top(seed, ctx, material, body)
     };
@@ -941,13 +1233,37 @@ fn pick_tower(ctx: &Ctx) -> Design {
     // grows past the lot, so every tower draws inside its footprint.
     let fw = ctx.footprint.0.max(1) as f32;
     let fd = ctx.footprint.1.max(1) as f32;
-    let slender = (0.55 + ctx.storeys as f32 * 0.022).min(1.35);
+    // B109: at the real scale a 20-storey tower is 25-40 m across, not 3.5 m.
+    let slender = if render::worldscale::is_real() {
+        (0.95 + ctx.storeys as f32 * 0.03).min(2.7)
+    } else {
+        (0.55 + ctx.storeys as f32 * 0.022).min(1.35)
+    };
     let mut w = slender.min(fw * 0.94);
     let mut d = (slender * 0.92).min(fd * 0.90);
     match body {
         Body::Slab => {
             d = (w * 1.55).min(fd * 0.95);
             w = (d * 0.62).min(fw * 0.94);
+        }
+        // B299b: a twin needs room for two shafts and a slot between them.
+        Body::Twin => {
+            w = (slender * 1.75).min(fw * 0.96);
+            d = (slender * 0.95).min(fd * 0.92);
+        }
+        // A podium-and-slab tower is a broad slab on a shallower plan.
+        Body::PodiumSlab => {
+            w = (slender * 1.45).min(fw * 0.94);
+            d = (slender * 0.80).min(fd * 0.90);
+        }
+        Body::LPlan => {
+            w = (slender * 1.20).min(fw * 0.94);
+            d = (slender * 1.05).min(fd * 0.92);
+        }
+        // B299b: the oval is an ellipse: longer across the front than deep.
+        Body::Oval => {
+            w = (slender * 1.30).min(fw * 0.94);
+            d = (slender * 0.82).min(fd * 0.90);
         }
         Body::Drum | Body::Octagon => {
             let side = w.min(d);
@@ -974,16 +1290,28 @@ fn pick_tower(ctx: &Ctx) -> Design {
     // one extra flight, so a grown city has a clear high point or two.
     let rank = ((ctx.storeys as f32 - 10.0) / 24.0).clamp(0.0, 1.0);
     // The lots bunch up at the top of the sim's storey range, so the rank alone
-    // makes a wall of equally tall towers. A per-lot spread of ±12 % breaks the
-    // bunching into a profile — most mid-height, a few clear tall points — while
-    // the very top of the range still gets its extra flight.
-    let spread = 0.88 + 0.24 * color::hash01((seed as i32) ^ 0x51ED, 0x7B);
+    // makes a wall of equally tall towers. A per-lot spread breaks the bunching
+    // into a profile — most mid-height, a few clear tall points — while the very
+    // top of the range still gets its extra flight. B299a widens it from ±12 %
+    // to ±18 %: two neighbours of the same rank now differ by a third of a tower.
+    let spread = 0.82 + 0.36 * color::hash01((seed as i32) ^ 0x51ED, 0x7B);
     let mut drawn = (30.0 + rank * 34.0) * spread;
     if ctx.storeys >= 26 && color::hash_seed(seed, 0x7A) % 4 == 0 {
         drawn += 6.0; // the very tall one or two
     }
-    let storeys_drawn = drawn.round().max(14.0) as i32;
-    let floor = 4;
+    let real = render::worldscale::is_real();
+    if real {
+        // B109: a storey is 30 px and a drawn storey is a real one. The sim's
+        // rank (10-34) maps onto 9-24 storeys (270-720 px), the very top one or
+        // two get three more: a tower of the highest rank is about 75 m, which
+        // is as tall as a 1440-px screen allows without becoming the picture.
+        drawn = (7.0 + rank * 10.0) * spread;
+        if ctx.storeys >= 26 && color::hash_seed(seed, 0x7A) % 4 == 0 {
+            drawn += 2.0;
+        }
+    }
+    let storeys_drawn = drawn.round().max(if real { 7.0 } else { 14.0 }) as i32;
+    let floor = if real { render::worldscale::STOREY_PX } else { 4 };
     let base_floors = match base {
         Base::None => 0,
         Base::StonePlinth => 1,
@@ -992,8 +1320,21 @@ fn pick_tower(ctx: &Ctx) -> Design {
         Base::Parking => 4,
     };
     // A raised plaza is a low public deck, not a storey: two more pixels.
-    let z_podium = base_floors * floor + if matches!(base, Base::RaisedPlaza) { 2 } else { 0 };
-    let body_floors = (storeys_drawn - base_floors).max(6);
+    let mut z_podium = base_floors * floor + if matches!(base, Base::RaisedPlaza) { 2 } else { 0 };
+    let mut body_floors = (storeys_drawn - base_floors).max(6);
+    if real {
+        // The base is a real height, not a count of window rows.
+        z_podium = match base {
+            Base::None => 0,
+            Base::StonePlinth => 8,
+            Base::RaisedPlaza => 12,
+            Base::ShopFront | Base::MallScreen => 36,
+            Base::Colonnade => 42,
+            Base::GlassLobby => 48,
+            Base::Parking => 60,
+        };
+        body_floors = (storeys_drawn - 1).max(6);
+    }
     let z_top = z_podium + body_floors * floor;
     // The crown's height is exact: every top draws inside `z_crown` (the draw
     // caps itself there), so the sprite box, the test and the shadow all agree.
@@ -1001,7 +1342,7 @@ fn pick_tower(ctx: &Ctx) -> Design {
         0
     } else {
         match top {
-        Top::FlatPlant => 11,
+        Top::FlatPlant | Top::VenueDeck => 11,
         Top::WaterTank => 11,
         Top::DecoSpire => ((z_top / 8).clamp(10, 20)) + 9,
         Top::PyramidCap => ((w.max(d) * 8.0) as i32 + 6).clamp(8, 18),
@@ -1020,7 +1361,8 @@ fn pick_tower(ctx: &Ctx) -> Design {
     };
     // The sprite box is 300 px: the body gives way before the crown, so the
     // tallest tower still draws inside its own height.
-    let z_top = z_top.min(290 - crown_h);
+    let crown_h = render::worldscale::vy(crown_h);
+    let z_top = z_top.min(if real { crate::catalogue::REAL_TOWER_BOX - 10 } else { 290 } - crown_h);
     let z_crown = z_top + crown_h;
 
     // The night look (round 2 item 3): most towers are windows only. A fifth
@@ -1044,7 +1386,17 @@ fn pick_tower(ctx: &Ctx) -> Design {
         )
         && color::hash_seed(seed, 0x95) % 4 == 0;
 
+    let variant_id = (color::hash_seed(seed, 0xD1A6) % 6) as u8;
+    let ornament = if matches!(facade, Facade::Balconies) {
+        Ornament::Balconies
+    } else if matches!(facade, Facade::PunchedStone | Facade::BrickTrim) && color::hash_seed(seed, 0x97) % 2 == 0 {
+        Ornament::Cornice
+    } else {
+        Ornament::None
+    };
+
     Design {
+        era: ctx.era,
         family: Family::Tower,
         base,
         body,
@@ -1071,9 +1423,13 @@ fn pick_tower(ctx: &Ctx) -> Design {
         plan: Plan::Box,
         roof: RoofForm::Flat,
         roof_mat: RoofMat::Membrane,
-        roof_tint: 0,
+        roof_tint: (color::hash_seed(seed, 0x99) % 16) as u8,
         finish: Finish::Panel,
-        paint: 0,
+        paint: (color::hash_seed(seed, 0x9B) % 12) as u8,
+        trim: (color::hash_seed(seed, 0x9D) % 8) as u8,
+        opening: OpeningStyle::Ribbon,
+        ornament,
+        variant_id,
         porch: 0,
         dormers: 0,
         bay: 0,
@@ -1084,60 +1440,82 @@ fn pick_tower(ctx: &Ctx) -> Design {
         eaves: 0,
         pitch: 0,
         wall: 0,
+        biome: ctx.biome,
+        front: ctx.front,
+        driveway: 0,
+        venue: 0,
+        shutters: None,
     }
 }
 
-/// How much a district builds in a material (D80 round 2 item 2: a modern
-/// downtown reads mostly glass — blue, green-blue, silver, near-black, the odd
-/// white panel — while stone, brick and terracotta live in the older core).
+/// How much a district builds in a material (D80 + B110: rich glass blues/teals,
+/// warm bronze/champagne, crisp white/silver, plus classic brick/terracotta high-rises).
 pub(crate) fn material_weight(style: BuildingStyle, m: Material) -> u32 {
     use Material::*;
     match style {
+        // B299b: glass was 22 of 35 weight points in the glass district; the
+        // ceiling cannot be met by a table that draws glass four times as often
+        // as stone, so the weights now favour the solid walls and let the 45 %
+        // budget be the thing that decides how much glass a downtown wears.
         BuildingStyle::ModernGlass => match m {
-            GlassBlue => 9,
-            GlassGreen => 7,
-            GlassGrey => 6,
+            GlassBlue => 5,
+            GlassGreen => 5,
+            GlassGrey => 2,
+            GlassBronze => 3,
             SilverSteel => 3,
-            BlackGranite => 4, // the near-black glass towers
-            WhitePanel => 1,
-            GlassBronze => 1,
-            Bronze | Champagne => 1,
+            WhitePanel => 3,
+            BlackGranite => 2,
+            Champagne => 2,
+            Bronze => 2,
+            Copper => 1,
+            Limestone => 3,
+            Concrete => 3,
+            Terracotta => 3,
+            Sandstone => 2,
+            RedBrick | BuffBrick => 2,
             _ => 1,
         },
         BuildingStyle::HighEnd => match m {
             Limestone => 4,
-            Champagne => 3,
-            WhitePanel => 3,
-            SilverSteel => 2,
-            GlassBlue => 2,
-            GlassGreen | BlackGranite | Sandstone | Copper | GlassGrey => 1,
+            Champagne => 4,
+            WhitePanel => 4,
+            Sandstone => 3,
+            SilverSteel => 3,
+            GlassBlue => 3,
+            GlassGreen | GlassBronze => 2,
+            Copper | Bronze | BuffBrick | BlackGranite => 2,
             _ => 1,
         },
         BuildingStyle::BrickMainStreet => match m {
-            RedBrick => 5,
-            BuffBrick => 4,
-            Brownstone => 2,
+            RedBrick => 6,
+            BuffBrick => 5,
+            Brownstone => 3,
             Limestone => 2,
-            Sandstone => 2,
-            _ => 1,
-        },
-        BuildingStyle::European => match m {
-            Sandstone => 4,
-            Limestone => 4,
-            BuffBrick => 2,
-            RedBrick => 2,
+            Sandstone => 3,
             Copper => 1,
             _ => 1,
         },
+        BuildingStyle::European => match m {
+            Sandstone => 5,
+            Limestone => 4,
+            BuffBrick => 3,
+            RedBrick => 3,
+            Copper => 2,
+            Champagne => 2,
+            _ => 1,
+        },
         BuildingStyle::Industrial => match m {
-            Concrete => 5,
-            SilverSteel => 2,
-            BlackGranite | Bronze => 1,
+            RedBrick => 4,
+            Concrete => 4,
+            SilverSteel => 3,
+            Bronze => 2,
+            BlackGranite => 2,
             _ => 1,
         },
         BuildingStyle::NewEngland | BuildingStyle::Suburban => match m {
-            RedBrick | WhitePanel => 3,
-            BuffBrick | Concrete => 2,
+            RedBrick | WhitePanel => 4,
+            BuffBrick | Limestone | Sandstone => 3,
+            Concrete => 1,
             _ => 1,
         },
     }
@@ -1202,7 +1580,10 @@ pub fn design_of(spec: &BuildingSpec) -> Option<Design> {
     if !generated {
         return None;
     }
-    Some(pick(&Ctx::of(spec)))
+    let mut d = pick(&Ctx::of(spec));
+    // B243 round 2: the theme the kit is drawing for dresses the design.
+    crate::theme::shape(&mut d);
+    Some(d)
 }
 
 /// The triple a touching neighbour must not share.
@@ -1214,6 +1595,11 @@ pub fn key_of(spec: &BuildingSpec) -> Option<DesignKey> {
 /// which of the touching neighbours already wear that key), step the seed until
 /// it does not. `None` means no change is needed (or none was found in a dozen
 /// tries, in which case the caller keeps the lot as it is).
+///
+/// B299: `lots` uses [`nudge_seed_spread`] now, which also steps when the
+/// district has worn a look out and has a fallback instead of giving up. This one
+/// stays for the older neighbour tests and for callers that only have a yes/no
+/// rule.
 pub fn nudge_seed(spec: &BuildingSpec, mut clash: impl FnMut(DesignKey) -> bool) -> Option<u64> {
     if design_of(spec).is_none() {
         return None;
@@ -1223,11 +1609,114 @@ pub fn nudge_seed(spec: &BuildingSpec, mut clash: impl FnMut(DesignKey) -> bool)
         return None;
     }
     let mut seed = spec.seed;
-    for _ in 0..12 {
-        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    for step in 1..=40u64 {
+        seed = seed
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(7)
+            .wrapping_add(step.wrapping_mul(0x517C_C1B7_2722_0A95));
         let mut c = base;
         c.seed = seed;
         if !clash(pick(&c).key()) {
+            return Some(seed);
+        }
+    }
+    None
+}
+
+/// As [`nudge_seed`], for B299's repeat rule: the design must not repeat its
+/// [`VisualKey`] within reach of the lot or more often than a district allows
+/// (`clash`). When no free variant turns up in `TRIES` steps the pick goes to the
+/// best-scored one instead — `score` is (how many lots within reach already wear
+/// the look, how many in the district do), lower is better, so a crowded
+/// district first keeps a skin away from itself and only then spreads the count.
+/// Ties go to the first step, so the result is a pure function of the seed and
+/// the same answers. `None` means the lot keeps its seed.
+pub fn nudge_seed_spread(
+    spec: &BuildingSpec,
+    mut clash: impl FnMut(DesignKey) -> bool,
+    mut score: impl FnMut(DesignKey) -> (u16, u16),
+) -> Option<u64> {
+    const TRIES: u64 = 96;
+    if design_of(spec).is_none() {
+        return None;
+    }
+    let base = Ctx::of(spec);
+    if !clash(pick(&base).key()) {
+        return None;
+    }
+    let mut best: Option<((u16, u16), u64)> = None;
+    let mut seed = spec.seed;
+    for step in 1..=TRIES {
+        seed = seed
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(7)
+            .wrapping_add(step.wrapping_mul(0x517C_C1B7_2722_0A95));
+        let mut c = base;
+        c.seed = seed;
+        let k = pick(&c).key();
+        if !clash(k) {
+            return Some(seed);
+        }
+        let n = score(k);
+        if best.is_none_or(|(bn, _)| n < bn) {
+            best = Some((n, seed));
+        }
+    }
+    best.map(|(_, seed)| seed)
+}
+
+/// B299a: step the seed until the drawn crown is anything but the plain flat
+/// plant deck — a roof garden, a lantern, a ring, a spire, a ziggurat, a water
+/// tank, or a pitched roof, which a block draws instead of a crown at all.
+///
+/// This exists because the neighbour rule has its own fallback: in a big district
+/// every skin is worn out, the search hands back the least-worn one, and that can
+/// be a flat deck again. When the district's tall skyline is at its flat-deck
+/// ceiling the crown wins over the rare repeated skin (the two crowns differ
+/// anyway, so the skin is not the same building).
+pub fn nudge_crown(spec: &BuildingSpec) -> Option<u64> {
+    nudge_tall(spec, |d| {
+        !(d.top == Top::FlatPlant && (d.family == Family::Tower || d.roof == RoofForm::Flat))
+    })
+}
+
+/// B299b: does a design read as a glass or metal curtain wall? That is what a
+/// district's tall-lot ceiling counts. Stone, brick, precast concrete,
+/// terracotta, dark bronze and white panel are the solid walls the brief wants
+/// on the rest, so a bronze or white *punched* tower is not glass: the material
+/// alone would misclassify it.
+pub fn wall_glassy(key: &DesignKey) -> bool {
+    let glass = matches!(
+        key.material,
+        Material::GlassBlue | Material::GlassGreen | Material::GlassGrey | Material::GlassBronze
+    );
+    let curtain = matches!(
+        key.facade,
+        Facade::Curtain | Facade::VerticalFins | Facade::Diagrid | Facade::Exoskeleton | Facade::Louvres
+    );
+    glass || curtain
+}
+
+/// B299b: step the seed until the design passes every tall-lot gate the caller
+/// names (`ok`). The crown ceiling and the glass ceiling answer the same
+/// question — "may this tall lot wear this look?" — so one walk serves both, and
+/// a lot can never leave the flat deck by landing on a curtain wall (or the
+/// other way round). `None` keeps the lot's own seed.
+pub fn nudge_tall(spec: &BuildingSpec, mut ok: impl FnMut(&Design) -> bool) -> Option<u64> {
+    const TRIES: u64 = 96;
+    if design_of(spec).is_none() {
+        return None;
+    }
+    let base = Ctx::of(spec);
+    let mut seed = spec.seed;
+    for step in 1..=TRIES {
+        seed = seed
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(7)
+            .wrapping_add(step.wrapping_mul(0x517C_C1B7_2722_0A95));
+        let mut c = base;
+        c.seed = seed;
+        if ok(&pick(&c)) {
             return Some(seed);
         }
     }

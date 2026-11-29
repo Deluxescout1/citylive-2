@@ -107,6 +107,8 @@ fn updater<'a>(t: &'a dyn Transport, dir: &Path, plat: Platform, current: &str) 
         platform: Some(plat),
         current: Version::parse(current).unwrap(),
         api_url: API_URL.to_string(),
+        kind: kind::Kind::SelfUpdating,
+        os: String::new(),
     }
 }
 
@@ -374,6 +376,7 @@ fn a_corrupted_staged_file_is_not_applied() {
 fn a_development_build_does_not_update_itself() {
     // The test binary lives in a target directory, not an install.
     assert!(!apply::is_installed_copy());
+    assert_eq!(kind::detect(), kind::Kind::Dev);
     assert_eq!(apply::apply_at_start(true), apply::Applied::Nothing);
 }
 
@@ -384,4 +387,294 @@ fn state_survives_garbage() {
     assert_eq!(state::load(&d), State::default());
     std::fs::write(d.join("state.json"), r#"{"latest":"1.2.3","future_field":1}"#).unwrap();
     assert_eq!(state::load(&d).latest.as_deref(), Some("1.2.3"));
+}
+
+// ------------------------------------------------------------------ B239
+
+#[test]
+fn install_kinds_are_told_apart() {
+    use kind::{classify, Kind, Pkg};
+    let user = Path::new("/home/u/.local/share/citylive-2");
+    let deb = |_: &Path| Some(Pkg::Deb);
+    let none = |_: &Path| None;
+    assert_eq!(classify(&user.join("bin/citylive-iso"), user, false, &none), Kind::SelfUpdating);
+    assert_eq!(classify(Path::new("/usr/lib/citylive-2/bin/citylive-iso"), user, false, &deb), Kind::Package(Pkg::Deb));
+    assert_eq!(classify(Path::new("/opt/citylive-2/citylive-iso"), user, false, &none), Kind::Package(Pkg::Other));
+    assert_eq!(classify(Path::new("/srv/x/target/release/citylive-iso"), user, false, &none), Kind::Dev);
+    // An unpacked tarball run in place.
+    let d = tmpdir("portable");
+    std::fs::create_dir_all(d.join("bin")).unwrap();
+    std::fs::write(d.join("install.sh"), "").unwrap();
+    std::fs::write(d.join("VERSION"), "0.3.0").unwrap();
+    assert_eq!(classify(&d.join("bin/citylive-iso"), user, false, &none), Kind::Portable);
+    // Windows: the installer leaves Uninstall.exe beside the program.
+    std::fs::write(d.join("bin/Uninstall.exe"), "").unwrap();
+    assert_eq!(classify(&d.join("bin/citylive.exe"), user, true, &none), Kind::SelfUpdating);
+    assert_eq!(classify(Path::new("C:/zip/citylive.exe"), user, true, &none), Kind::Portable);
+}
+
+#[test]
+fn package_installs_get_their_distros_command() {
+    use kind::{upgrade_command, Pkg};
+    assert!(upgrade_command(Pkg::Deb, "ubuntu debian").contains("apt install --only-upgrade citylive-2"));
+    assert!(upgrade_command(Pkg::Rpm, "fedora").contains("dnf upgrade"));
+    assert!(upgrade_command(Pkg::Rpm, "opensuse-tumbleweed suse opensuse").contains("zypper"));
+    assert!(upgrade_command(Pkg::Pacman, "arch").contains("-Syu citylive-2"));
+    assert!(kind::Kind::Portable.how_to_update("").contains("/releases"));
+}
+
+#[test]
+fn a_package_install_is_told_not_updated() {
+    let plat = Platform::LinuxX64;
+    let d = tmpdir("pkg");
+    let t = world_with(plat, "v0.4.0", true);
+    let mut u = updater(&t, &d, plat, "0.3.0");
+    u.kind = kind::Kind::Package(kind::Pkg::Rpm);
+    u.os = "fedora".into();
+    match u.run(1_000, false) {
+        Outcome::Available { version, how } => {
+            assert_eq!(version, "0.4.0");
+            assert!(how.contains("dnf upgrade --refresh citylive-2"), "{how}");
+        }
+        o => panic!("expected Available, got {o:?}"),
+    }
+    assert!(!t.urls().iter().any(|u| u.contains("objects.") || u.ends_with("SHA256SUMS")), "nothing downloaded");
+    assert!(state::load(&d).staged.is_none());
+    let n = news::load(&d);
+    assert!(n.notices.iter().any(|x| x.key == "available" && x.text.contains("0.4.0 is available")));
+}
+
+#[test]
+fn plain_http_is_only_for_a_local_test_server() {
+    use transport::plain_http_allowed as ok;
+    assert!(ok("http://127.0.0.1:8765/repos/x/releases/latest"));
+    assert!(ok("http://localhost/x"));
+    assert!(ok("http://10.0.2.2:8765/x"), "the VM's host");
+    assert!(!ok("http://example.com/x"));
+    assert!(!ok("http://192.168.1.10/x"));
+    assert!(!ok("https://127.0.0.1/x"));
+    assert!(transport::PlainHttp.get("http://example.com/x", &[], 10).is_err());
+    assert_eq!(transport::host_of("http://10.0.2.2:8765/a/b").as_deref(), Some("10.0.2.2:8765"));
+}
+
+#[test]
+fn plain_http_talks_to_a_local_server() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = s.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        s.write_all(b"HTTP/1.0 200 OK\r\nETag: \"e1\"\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+        req
+    });
+    let r = transport::PlainHttp
+        .get(&format!("http://127.0.0.1:{port}/repos/a/b"), &[("Accept", "application/vnd.github+json")], 100)
+        .unwrap();
+    assert_eq!((r.status, r.body.as_slice(), r.etag.as_deref()), (200, &b"hello"[..], Some("\"e1\"")));
+    let req = h.join().unwrap();
+    assert!(req.starts_with("GET /repos/a/b HTTP/1.1\r\n") && req.contains("Accept: application/vnd.github+json"));
+    // A short body is refused like the HTTPS client does.
+    assert!(transport::parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc").is_err());
+}
+
+#[test]
+fn whats_new_highlights_come_from_the_release_notes() {
+    let body = "## Citylive 2 0.4.0\n\nThe big one.\n\n- **Auto-update** that rolls back\n* Trains at night\n- `Settings` page\n";
+    assert_eq!(news::highlights(body, 5), vec!["Auto-update that rolls back", "Trains at night", "Settings page"]);
+    assert_eq!(news::highlights(body, 1).len(), 1);
+    assert_eq!(news::highlights("# Title\nJust fixes.\n", 5), vec!["Just fixes."]);
+    let (t, b) = news::whats_new_text(&news::WhatsNew { version: "0.4.0".into(), highlights: vec!["A".into()], shown: false });
+    assert!(t.contains("0.4.0") && b.contains("• A"));
+}
+
+#[test]
+fn a_notice_is_announced_once_per_text() {
+    let mut n = news::News::default();
+    n.notice("available", "v1");
+    n.notices[0].shown = true;
+    n.notice("available", "v1");
+    assert!(n.notices[0].shown, "same text: not again");
+    n.notice("available", "v2");
+    assert_eq!(n.notices.len(), 1);
+    assert!(!n.notices[0].shown, "new text: announce");
+    n.clear("available");
+    assert!(n.notices.is_empty());
+}
+
+#[test]
+fn stamps_are_utc_dates() {
+    assert_eq!(trial::stamp(0), "1970-01-01 00:00:00");
+    assert_eq!(trial::stamp(1_795_000_000), "2026-11-18 11:06:40");
+}
+
+/// A per-user install in a temp folder: `<d>/data/citylive-2` holding
+/// `new_ver`, and its backup `<d>/cache/prev` holding `old_ver` with the real
+/// install.sh, so restoring runs the shipped script.
+fn fake_install(d: &Path, old_ver: &str, new_ver: &str) -> trial::Trial {
+    let data = d.join("data/citylive-2");
+    let prev = d.join("cache/prev");
+    for (root, ver) in [(&data, new_ver), (&prev, old_ver)] {
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("VERSION"), format!("{ver}\n")).unwrap();
+        let script = format!("#!/bin/sh\necho {ver} >> \"{}\"\n", d.join("started").display());
+        for b in ["citylive-iso", "citylive-iso-settings"] {
+            std::fs::write(root.join("bin").join(b), &script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(root.join("bin").join(b), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+    let repo_install = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    std::fs::copy(repo_install, prev.join("install.sh")).unwrap();
+    trial::Trial {
+        version: new_ver.into(),
+        from: old_ver.into(),
+        started: trial::now(),
+        install_dir: data.to_string_lossy().into(),
+        prev: prev.to_string_lossy().into(),
+        exe: data.join("bin/citylive-iso").to_string_lossy().into(),
+        env: vec![
+            ("HOME".into(), d.join("home").to_string_lossy().into()),
+            ("XDG_CONFIG_HOME".into(), d.join("config").to_string_lossy().into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ],
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_version_restarted_while_on_trial_rolls_back_by_itself() {
+    let d = tmpdir("selfroll");
+    let cache = d.join("cache");
+    let t = fake_install(&d, "0.0.1", VERSION);
+    trial::save(&cache, &t).unwrap();
+    // First start: on trial, health written.
+    assert_eq!(trial::on_start(&cache), trial::OnStart::OnTrial);
+    let t1 = trial::load(&cache).unwrap();
+    assert_eq!((t1.starts, t1.health.as_ref().map(|h| h.pid)), (1, Some(std::process::id())));
+    // Second start before it was confirmed: it crashed and was restarted.
+    match trial::on_start(&cache) {
+        trial::OnStart::RolledBack(exe) => assert_eq!(exe, Path::new(&t.exe)),
+        o => panic!("expected a rollback, got {o:?}"),
+    }
+    let data = Path::new(&t.install_dir);
+    assert_eq!(std::fs::read_to_string(data.join("VERSION")).unwrap().trim(), "0.0.1", "old version back");
+    assert!(trial::load(&cache).is_none(), "trial over");
+    let st = state::load(&cache);
+    assert!(st.bad.contains(&VERSION.to_string()), "marked bad");
+    assert!(st.last_error.unwrap().contains("rolled back"));
+    let n = news::load(&cache);
+    assert!(n.notices.iter().any(|x| x.key == "rollback" && x.text.contains("went back to 0.0.1")));
+    assert_eq!(n.last_run.as_deref(), Some("0.0.1"));
+    let log = std::fs::read_to_string(cache.join("update.log")).unwrap();
+    assert!(log.contains("rolling back") && log.contains("restarted"), "{log}");
+    // Nothing leaked into a real home: install.sh used the trial's folders.
+    assert!(d.join("home/.local/bin/citylive-2").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_watchdog_rolls_back_a_version_that_never_starts() {
+    let d = tmpdir("watchdead");
+    let cache = d.join("cache");
+    let mut t = fake_install(&d, "0.0.1", "9.9.9");
+    // The process that exec'd the new binary is gone and never wrote health.
+    let mut c = std::process::Command::new("true").spawn().unwrap();
+    t.pid = c.id();
+    c.wait().unwrap();
+    t.pid_follows = true;
+    trial::save(&cache, &t).unwrap();
+    assert_eq!(trial::watch_with(&cache, std::time::Duration::from_millis(20)), 1);
+    assert_eq!(std::fs::read_to_string(Path::new(&t.install_dir).join("VERSION")).unwrap().trim(), "0.0.1");
+    assert!(state::load(&cache).bad.contains(&"9.9.9".to_string()));
+    // ...and starts the old version again.
+    let started = d.join("started");
+    for _ in 0..100 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&started).unwrap().trim(), "0.0.1");
+    let log = std::fs::read_to_string(cache.join("update.log")).unwrap();
+    assert!(log.contains("exited before it started"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_watchdog_rolls_back_a_crash_and_keeps_a_survivor() {
+    // Crash: health written, then the process died.
+    let d = tmpdir("watchcrash");
+    let cache = d.join("cache");
+    let mut t = fake_install(&d, "0.0.1", "9.9.8");
+    let mut c = std::process::Command::new("true").spawn().unwrap();
+    t.health = Some(trial::Health { pid: c.id(), started: trial::now() - 30 });
+    c.wait().unwrap();
+    trial::save(&cache, &t).unwrap();
+    assert_eq!(trial::watch_with(&cache, std::time::Duration::from_millis(20)), 1);
+    // The count is whole seconds between two clock reads (the health line's
+    // stamp and the watchdog's tick), so it is 30 or, when the second ticks
+    // over in between, one or two more on a busy machine.
+    let log = std::fs::read_to_string(cache.join("update.log")).unwrap();
+    let stopped: i64 = log
+        .split("the new version stopped ")
+        .nth(1)
+        .and_then(|rest| rest.split(" s after starting").next())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no stop time in the log:\n{log}"));
+    assert!((30..=32).contains(&stopped), "stopped {stopped} s after starting:\n{log}");
+
+    // Survivor: alive past the watch window.
+    let d2 = tmpdir("watchok");
+    let cache2 = d2.join("cache");
+    let mut t2 = fake_install(&d2, "0.0.1", "9.9.7");
+    let mut c2 = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    t2.health = Some(trial::Health { pid: c2.id(), started: trial::now() });
+    t2.started = trial::now() - trial::WATCH_MAX_SECS - 1;
+    trial::save(&cache2, &t2).unwrap();
+    assert_eq!(trial::watch_with(&cache2, std::time::Duration::from_millis(20)), 0);
+    let _ = c2.kill();
+    let _ = c2.wait();
+    assert!(trial::load(&cache2).is_none());
+    assert_eq!(std::fs::read_to_string(Path::new(&t2.install_dir).join("VERSION")).unwrap().trim(), "9.9.7", "kept");
+}
+
+#[test]
+fn a_confirmed_update_ends_the_trial_and_drops_the_backup() {
+    let d = tmpdir("confirm");
+    let t = fake_install(&d, "0.0.1", VERSION);
+    let cache = d.join("cache");
+    trial::save(&cache, &t).unwrap();
+    assert_eq!(trial::confirm(&cache).as_deref(), Some("0.0.1"));
+    assert!(trial::load(&cache).is_none());
+    assert!(!Path::new(&t.prev).exists());
+    assert_eq!(trial::confirm(&cache), None, "only once");
+}
+
+#[test]
+fn a_trial_for_another_version_is_left_alone() {
+    let d = tmpdir("othertrial");
+    let t = fake_install(&d, "0.0.1", "9.9.9");
+    let cache = d.join("cache");
+    trial::save(&cache, &t).unwrap();
+    // The old version (or the watchdog) starting does not count as a start.
+    assert_eq!(trial::on_start(&cache), trial::OnStart::Normal);
+    assert_eq!(trial::load(&cache).unwrap().starts, 0);
+}
+
+#[test]
+fn the_backup_has_the_tarball_layout() {
+    let d = tmpdir("backup");
+    let t = fake_install(&d, "0.0.1", "0.0.2");
+    let prev2 = d.join("prev2");
+    trial::backup(Path::new(&t.install_dir), &prev2, false).unwrap();
+    assert!(prev2.join("bin/citylive-iso").is_file());
+    assert_eq!(std::fs::read_to_string(prev2.join("VERSION")).unwrap().trim(), "0.0.2");
+    assert!(trial::backup(&d.join("nothing-here"), &d.join("prev3"), false).is_err());
 }

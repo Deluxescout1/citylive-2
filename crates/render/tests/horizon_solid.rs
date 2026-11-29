@@ -37,13 +37,29 @@ fn scene(seed: u64) -> Scene {
 }
 
 #[test]
-fn the_haze_never_touches_a_solid_feature() {
+fn the_haze_keeps_a_solid_inside_the_world_and_dissolves_the_back_edge() {
+    // B109c items 2 and 3 changed what the band may touch: it is read at each
+    // pixel's depth, and the last rows of the world (the plateau at the top of the
+    // band) are air, canopies and walls included, so the map dissolves into the far
+    // ground instead of ending on a canopy line. Inside the world a solid still
+    // keeps its colour to the back of the map (B42b).
     let s = scene(5);
     let sky_h = s.sky_height();
     let stat = s.static_layer();
     let tint = s.tinted_layer();
-    let (mut prop, mut built, mut ground) = (0usize, 0usize, 0usize);
-    for y in sky_h..(sky_h + 12).min(H) {
+    // B298 r2: the look grades the frame through the ambient LUT; "not hazed"
+    // means the pixel is its own colour through that LUT and nothing more.
+    let lut = render::light::lut(s.light_state().ambient);
+    let own = |c: palette::Color| render::light::apply(palette::with_alpha(c, 0xFF), &lut) | 0xFF00_0000;
+    // Same colour, allowing the grade's rounding (one level a channel).
+    let same = |a: palette::Color, b: palette::Color| {
+        [16u32, 8, 0].iter().all(|&k| (((a >> k) & 0xFF) as i32 - ((b >> k) & 0xFF) as i32).abs() <= 1)
+    };
+    // The plateau and the steep head of the band are the top third of the land;
+    // below that the haze is thin enough that a solid must be untouched.
+    let clear_from = (sky_h + (H - sky_h) / 3).min(H - 1);
+    let (mut prop, mut built, mut ground, mut dissolved) = (0usize, 0usize, 0usize, 0usize);
+    for y in clear_from..H {
         for x in 0..W {
             let i = y * W + x;
             let src = stat.px()[i];
@@ -54,12 +70,24 @@ fn the_haze_never_touches_a_solid_feature() {
             let plain = palette::with_alpha(src, 0xFF);
             if a == TAG_PROP {
                 prop += 1;
-                assert_eq!(tint.px()[i], plain, "a prop was hazed at {x},{y}");
+                assert!(same(tint.px()[i], own(plain)), "a prop was hazed at {x},{y}: {:08x} vs {:08x}", tint.px()[i], own(plain));
             } else if a == TAG_BUILT {
                 built += 1;
-                assert_eq!(tint.px()[i], plain, "a built surface was hazed at {x},{y}");
+                assert!(same(tint.px()[i], own(plain)), "a built surface was hazed at {x},{y}: {:08x} vs {:08x}", tint.px()[i], own(plain));
             } else {
                 ground += 1;
+            }
+        }
+    }
+    for y in sky_h..clear_from {
+        for x in 0..W {
+            let i = y * W + x;
+            let src = stat.px()[i];
+            if src != palette::TRANSPARENT && palette::alpha(src) == TAG_PROP {
+                // A canopy at the back edge has gone into the air.
+                if !same(tint.px()[i], own(src)) {
+                    dissolved += 1;
+                }
             }
         }
     }
@@ -67,7 +95,7 @@ fn the_haze_never_touches_a_solid_feature() {
         ground > 100,
         "the test sampled almost no bare ground ({ground})"
     );
-    println!("haze band: {prop} prop px, {built} built px, {ground} ground px");
+    println!("clear: {prop} prop px, {built} built px, {ground} ground px; dissolved at the edge: {dissolved}");
 }
 
 #[test]

@@ -15,6 +15,8 @@ fn light() -> Light {
 
 fn spec(f: Family, seed: u64, storeys: u8, style: BuildingStyle) -> BuildingSpec {
     BuildingSpec {
+        roof_venue: 0,
+        arch: 0,
         building_type: None,
         function: f.function(),
         landmark_kind: None,
@@ -27,6 +29,8 @@ fn spec(f: Family, seed: u64, storeys: u8, style: BuildingStyle) -> BuildingSpec
         seed: 0x9E37_79B9u64.wrapping_mul(seed + 1) ^ 0x5DEE_CE66,
         variant: ((seed * 37 + 11) % 251) as u8,
         biome: buildkit::BiomeStyle::Temperate,
+        front: 1,
+        driveway: 0,
     }
 }
 

@@ -13,7 +13,7 @@ pub(crate) const FEST_COLS: [Color; 5] = [
 /// A stall about 20 px wide and 17 tall: a striped awning on two poles over a
 /// laden table. Bigger than the old 11-px stall, which read as a smudge at 1x.
 pub fn stall(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u8) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (bx, by) = cam.project(x, y, base);
     let (bx, by) = (bx as i32, by as i32);
     let cloth = FEST_COLS[v as usize % 4];
@@ -57,7 +57,7 @@ pub fn stall(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u
 
 /// A post for bunting or lanterns, `h` px tall.
 pub fn post(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, h: i32) {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let a = cam.project(x, y, base);
     let b = cam.project(x, y, base + h);
     fb.line(a, b, palette::rgb(0x4a, 0x3c, 0x30));
@@ -68,7 +68,7 @@ pub fn post(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, h: i3
 /// lights, two speaker stacks and a drum kit. The rectangle is the deck on the
 /// ground; it faces +y. Returns the deck's height in px (the band stands on it).
 pub fn stage(fb: &mut Framebuffer, cam: &Camera, (x0, y0, x1, y1): (f32, f32, f32, f32), level: u8) -> i32 {
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let deck_h = 8;
     let wood = palette::rgb(0x9a, 0x78, 0x52);
     let dark = palette::rgb(0x2a, 0x2c, 0x38);
@@ -216,7 +216,7 @@ impl Square {
 /// The plaza dressed for a festival and/or the night market (static layer).
 pub fn festival_static(fb: &mut Framebuffer, cam: &Camera, sq: &Square, dress: Dress) {
     let lvl = sq.level;
-    let base = lvl as i32 * crate::iso::HEIGHT_UNIT;
+    let base = lvl as i32 * crate::iso::height_unit();
     let sides = sq.sides();
     for side in &sides {
         for &(px, py) in side {
@@ -231,8 +231,11 @@ pub fn festival_static(fb: &mut Framebuffer, cam: &Camera, sq: &Square, dress: D
         }
         stage(fb, cam, sq.stage_rect(), lvl);
     }
-    for (i, &(x, y)) in sq.stall_spots(dress.night_market && !dress.festival).iter().enumerate() {
-        stall(fb, cam, x, y, lvl, i as u8);
+    // B212: at the Christmas market the huts (drawn per frame) take the spots.
+    if !dress.xmas {
+        for (i, &(x, y)) in sq.stall_spots(dress.night_market && !dress.festival).iter().enumerate() {
+            stall(fb, cam, x, y, lvl, i as u8);
+        }
     }
     if dress.night_market {
         let c = [palette::rgb(0x5a, 0x46, 0x32)];
@@ -248,7 +251,7 @@ pub fn night_lights(fb: &mut Framebuffer, cam: &Camera, sq: &Square, dress: Dres
     if !dress.night_market {
         return;
     }
-    let base = sq.level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = sq.level as i32 * crate::iso::height_unit();
     let cols = [
         palette::rgb(0xff, 0x5a, 0x3a),
         palette::rgb(0xff, 0xb0, 0x40),
@@ -280,7 +283,7 @@ pub fn gameday_static(fb: &mut Framebuffer, cam: &Camera, sq: &Square) {
 /// also ties a cluster of balloons to each banner pole.
 pub fn banner_dress(fb: &mut Framebuffer, cam: &Camera, sq: &Square, two: [Color; 2], balloons: bool) {
     let lvl = sq.level;
-    let base = lvl as i32 * crate::iso::HEIGHT_UNIT;
+    let base = lvl as i32 * crate::iso::height_unit();
     let cols = [two[0], palette::rgb(0xf4, 0xf4, 0xf4), two[1]];
     let sides = sq.sides();
     for side in &sides {

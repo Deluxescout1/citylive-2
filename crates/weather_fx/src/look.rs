@@ -21,28 +21,87 @@ use crate::Fx;
 /// How fast the roads dry out (1 = bone dry), and how fast they soak.
 const DRY_PER_SEC: f32 = 1.0 / 300.0;
 const SOAK_PER_SEC: f32 = 1.0 / 120.0;
-/// B76: snow settles over hours and melts over days. It used to reach full
-/// cover in fifteen minutes of snow and be gone in half an hour, which read as
-/// a switch, not a winter. Six hours to a full cover, two days to melt.
-const SETTLE_PER_SEC: f32 = 1.0 / 21_600.0;
-const MELT_PER_SEC: f32 = 1.0 / 172_800.0;
+/// B153a: snow lies by depth. 8 cm is a full white cover (a deck, a lawn, a
+/// roof are all hidden by then); the rate of fall comes from Open-Meteo's
+/// `snowfall` (cm in the last hour) or, if it is missing, from the code's own
+/// degree. A moderate fall (1 cm/h) is a full cover in eight hours; a heavy
+/// one (2.5 cm/h) in about three.
+const FULL_CM: f32 = 8.0;
+/// B153a: a thaw takes about a centimetre a day off per °C above freezing (the
+/// degree-day rule): +5 °C is 5 cm a day, so a full 8 cm cover is gone in a day
+/// and a half, and +1 °C takes a week.
+const MELT_CM_H_PER_C: f32 = 0.045;
+/// Frozen snow sublimates and settles a little: cm per hour below 0 °C.
+const SETTLE_CM_H: f32 = 0.03;
 /// B76: a dry spell is 3 days of no rain to start showing and 4 more to be a
 /// drought (the grass in the parks goes patchy yellow).
 const DRY_START_SEC: f32 = 3.0 * 86_400.0;
 const DRY_FULL_SEC: f32 = 4.0 * 86_400.0;
+
+/// B153a: the rate of snowfall (cm/h) a snapshot implies.
+pub fn snow_rate_cm_h(wx: &Weather) -> f32 {
+    use world::weather::{Condition as C, Degree as D};
+    let f = wx.flags();
+    if !f.snow {
+        return 0.0;
+    }
+    if let Some(r) = wx.snow {
+        if r > 0.0 {
+            return r;
+        }
+    }
+    let base = match wx.condition() {
+        C::Snow(D::Light) | C::SnowShowers(D::Light) => 0.3,
+        C::Snow(D::Moderate) => 1.0,
+        C::Snow(D::Heavy) | C::SnowShowers(D::Heavy) => 2.5,
+        C::SnowGrains => 0.2,
+        _ => 0.8,
+    };
+    if f.showers { base * 0.6 } else { base }
+}
+
+/// B153a: how much of a snowfall sticks. Wet snow at the freezing point lies
+/// poorly; above ~3.5 °C it does not lie at all.
+pub fn stick(tc: f32) -> f32 {
+    if tc <= 0.5 {
+        1.0
+    } else if tc >= 3.5 {
+        0.0
+    } else {
+        1.0 - (tc - 0.5) / 3.0
+    }
+}
 
 /// Weather with a memory.
 #[derive(Debug, Clone, Copy)]
 pub struct WeatherBook {
     /// Roads wetness, 0..1.
     pub wet: f32,
-    /// Snow lying on the ground and roofs, 0..1.
+    /// Snow lying on the ground and roofs, 0..1 (a full white cover at 8 cm).
     pub snow_cover: f32,
+    /// D140: the standing pack in cm, uncapped — what the drawing is to scale
+    /// against (3 in a man's ankle, 12 his shin, 24 his knee).
+    pub depth_cm: f32,
+    /// B153a: glaze ice lying on everything (freezing rain), 0..1.
+    pub glaze: f32,
+    /// B153a: slush where snow is melting, 0..1.
+    pub slush: f32,
+    /// B153a: hailstones on the ground, 0..1.
+    pub hail_cover: f32,
+    /// B153a: rime on trees and fences, 0..1.
+    pub rime: f32,
+    /// B207: hours since snow last fell on the pack that lies now (0 while it
+    /// snows; the snowmen go up the day after).
+    pub snow_age_h: f32,
     /// Seconds since the last rain (B76).
     dry_secs: f64,
     /// Frost on the grass, 0..1, set from the hour and the temperature by the
     /// caller (B76).
     frost: f32,
+    /// B153a: dew on the grass, 0..1, set by the caller (calm clear morning).
+    dew: f32,
+    /// Has the first update run (and assumed two hours of history)?
+    started: bool,
     /// The last look handed to the renderer.
     pub look: WeatherLook,
     /// B67: the look follows the forecast through a spring (see [`crate::ease`]).
@@ -54,8 +113,16 @@ impl Default for WeatherBook {
         Self {
             wet: 0.0,
             snow_cover: 0.0,
+            depth_cm: 0.0,
+            glaze: 0.0,
+            slush: 0.0,
+            hail_cover: 0.0,
+            rime: 0.0,
+            snow_age_h: 0.0,
             dry_secs: 0.0,
             frost: 0.0,
+            dew: 0.0,
+            started: false,
             look: WeatherLook::default(),
             ease: crate::ease::LookEase::default(),
         }
@@ -69,10 +136,52 @@ impl WeatherBook {
         self.frost = frost.clamp(0.0, 1.0);
     }
 
+    /// B153a: dew on the grass (a calm, clear, mild morning), 0..1.
+    pub fn set_dew(&mut self, dew: f32) {
+        self.dew = dew.clamp(0.0, 1.0);
+    }
+
     /// Advance the book by `dt` seconds of a weather snapshot and return the look.
+    ///
+    /// The first call assumes the weather has been what it is now for the last
+    /// two hours (a wallpaper started in a snowfall is not bare ground).
     pub fn update(&mut self, dt: f32, wx: &Weather) -> WeatherLook {
+        if !self.started {
+            self.started = true;
+            for _ in 0..1440 {
+                self.step(5.0, wx);
+            }
+            // D140: a wallpaper that starts in winter adopts the reported pack
+            // (the two hours of assumed history say nothing about a metre of
+            // snow that fell last night).
+            if let Some(d) = wx.snow_depth {
+                if d > self.depth_cm {
+                    self.depth_cm = d;
+                    self.snow_cover = (d / FULL_CM).min(1.0);
+                }
+            }
+        }
+        let raw = self.step(dt, wx);
+        self.look = self.ease.step(&raw, dt.clamp(0.0, 5.0));
+        self.look
+    }
+
+    /// A book that starts empty: no assumed history (tests, the weather lab).
+    pub fn fresh() -> Self {
+        Self { started: true, ..Self::default() }
+    }
+
+    /// The raw (un-eased) look this snapshot makes of the book now.
+    pub fn raw_look(&self, wx: &Weather) -> WeatherLook {
+        let mut b = *self;
+        b.step(0.0, wx)
+    }
+
+    /// Advance the book's memory by `dt` and return the raw look.
+    fn step(&mut self, dt: f32, wx: &Weather) -> WeatherLook {
         let dt = dt.clamp(0.0, 5.0);
         let f = wx.flags();
+        let tc = wx.temp_c();
         let raining = f.rain || f.drizzle || f.thunder;
         if raining {
             self.wet = (self.wet + dt * SOAK_PER_SEC * 4.0).min(1.0);
@@ -81,27 +190,97 @@ impl WeatherBook {
             self.wet = (self.wet - dt * DRY_PER_SEC).max(0.0);
             self.dry_secs += dt as f64;
         }
-        // A reported snow depth wins; otherwise it settles while it snows.
-        // B76: 20 cm is a full cover, so a 6 cm forecast starts as a thin layer
-        // and thickens while it keeps snowing.
-        let depth = wx.snow.unwrap_or(0.0);
-        let target_from_depth = (depth / 0.20).clamp(0.0, 1.0);
-        if f.snow {
-            self.snow_cover = (self.snow_cover + dt * SETTLE_PER_SEC).min(1.0);
-        } else {
-            self.snow_cover = (self.snow_cover - dt * MELT_PER_SEC).max(0.0);
-        }
-        self.snow_cover = self.snow_cover.max(target_from_depth);
-        if wx.temp > 4.0 {
-            // Above 4 °C it is not lying for long — but a thaw still takes a
-            // day or two (B76), not an afternoon.
-            self.snow_cover = (self.snow_cover - dt * MELT_PER_SEC * 0.5).max(0.0);
-        }
-        let drought = (((self.dry_secs - DRY_START_SEC as f64) / DRY_FULL_SEC as f64) as f32).clamp(0.0, 1.0);
 
+        // ---- snow: the pack in cm, D140. Built from the rate of fall and the
+        // temperature, melted by the degree-day rule (more with rain, more in
+        // sun on a clear sky), packed down by rain, settled a little under
+        // its own weight below freezing. `snow_cover` is the *look* (a full
+        // white cover at 8 cm); `depth_cm` is the truth the drawing scales.
+        let hours = dt / 3600.0;
+        let rate = snow_rate_cm_h(wx);
+        let stuck = rate * stick(tc);
+        // Wet snow that does not lie is slush on the roads.
+        let wet_snow = rate > 0.0 && tc > 0.0 && tc < 5.0;
+        let sun = (100.0 - wx.cloud.clamp(0.0, 100.0)) / 100.0;
+        let mut cm = self.depth_cm + stuck * hours;
+        let melt = if tc > 0.0 {
+            // Rain on snow takes it faster; a bare sky adds a touch of solar
+            // melt (the degree-day rule is the base, the sun only helps).
+            tc * MELT_CM_H_PER_C * if raining { 1.6 } else { 1.0 } * (1.0 + 0.03 * sun)
+        } else {
+            -SETTLE_CM_H
+        } + if raining { 0.25 } else { 0.0 }; // rain packs the pack down
+        if melt > 0.0 {
+            cm = (cm - melt * hours).max(0.0);
+        } else {
+            cm = (cm + melt * hours).max(0.0);
+        }
+        self.depth_cm = cm;
+        self.snow_cover = (cm / FULL_CM).clamp(0.0, 1.0);
+        if stuck > 0.0 || cm < 0.1 {
+            self.snow_age_h = 0.0;
+        } else {
+            self.snow_age_h += hours;
+        }
+
+        // Slush: where snow is melting (or wet snow is falling) the ground is a
+        // grey mush. It builds fast and clears as the snow is gone and it dries.
+        let thaw = tc > 0.3 && (self.snow_cover > 0.02 || wet_snow);
+        if thaw {
+            let k = (tc / 2.0).clamp(0.2, 1.0);
+            let target = if wet_snow { 0.9 } else { (self.snow_cover * 3.0).clamp(0.0, 1.0) * k };
+            self.slush += (target - self.slush) * (dt / 300.0).min(1.0);
+        } else {
+            // frozen or no snow left: it freezes hard / dries out
+            self.slush = (self.slush - dt / 1800.0).max(0.0);
+        }
+
+        // ---- glaze: freezing rain builds on every surface ---------------------
+        if f.freezing && tc < 1.5 {
+            let heavy = wx.code == 57 || wx.code == 67;
+            let per_sec = if heavy { 1.0 / 1800.0 } else { 1.0 / 5400.0 };
+            self.glaze = (self.glaze + dt * per_sec).min(1.0);
+        } else if tc > 0.0 {
+            // a thaw: the ice goes in an hour or two
+            self.glaze = (self.glaze - dt * (tc + 0.5) / 5400.0).max(0.0);
+        } else if raining || self.wet > 0.4 {
+            // wet roads that freeze make black ice, thin but there
+            // (B153a round 2: 0.45 read as nothing; 0.62 carries the sheen).
+            self.glaze = (self.glaze + dt * self.wet / 7200.0).min(0.62);
+        } else {
+            // dry cold: ice lies for days
+            self.glaze = (self.glaze - dt / 172_800.0).max(0.0);
+        }
+
+        // ---- hail: stones lie where they fall, then melt ---------------------
+        if f.hail {
+            let per_sec = if wx.code == 99 { 1.0 / 420.0 } else { 1.0 / 900.0 };
+            self.hail_cover = (self.hail_cover + dt * per_sec).min(1.0);
+            self.wet = (self.wet + dt * SOAK_PER_SEC * 4.0).min(1.0);
+        } else {
+            let per_sec = if tc > 10.0 { 1.0 / 1500.0 } else if tc > 0.0 { 1.0 / 4500.0 } else { 1.0 / 43_200.0 };
+            self.hail_cover = (self.hail_cover - dt * per_sec).max(0.0);
+        }
+
+        // ---- rime: forms in rime fog, goes in the sun or a thaw ---------------
+        if f.rime || (f.fog && tc < -1.0) {
+            self.rime = (self.rime + dt / 1800.0).min(1.0);
+        } else {
+            let per_sec = if tc > 1.0 { 1.0 / 1800.0 } else { 1.0 / 28_800.0 };
+            self.rime = (self.rime - dt * per_sec).max(0.0);
+        }
+
+        // B153a: a heat wave bleaches the lawns well before a dry spell would.
+        let scorch = ((tc - 30.0) / 10.0).clamp(0.0, 1.0) * 0.6;
+        let drought = (((self.dry_secs - DRY_START_SEC as f64) / DRY_FULL_SEC as f64) as f32).clamp(0.0, 1.0).max(scorch);
+
+        // B153a: ground that stays below freezing is white with frost whatever
+        // the hour: a little at -2 °C, nearly rimed at -15 °C.
+        let cold_frost = if tc < 0.0 && !f.rain && !f.drizzle { (-tc / 14.0).clamp(0.0, 1.0) * 0.85 } else { 0.0 };
         let i = crate::Intensity::from_weather(wx);
         let raw = WeatherLook {
             cloud: (wx.cloud / 100.0).clamp(0.0, 1.0),
+            temp_c: tc,
             rain: i.rain,
             snow: i.snow,
             fog: i.fog,
@@ -110,12 +289,20 @@ impl WeatherBook {
             wind_dir: wx.wind_dir.unwrap_or(270.0),
             wet: self.wet,
             snow_cover: self.snow_cover,
+            depth_cm: self.depth_cm,
             dust: i.dust,
             drought,
-            frost: self.frost,
+            frost: self.frost.max(cold_frost),
+            glaze: self.glaze,
+            slush: self.slush,
+            hail_cover: self.hail_cover,
+            rime: self.rime,
+            dew: self.dew,
+            gust_kmh: wx.gust,
+            // B170: 14 C and under is coat weather, 24 C and over is open-window weather.
+            warm: ((wx.temp - 14.0) / 10.0).clamp(0.0, 1.0),
         };
-        self.look = self.ease.step(&raw, dt);
-        self.look
+        raw
     }
 
     /// Jump straight to the next snapshot instead of easing to it (a preset the
@@ -125,12 +312,34 @@ impl WeatherBook {
     }
 }
 
+/// B153a: the morning's own marks: `(frost, dew)` for a local `hour` and a
+/// snapshot. Frost on a cold clear dawn (4-9 h, near freezing, nothing falling),
+/// dew on a calm, clear, mild one (3.5-9.5 h, 3-20 °C, under 12 km/h, clear).
+pub fn dawn_marks(hour: f32, wx: &Weather) -> (f32, f32) {
+    let f = wx.flags();
+    let wet = f.rain || f.drizzle || f.snow || f.thunder;
+    let tc = wx.temp_c();
+    let frost = if (4.0..9.0).contains(&hour) && wx.temp <= 34.0 && !wet {
+        (1.0 - (hour - 4.0) / 6.0).clamp(0.3, 1.0)
+    } else {
+        0.0
+    };
+    let dew = if (3.5..9.5).contains(&hour) && (3.0..20.0).contains(&tc) && wx.wind < 12.0 && wx.cloud < 55.0 && !wet {
+        (1.0 - (hour - 3.5) / 6.0).clamp(0.25, 1.0)
+    } else {
+        0.0
+    };
+    (frost, dew)
+}
+
 /// A fixed weather for `--weather clear|rain|snow|fog|storm` (and for tests):
 /// a plausible snapshot with the right WMO code, temperature and visibility.
 pub fn preset(name: &str) -> Option<Weather> {
+    // Temperatures are °F, as the request to Open-Meteo asks for (B153a: they
+    // used to read as °C, so "clear" was a 12 °F day).
     let mut w = Weather {
-        temp: 12.0,
-        feels: 12.0,
+        temp: 54.0,
+        feels: 54.0,
         precip: 0.0,
         cloud: 20.0,
         wind: 8.0,
@@ -138,17 +347,41 @@ pub fn preset(name: &str) -> Option<Weather> {
         wind_dir: Some(250.0),
         visibility: Some(20_000.0),
         snow: None,
+        snow_depth: None,
         code: 0,
         proj: Default::default(),
     };
+    // B260: `wmo:code=45,cloud=20,vis=8000,temp=30,precip=0,wind=5` is any
+    // snapshot by hand (the fields not named keep the clear preset's), so a
+    // live morning the wallpaper was given can be replayed offline.
+    if let Some(spec) = name.strip_prefix("wmo:") {
+        for kv in spec.split(',').filter(|p| !p.is_empty()) {
+            let (k, v) = kv.split_once('=')?;
+            let v: f32 = v.trim().parse().ok()?;
+            match k.trim() {
+                "code" => w.code = v as u16,
+                "cloud" => w.cloud = v,
+                "vis" => w.visibility = if v < 0.0 { None } else { Some(v) },
+                "temp" => {
+                    w.temp = v;
+                    w.feels = v;
+                }
+                "precip" => w.precip = v,
+                "wind" => w.wind = v,
+                "gust" => w.gust = v,
+                _ => return None,
+            }
+        }
+        return Some(w);
+    }
     match name {
         "clear" => {}
         "rain" => {
             w.code = 63; // moderate rain
             w.precip = 0.8;
             w.cloud = 95.0;
-            w.temp = 11.0;
-            w.feels = 10.0;
+            w.temp = 52.0;
+            w.feels = 50.0;
             w.visibility = Some(8_000.0);
             w.wind = 18.0;
             w.gust = 30.0;
@@ -159,8 +392,8 @@ pub fn preset(name: &str) -> Option<Weather> {
             w.code = 51;
             w.precip = 0.22;
             w.cloud = 80.0;
-            w.temp = 13.0;
-            w.feels = 12.0;
+            w.temp = 55.0;
+            w.feels = 54.0;
             w.visibility = Some(12_000.0);
             w.wind = 10.0;
             w.gust = 16.0;
@@ -169,18 +402,18 @@ pub fn preset(name: &str) -> Option<Weather> {
             w.code = 73; // moderate snow
             w.precip = 0.7;
             w.cloud = 98.0;
-            w.temp = -2.0;
-            w.feels = -6.0;
+            w.temp = 28.0;
+            w.feels = 21.0;
             w.visibility = Some(4_000.0);
             w.wind = 12.0;
             w.gust = 20.0;
-            w.snow = Some(0.06);
+            w.snow = Some(1.0); // cm/h
         }
         "fog" => {
             w.code = 45; // fog
             w.cloud = 90.0;
-            w.temp = 6.0;
-            w.feels = 5.0;
+            w.temp = 43.0;
+            w.feels = 41.0;
             w.visibility = Some(400.0);
             w.wind = 4.0;
         }
@@ -188,8 +421,8 @@ pub fn preset(name: &str) -> Option<Weather> {
             w.code = 95; // thunderstorm
             w.precip = 2.5;
             w.cloud = 100.0;
-            w.temp = 18.0;
-            w.feels = 20.0;
+            w.temp = 64.0;
+            w.feels = 68.0;
             w.visibility = Some(5_000.0);
             w.wind = 38.0;
             w.gust = 65.0;
@@ -210,16 +443,80 @@ pub fn preset(name: &str) -> Option<Weather> {
         "partly" => {
             w.code = 2; // partly cloudy
             w.cloud = 55.0;
-            w.temp = 14.0;
-            w.feels = 14.0;
+            w.temp = 57.0;
+            w.feels = 57.0;
             w.visibility = Some(22_000.0);
         }
         "overcast" => {
             w.code = 3; // overcast
             w.cloud = 100.0;
-            w.temp = 9.0;
-            w.feels = 8.0;
+            w.temp = 48.0;
+            w.feels = 46.0;
             w.visibility = Some(14_000.0);
+        }
+        // B153a: the rarer ones, as a wallpaper `--weather` preset.
+        "hail" => {
+            w.code = 96;
+            w.precip = 3.0;
+            w.cloud = 100.0;
+            w.temp = 59.0;
+            w.visibility = Some(3_500.0);
+            w.wind = 34.0;
+            w.gust = 62.0;
+        }
+        "freezing" => {
+            w.code = 67; // heavy freezing rain
+            w.precip = 1.2;
+            w.cloud = 100.0;
+            w.temp = 28.0;
+            w.feels = 20.0;
+            w.visibility = Some(5_000.0);
+            w.wind = 14.0;
+            w.gust = 24.0;
+        }
+        "gale" => {
+            w.code = 3;
+            w.cloud = 90.0;
+            w.temp = 50.0;
+            w.wind = 58.0;
+            w.gust = 96.0;
+            w.visibility = Some(14_000.0);
+        }
+        "blizzard" => {
+            w.code = 75;
+            w.precip = 1.6;
+            w.cloud = 100.0;
+            w.temp = 14.0;
+            w.feels = -8.0;
+            w.visibility = Some(300.0);
+            w.wind = 52.0;
+            w.gust = 88.0;
+            w.snow = Some(3.0);
+        }
+        "heat" => {
+            w.code = 0;
+            w.cloud = 5.0;
+            w.temp = 99.0;
+            w.feels = 106.0;
+            w.visibility = Some(24_000.0);
+            w.wind = 6.0;
+        }
+        "cold" => {
+            w.code = 0;
+            w.cloud = 5.0;
+            w.temp = -2.0;
+            w.feels = -16.0;
+            w.visibility = Some(24_000.0);
+            w.wind = 8.0;
+        }
+        "showers" => {
+            w.code = 81;
+            w.precip = 1.4;
+            w.cloud = 70.0;
+            w.temp = 55.0;
+            w.visibility = Some(16_000.0);
+            w.wind = 16.0;
+            w.gust = 36.0;
         }
         _ => return None,
     }
@@ -257,21 +554,23 @@ pub fn for_biome(biome: map::Biome, wx: &Weather) -> Weather {
                 w.temp = w.temp.max(72.0);
             } else if f.fog {
                 // Morning mist over the dunes: a dust haze, not a wet fog.
+                // B260: as thick as the reported sight says (a fixed 900 m turned
+                // every misty dawn into a brown-out over the whole map), and a
+                // haze, not a blow: no extra sand in the air.
                 w.code = 30;
-                w.precip = 0.3;
-                w.visibility = Some(900.0);
+                w.precip = 0.0;
+                w.visibility = Some(wx.visibility.unwrap_or(2_500.0).clamp(400.0, 5_000.0));
             } else {
                 w.snow = None;
-                w.cloud *= 0.85;
             }
         }
         // A tundra keeps its snow, harder: rain becomes snow below freezing, and a
         // blizzard is just what a windy snowfall is here.
         map::Biome::Tundra => {
-            if f.rain || f.drizzle || f.thunder {
+            if (f.rain || f.drizzle || f.thunder) && !f.freezing {
                 w.code = if f.thunder { 75 } else { 73 };
                 w.precip = wx.precip.max(0.5);
-                w.snow = Some(0.04 + wx.precip * 0.02);
+                w.snow = Some(0.5 + wx.precip * 0.5);
                 w.temp = w.temp.min(26.0);
             }
             if f.snow || raining {
@@ -286,6 +585,11 @@ pub fn for_biome(biome: map::Biome, wx: &Weather) -> Weather {
                 w.code = 80; // rain showers
                 w.snow = None;
                 w.precip = wx.precip.max(0.8);
+            }
+            if f.freezing {
+                // nothing freezes in the jungle: it is the same rain
+                w.code = if wx.code == 56 || wx.code == 57 { 53 } else { 63 };
+                w.precip = wx.precip.max(0.6);
             }
             if f.rain || f.drizzle || f.thunder || wx.code >= 80 {
                 w.precip = (wx.precip * 1.8).max(0.6).min(4.0);
@@ -303,10 +607,10 @@ pub fn for_biome(biome: map::Biome, wx: &Weather) -> Weather {
         // B46e: a valley holds its weather. Snow falls harder and lies, a cold
         // rain is a flurry, and a fog is the valley mist that sits till noon.
         map::Biome::Alpine => {
-            if f.rain || f.drizzle {
+            if (f.rain || f.drizzle) && !f.freezing {
                 if wx.temp < 46.0 {
                     w.code = 71;
-                    w.snow = Some(0.03 + wx.precip * 0.02);
+                    w.snow = Some(0.4 + wx.precip * 0.4);
                 }
             }
             if f.snow {
@@ -335,7 +639,6 @@ pub fn for_biome(biome: map::Biome, wx: &Weather) -> Weather {
                 w.visibility = Some(2_200.0);
             } else {
                 w.snow = None;
-                w.cloud *= 0.8;
             }
         }
         // B46e: the wet land: mist at every dawn and dusk, drizzle rather than
@@ -384,6 +687,14 @@ pub fn for_biome(biome: map::Biome, wx: &Weather) -> Weather {
         }
         _ => {}
     }
+    // B260: the land's sky (D68: a desert's is emptier, a jungle's fuller) is
+    // the cover of the *whole* frame. The drawn clouds used to translate the
+    // cover on their own while the light, the sky's colour and the overcast
+    // dimming read the forecast's: a desert under a cloudy forecast drew a
+    // fair sky with a few puffs over ground lit and veiled as a full overcast
+    // (the owner, 2026-11-23: "why is the wallpaper so dark and muted"). Now the
+    // translation happens once, here, and everything downstream reads it.
+    w.cloud = render::clouds::Clouds::translate_cover(biome, w.cloud / 100.0) * 100.0;
     w
 }
 
@@ -395,7 +706,7 @@ mod tests {
     /// stops resolving a 33 ms step past six days and runs twice too fast.
     #[test]
     fn the_dry_spell_clock_keeps_real_time_late_in_a_drought() {
-        let mut b = WeatherBook::default();
+        let mut b = WeatherBook::fresh();
         b.dry_secs = 540_000.0;
         let clear = preset("clear").unwrap();
         for _ in 0..3000 {
@@ -465,9 +776,10 @@ mod tests {
 
     #[test]
     fn snow_lies_and_melts() {
-        let mut b = WeatherBook::default();
+        let mut b = WeatherBook::fresh();
         let snow = preset("snow").unwrap();
-        let clear = preset("clear").unwrap();
+        let mut clear = preset("clear").unwrap();
+        clear.temp = 41.0; // a 5 °C thaw
         // B76: hours to settle, not minutes.
         for _ in 0..5_040 {
             b.update(5.0, &snow); // 7 h
@@ -542,5 +854,76 @@ mod tests {
         let clear = preset("clear").unwrap();
         b.update(1.0, &clear);
         assert!(b.look.is_clear(), "{:?}", b.look);
+    }
+}
+
+/// B243 round 2 (D212): a themed world's weather lean, after the land's own
+/// idiom (`for_biome`). The megacity is rainy and misty: a share of its dry
+/// three-hour spells (`ThemeKit::wet`) come as drizzle or light rain, and on
+/// dry nights and mornings a share (`ThemeKit::mist`) come as mist. Snow,
+/// storms and real rain pass through. Deterministic in `(seed, hour)`, so a
+/// still and the wallpaper agree. Other themes pass the weather through.
+pub fn for_theme(theme: map::Theme, wx: &Weather, seed: u64, hour: i64) -> Weather {
+    let kit = theme.kit();
+    if kit.wet <= 0.0 && kit.mist <= 0.0 {
+        return *wx;
+    }
+    let f = wx.flags();
+    if f.rain || f.drizzle || f.thunder || f.snow || f.dust || f.freezing {
+        return *wx;
+    }
+    let block = hour.div_euclid(3) as u64;
+    let mut h = (seed ^ 0x5745_5400_0243).wrapping_add(block.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 29;
+    let r = (h % 10_000) as f32 / 10_000.0;
+    let mut w = *wx;
+    if r < kit.wet {
+        // Drizzle mostly, light rain sometimes.
+        let rain = r < kit.wet * 0.35;
+        w.code = if rain { 61 } else { 51 };
+        w.precip = if rain { 0.9 } else { 0.3 };
+        w.cloud = w.cloud.max(88.0);
+        w.visibility = Some(w.visibility.unwrap_or(20_000.0).min(if rain { 5_000.0 } else { 8_000.0 }));
+        return w;
+    }
+    let hod = hour.rem_euclid(24);
+    let dim = !(9..19).contains(&hod);
+    if !f.fog && dim && r < kit.wet + kit.mist {
+        w.code = 45;
+        w.visibility = Some(w.visibility.unwrap_or(20_000.0).min(1_400.0));
+        w.cloud = w.cloud.max(60.0);
+    }
+    w
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn the_megacity_is_rainy_and_misty_and_the_rest_is_untouched() {
+        let dry = Weather { code: 1, cloud: 20.0, precip: 0.0, ..Weather::default() };
+        let (mut wet, mut mist) = (0, 0);
+        for hour in 0..24 * 60 {
+            let w = for_theme(map::Theme::NeonMegacity, &dry, 7, hour);
+            let f = w.flags();
+            if f.rain || f.drizzle {
+                wet += 1;
+            }
+            if f.fog {
+                mist += 1;
+            }
+            assert_eq!(for_theme(map::Theme::NeonMegacity, &dry, 7, hour).code, w.code, "deterministic");
+            assert_eq!(for_theme(map::Theme::FantasyKingdom, &dry, 7, hour).code, 1);
+            assert_eq!(for_theme(map::Theme::None, &dry, 7, hour).code, 1);
+        }
+        let n = 24 * 60;
+        assert!(wet * 100 / n > 30 && wet * 100 / n < 60, "wet {wet}/{n}");
+        assert!(mist > n / 20, "mist {mist}/{n}");
+        // Snow stays snow.
+        let snow = Weather { code: 73, ..dry };
+        assert_eq!(for_theme(map::Theme::NeonMegacity, &snow, 7, 5).code, 73);
     }
 }

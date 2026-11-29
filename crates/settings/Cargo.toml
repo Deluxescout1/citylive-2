@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 present = { path = "../present" }
+sim = { path = "../sim" }
 world = { path = "../world", features = ["net"] }
 locate = { path = "../locate", features = ["net"] }
 update = { path = "../update", features = ["net"] }

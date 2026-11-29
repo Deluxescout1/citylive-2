@@ -45,6 +45,9 @@ pub fn lot(k: LotKind) -> ObjKind {
         LotKind::CarWash => ObjKind::CarWash,
         LotKind::Dealership => ObjKind::Dealership,
         LotKind::Motel => ObjKind::Motel,
+        // B243 round 2: reserved set-piece ground (style = the piece, storeys
+        // = its stage); the theme's kit draws it.
+        LotKind::ThemeSite => ObjKind::SetPiece,
     }
 }
 
@@ -69,6 +72,7 @@ pub fn landmark(k: SK) -> RK {
         SK::Courthouse => RK::Courthouse,
         SK::PoliceStation => RK::PoliceStation,
         SK::PostOffice => RK::PostOffice,
+        SK::FireShed => RK::FireShed,
     }
 }
 
@@ -104,6 +108,8 @@ pub fn object(l: &sim::Lot, t: f64) -> CityObj {
         t: t as f32,
         kit: 0,
         wear: render::Wear::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 
@@ -120,9 +126,55 @@ pub fn objects(s: &sim::Sim) -> Vec<CityObj> {
             if let Some(w) = s.lot_wear(i) {
                 o.wear = wear_look(w);
             }
+            o.driveway = s.lot_driveway_code(l);
+            // B230: the style set, parent city and era this building went up in.
+            o.arch = s.lot_arch(i);
+            if s.theme == map::Theme::NeonMegacity {
+                megacity(&mut o, s.headroom_storeys(l.x, l.y));
+            }
             o
         })
         .collect()
+}
+
+/// B243 round 2 (D212): the megacity stands far denser and taller than the
+/// sim's lots: cottages and shops are mid-rise blocks, blocks are towers,
+/// towers stand 2.2x. The sim's own heights set the shape (its core is the
+/// tallest), and a building never rises past the land line: `headroom` is
+/// the sim's room above the lot (`Sim::headroom_storeys`, in 10 px steps; a
+/// storey is 30 px in the product view).
+pub fn megacity(o: &mut CityObj, headroom: u8) {
+    let k = map::Theme::NeonMegacity.kit().tall_k;
+    let room = if headroom == u8::MAX { u8::MAX } else { (headroom as u32 * 10 / 30).max(1) as u8 };
+    let h = (o.seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+    let orig = o.storeys;
+    match o.kind {
+        ObjKind::House | ObjKind::Townhouse => {
+            o.kind = ObjKind::Apartment;
+            o.storeys = 5 + (h % 5) as u8;
+            o.style = 0;
+        }
+        ObjKind::Shop | ObjKind::Store => {
+            o.kind = ObjKind::Apartment;
+            o.storeys = 6 + (h % 7) as u8;
+            o.style = 0;
+        }
+        ObjKind::Apartment => {
+            o.storeys = ((o.storeys as f32 * k).round() as u32).clamp(10, 36) as u8;
+            if o.storeys >= 16 && o.w * o.h >= 4 {
+                o.kind = ObjKind::Tower;
+            }
+        }
+        ObjKind::Office | ObjKind::Tower => {
+            o.kind = ObjKind::Tower;
+            o.storeys = ((o.storeys as f32 * k).round() as u32).clamp(18, 46) as u8;
+        }
+        _ => return,
+    }
+    o.storeys = o.storeys.min(room.max(orig));
+    if o.kind == ObjKind::Tower && o.storeys < 12 {
+        o.kind = ObjKind::Apartment;
+    }
 }
 
 
@@ -137,6 +189,64 @@ pub fn window_plan(s: &sim::Sim, hour: f32) -> Vec<(i32, i32, u64)> {
         .collect()
 }
 
+/// B252 stage C (D209): who is inside every lot at `hour` (customers, guests),
+/// keyed by the lot's anchor tile — for the rooms behind the windows.
+pub fn window_company(s: &sim::Sim, hour: f32) -> Vec<(i32, i32, u8, u8)> {
+    let c = s.window_company(hour as f64);
+    s.lots
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let (a, b) = c.get(i).copied().unwrap_or((0, 0));
+            (l.x, l.y, a, b)
+        })
+        .collect()
+}
+
+/// B170 (D160): which of every lot's windows stand open at `hour`, keyed by the
+/// lot's anchor tile. The lights plan is the same hour's (`window_plan`).
+pub fn window_open_plan(
+    s: &sim::Sim,
+    hour: f32,
+    air: &sim::winopen::Air,
+    ages: sim::winopen::Ages,
+) -> Vec<(i32, i32, u64)> {
+    let lights = s.window_plan(hour as f64, s.is_weekend());
+    let open = s.window_open_plan(&lights, hour as f64, air, ages);
+    s.lots
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.x, l.y, open.get(i).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// B170: the weather the scene is drawing, as the windows read it.
+pub fn air_of(w: &render::terrain::WeatherLook) -> sim::winopen::Air {
+    sim::winopen::Air {
+        rain: w.rain,
+        snow: w.snow,
+        storm: w.storm,
+        fog: w.fog,
+        wind_kmh: w.wind_kmh,
+        warm: w.warm,
+        snow_cover: w.snow_cover,
+        dust: w.dust,
+    }
+}
+
+/// B49: the delivery drones over the city, five of them, by day — tile space,
+/// on the **motion** clock (B241) so they glide between frames and only fly in
+/// daylight of the real day (B104g: moved here from `present` and the spike,
+/// which each had their own copy and had already drifted apart — the spike read
+/// the stepped clock).
+pub fn drone_positions(s: &sim::Sim) -> Vec<(f32, f32)> {
+    if !s.drones_active() {
+        return Vec::new();
+    }
+    let now = s.motion_smooth();
+    (0..5).filter_map(|i| s.drone_at(i, 5, now)).collect()
+}
+
 /// B59/B74: the cars a sim is showing parked (bays, kerb rows, driveways, a
 /// drive-through queue, a dealership's stock), as traffic bodies the scene
 /// draws. The live wallpaper has its own copy of this (B66's table predates
@@ -145,32 +255,44 @@ pub fn window_plan(s: &sim::Sim, hour: f32) -> Vec<(i32, i32, u64)> {
 /// the body; a parked car has neither (its lights are off and no signal shows).
 pub fn parked_bodies(s: &sim::Sim) -> Vec<render::traffic::Body> {
     use sim::traffic::VehicleKind;
+    // B241: the blink phase is a moving thing's phase — the motion clock, as
+    // in `present`'s own copy of this.
+    let t = s.motion_time() as f32;
     s.car_views()
         .into_iter()
-        .map(|c| render::traffic::Body {
-            x: c.x,
-            y: c.y,
-            dir: c.dir,
-            kind: match c.kind {
-                VehicleKind::Cart => render::traffic::Kind::Cart,
-                VehicleKind::Car => render::traffic::Kind::Car,
-                VehicleKind::Van => render::traffic::Kind::Van,
-                VehicleKind::Taxi => render::traffic::Kind::Taxi,
-                VehicleKind::Bus => render::traffic::Kind::Bus,
-                VehicleKind::Truck => render::traffic::Kind::Truck,
-                VehicleKind::Ev => render::traffic::Kind::Ev,
-                VehicleKind::Emergency => render::traffic::Kind::Emergency,
-                VehicleKind::Bike => render::traffic::Kind::Bike,
-            },
-            variant: c.variant,
-            style: render::traffic::Style::from_u8(c.style),
-            // A parked car keeps its lights off except the brake lights of a
-            // queue — the light model does the rest (D74). No indicator shows.
-            lights: false,
-            blink: 0.0,
-            lift: c.lift,
-            brake: c.braking,
-            signal: 0,
+        .map(|c| {
+            // B153a round 2: during hail a quarter of the parked cars ring
+            // their alarms — the same bay always blinks, not a re-roll.
+            let alarm = s.traffic.alarm
+                && map::rng::hash2(
+                    ((c.x * 100.0) + c.y) as i32,
+                    c.variant as i32,
+                    0x153A_0001,
+                ) < 0.25;
+            render::traffic::Body {
+                x: c.x,
+                y: c.y,
+                dir: c.dir,
+                kind: match c.kind {
+                    VehicleKind::Cart => render::traffic::Kind::Cart,
+                    VehicleKind::Car => render::traffic::Kind::Car,
+                    VehicleKind::Van => render::traffic::Kind::Van,
+                    VehicleKind::Taxi => render::traffic::Kind::Taxi,
+                    VehicleKind::Bus => render::traffic::Kind::Bus,
+                    VehicleKind::Truck => render::traffic::Kind::Truck,
+                    VehicleKind::Ev => render::traffic::Kind::Ev,
+                    VehicleKind::Emergency => render::traffic::Kind::Emergency,
+                    VehicleKind::Bike => render::traffic::Kind::Bike,
+                },
+                variant: c.variant,
+                style: render::traffic::Style::from_u8(c.style),
+                lights: false,
+                blink: if alarm { t % 2.0 } else { 0.0 },
+                lift: c.lift,
+                brake: c.braking,
+                signal: if alarm { 3 } else { 0 },
+                motion: Default::default(), wreck: 0,
+            }
         })
         .collect()
 }

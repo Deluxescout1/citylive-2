@@ -314,7 +314,7 @@ impl Sim {
         let mood = self.civics.mood;
         for l in &self.lots {
             let d = self.district_at(l.x, l.y);
-            plans.push(plan(l, now, wet, d, mood));
+            plans.push(plan(l, now, wet, d, self.econ.local_mood(l.x, l.y, mood)));
         }
 
         // --- never bleak: the caps, per district ---------------------------
@@ -382,6 +382,8 @@ impl Sim {
                 // A boarded building's crew takes it down and puts a new one up:
                 // a fresh seed (a new design), a little taller if the era has
                 // moved on, and a site the site-crews work like any other.
+                // B252 stage C: no taller in front of a big park.
+                let low = self.in_front_of_big_park(self.lots[i].x, self.lots[i].y);
                 let l = &mut self.lots[i];
                 let h = hash(l.x, l.y, l.seed ^ 0x0bad_f00d);
                 l.seed = l
@@ -395,6 +397,9 @@ impl Sim {
                     _ => 0,
                 };
                 l.storeys = (l.storeys + lift as u8).max(1);
+                if low {
+                    l.storeys = l.storeys.min(crate::blocks::FRONT_OF_PARK_STOREYS.max(l.storeys.min(2)));
+                }
                 l.stage = crate::Stage::Staked;
                 l.stage_end = now + crate::HOUSE_SECONDS / 6.0;
                 l.started = now;
@@ -593,4 +598,116 @@ mod tests {
         s.ageing_step();
         assert!((0..s.lots.len()).all(|i| s.lot_wear(i).is_some()), "the next tick catches up");
     }
+
+    /// B309 r3: a city saved and caught up to clock T wears what the same city
+    /// does after running live to T: the same scaffolds on the same lots (the owner's
+    /// desktop restarts, and a save must not change what is drawn). The gate's
+    /// light check saw a 40-day savanna's running wallpaper put up scaffolds a
+    /// fresh start at the same clock did not have; the cause was the check's own
+    /// save copies (no catch-up at all), and this pins the sim side.
+    #[test]
+    fn a_caught_up_save_wears_the_same_scaffolds_as_a_live_run() {
+        let mut s = crate::Sim::new(5, crate::Pace::Month, 71, 71);
+        s.run_to(6.0 * 86_400.0);
+        // an old town: every finished lot was built 90 to 270 days ago, so the
+        // renovations are due across the next hours
+        let now = s.time;
+        for (k, l) in s.lots.iter_mut().enumerate() {
+            if l.finished() {
+                l.started = now - (90.0 + (k % 180) as f64) * 86_400.0;
+            }
+        }
+        s.ageing_step();
+        let dir = std::env::temp_dir().join(format!("citylive-b309-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.sav");
+        s.save(&path).unwrap();
+        // live: the wallpaper's own loop, a quarter second at a time, for the
+        // stretch a restart would catch up (here 40 real minutes)
+        // (at the day pace, as the owner's desktop runs: 40 real minutes are 20 sim hours)
+        let mut live = crate::Sim::load(&path).unwrap();
+        live.set_pace(crate::Pace::Day);
+        let real = 40.0 * 60.0;
+        let mut t = 0.0;
+        while t < real {
+            live.advance_live_resumed(0.25, 0.25);
+            t += 0.25;
+        }
+        let mut back = crate::Sim::load(&path).unwrap();
+        back.set_pace(crate::Pace::Day);
+        back.catch_up_to(live.time);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(live.time - now > 3600.0, "the stretch crosses an ageing tick ({} s)", live.time - now);
+        let scaff = |s: &crate::Sim| -> Vec<(i32, i32, u32)> {
+            s.lots.iter().enumerate().filter(|&(i, _)| s.lot_wear(i).is_some_and(|w| w.scaffold)).map(|(_, l)| (l.x, l.y, l.seed)).collect()
+        };
+        let (a, b) = (scaff(&live), scaff(&back));
+        assert!(!a.is_empty(), "the old town has scaffolds up");
+        assert_eq!(a, b, "a caught-up save shows other scaffolds than the live run");
+        assert_eq!(live.wear(), back.wear(), "and the same wear everywhere");
+        // and the same building sites, stage for stage
+        let sites = |s: &crate::Sim| -> Vec<(i32, i32, crate::Stage, u64)> { s.lots.iter().map(|l| (l.x, l.y, l.stage, l.stage_end.to_bits())).collect() };
+        assert_eq!(sites(&live), sites(&back), "a caught-up save has other building sites than the live run");
+    }
+
+    /// B309 r3 diagnosis on a real save (B309_SAVE=<path>): the light check's
+    /// loop against its fresh start 12, stage for stage.
+    #[test]
+    #[ignore]
+    fn a_real_save_live_and_caught_up_agree() {
+        let Ok(path) = std::env::var("B309_SAVE") else { return };
+        let path = std::path::Path::new(&path);
+        let mut live = crate::Sim::load(path).unwrap();
+        let t0 = live.time;
+        let mut t = 0.0;
+        while t < 810.0 {
+            live.advance_live_resumed(0.25, 0.25);
+            t += 0.25;
+        }
+        let mut back = crate::Sim::load(path).unwrap();
+        back.catch_up_to(back.time + 720.0 * back.pace.scale());
+        let mut t = 0.0;
+        while t < 90.0 {
+            back.advance_live_resumed(0.25, 0.25);
+            t += 0.25;
+        }
+        eprintln!("pace {:?} t0 {t0} live {} back {}", live.pace, live.time, back.time);
+        let mut at720 = crate::Sim::load(path).unwrap();
+        at720.catch_up_to(at720.time + 720.0);
+        for (a, b) in at720.lots.iter().zip(live.lots.iter()) {
+            if a.stage != b.stage {
+                eprintln!("changes in the fresh start's 90 s: lot {},{} {}x{} {:?} -> {:?} at +{:.0}", a.x, a.y, a.w, a.h, a.stage, b.stage, a.stage_end - t0);
+            }
+        }
+        let mut diff = 0;
+        for (a, b) in live.lots.iter().zip(back.lots.iter()) {
+            if (a.x, a.y, a.stage, a.seed) != (b.x, b.y, b.stage, b.seed) {
+                diff += 1;
+                if diff < 10 {
+                    eprintln!("lot {},{} {}x{} live {:?} end {:.0} | back {},{} {:?} end {:.0}", a.x, a.y, a.w, a.h, a.stage, a.stage_end - t0, b.x, b.y, b.stage, b.stage_end - t0);
+                }
+            }
+        }
+        eprintln!("lots {} vs {}, {diff} differ", live.lots.len(), back.lots.len());
+        assert_eq!(diff, 0);
+    }
+
+    /// B309 r3 diagnosis (B309_SAVE, B309_AT=x,y): what is round a tile.
+    #[test]
+    #[ignore]
+    fn what_is_round_a_tile() {
+        let (Ok(path), Ok(at)) = (std::env::var("B309_SAVE"), std::env::var("B309_AT")) else { return };
+        let v: Vec<i32> = at.split(',').map(|t| t.parse().unwrap()).collect();
+        let s = crate::Sim::load(std::path::Path::new(&path)).unwrap();
+        eprintln!("tile {:?} water {:?} aux {:#x}", s.map.at(v[0], v[1]).kind, s.map.water_kind(v[0], v[1]), s.map.at(v[0], v[1]).aux);
+        for l in s.lots.iter().filter(|l| (l.x - v[0]).abs() <= 6 && (l.y - v[1]).abs() <= 6) {
+            eprintln!("lot {:?} {},{} {}x{} front {} stage {:?} door {:?}", l.kind, l.x, l.y, l.w, l.h, l.front, l.stage, crate::people::door_tile(l));
+        }
+        for (i, e) in s.people.routes.entries.iter().enumerate() {
+            if e.path.contains(&(v[0], v[1])) {
+                eprintln!("route {i}: {:?} -> {:?} ends {:?} .. {:?}", e.from, e.to, &e.path[..e.path.len().min(3)], &e.path[e.path.len().saturating_sub(3)..]);
+            }
+        }
+    }
 }
+

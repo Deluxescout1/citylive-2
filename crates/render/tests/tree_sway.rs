@@ -44,7 +44,11 @@ fn grove(species: TreeSpecies) -> (Scene, Vec<(i32, i32)>) {
             buildings: 0,
             rain: false,
         },
-        0.28,
+        // B109c: no sky band, so no distance haze. The trees at the back of a world
+        // now dissolve into the haze like the land under them (item 3), and this
+        // test finds a trunk by its colour; with the band at zero the air is clear
+        // and every trunk is its own brown.
+        0.0,
     );
     let mut ls = LightState::default();
     ls.ambient = [1.0; 3];
@@ -190,7 +194,11 @@ fn stronger_wind_leans_further() {
     assert!(light < 0.5, "light air is nearly imperceptible ({light})");
     assert!(breeze > 0.6 && breeze < 2.5, "a breeze leans a pixel or two ({breeze})");
     assert!(gale > breeze * 1.8, "a gale leans much further ({gale} vs {breeze})");
-    assert!(gale < 8.0);
+    // B153a round 2: a gale bows the crown hard — the old bound (8 px) was the
+    // whole reason a gale could not be told from overcast in a still. The mean
+    // now reaches for the blow limit (`sway::XMAX`); a storm wind pins there.
+    assert!(gale >= 6.0, "a gale bends hard ({gale} px)");
+    assert!(gale <= 20.0, "the gale lean stays inside the blow cap ({gale} px)");
 }
 
 #[test]

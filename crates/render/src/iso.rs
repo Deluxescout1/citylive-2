@@ -5,15 +5,15 @@
 //! space is continuous and `z` is in pixels (`level * HEIGHT_UNIT`).
 
 use crate::framebuffer::Rect;
-pub use map::iso_consts::HEIGHT_UNIT;
-use map::iso_consts::{HALF_H, HALF_W};
+pub use map::iso_consts::height_unit;
+use map::iso_consts::{half_h, half_w};
 
 pub type Pt = (f32, f32);
 
 /// Level (as returned by [`map::TileMap::corner_levels`]) to screen pixels.
 #[inline]
 pub fn level_px(level: f32) -> i32 {
-    (level * HEIGHT_UNIT as f32).round() as i32
+    (level * height_unit() as f32).round() as i32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,14 +36,14 @@ impl Camera {
     #[inline]
     pub fn project(&self, x: f32, y: f32, z: i32) -> Pt {
         (
-            self.ox as f32 + (x - y) * HALF_W as f32,
-            self.oy as f32 + (x + y) * HALF_H as f32 - z as f32,
+            self.ox as f32 + (x - y) * half_w() as f32,
+            self.oy as f32 + (x + y) * half_h() as f32 - z as f32,
         )
     }
 
     #[inline]
     pub fn project_i(&self, x: i32, y: i32, z: i32) -> (i32, i32) {
-        (self.ox + (x - y) * HALF_W, self.oy + (x + y) * HALF_H - z)
+        (self.ox + (x - y) * half_w(), self.oy + (x + y) * half_h() - z)
     }
 
     /// The four screen corners of tile `(x, y)`'s top face, from per-corner
@@ -107,7 +107,7 @@ mod tests {
         let dy = p[1].1 - p[0].1;
         assert_eq!(
             dy,
-            (HALF_H - HEIGHT_UNIT) as f32,
+            (half_h() - height_unit()) as f32,
             "ramp must not be horizontal"
         );
         assert_eq!(p[2].1 - p[3].1, dy);

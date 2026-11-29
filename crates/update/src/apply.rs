@@ -8,8 +8,9 @@
 //!   (`/S /UPDATE`); it closes this program, installs and starts the new one
 //!   ([`Applied::Exit`]).
 //!
-//! A version is written to `bad` *before* it is tried, so a failing update is
-//! never retried in a loop; the next release gets a fresh chance.
+//! B239: before the new files go in, the old version is copied aside and a
+//! watchdog started (see [`crate::trial`]); a new version that fails to start
+//! or dies within two minutes is rolled back and marked bad.
 
 use std::path::{Path, PathBuf};
 
@@ -78,25 +79,88 @@ pub fn install_root() -> PathBuf {
 /// Install a staged update if there is one. Call before anything else starts.
 /// `enabled` is the "Check for updates automatically" setting.
 pub fn apply_at_start(enabled: bool) -> Applied {
-    if !enabled || !is_installed_copy() {
+    if !enabled || !crate::kind::detect().self_updating() {
         return Applied::Nothing;
     }
     let dir = state::default_dir();
     let Ok(current) = Version::parse(crate::VERSION).ok_or(()) else { return Applied::Nothing };
     let Some(staged) = pending(&dir, &current) else { return Applied::Nothing };
-    println!("update: installing {} (from {})", staged.version, current);
-    mark_tried(&dir, &staged.version);
-    apply(&staged, &dir)
+    apply_now(&staged, &dir)
+}
+
+/// B239: install `staged` now. The old version is copied aside, the trial is
+/// written and the watchdog (the old program, from the copy) started; then the
+/// new files go in and the caller starts the new version (Linux) or leaves the
+/// installer to it (Windows).
+pub fn apply_now(staged: &Staged, dir: &Path) -> Applied {
+    crate::trial::log(dir, &format!("installing {} (from {})", staged.version, crate::VERSION));
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut t = crate::trial::Trial {
+        version: staged.version.clone(),
+        from: crate::VERSION.to_string(),
+        started: crate::trial::now(),
+        pid: std::process::id(),
+        pid_follows: cfg!(unix),
+        prev: dir.join("prev").to_string_lossy().to_string(),
+        args: std::env::args().skip(1).collect(),
+        unit: crate::trial::current_unit(),
+        env: crate::trial::xdg_env(),
+        ..Default::default()
+    };
+    match install(staged, dir, &exe, &mut t) {
+        Ok(a) => a,
+        Err(e) => {
+            crate::trial::log(dir, &format!("the update to {} failed: {e}; staying on {}", staged.version, crate::VERSION));
+            crate::trial::clear(dir);
+            mark_tried(dir, &staged.version);
+            Applied::Nothing
+        }
+    }
+}
+
+/// Start the watchdog from the backup, outside our own service (a crash of
+/// the new version must not take the watchdog down with it).
+fn start_watchdog(t: &crate::trial::Trial, dir: &Path) -> Result<(), String> {
+    let prev = Path::new(&t.prev);
+    let watcher = if cfg!(windows) { prev.join("citylive.exe") } else { prev.join("bin/citylive-iso") };
+    if !watcher.is_file() {
+        return Err(format!("no watchdog program at {}", watcher.display()));
+    }
+    #[cfg(target_os = "linux")]
+    if t.unit.is_some() {
+        let name = format!("citylive-2-update-watch-{}", t.started);
+        let ok = std::process::Command::new("systemd-run")
+            .args(["--user", "--quiet", "--collect", "--unit", &name, "--"])
+            .arg(&watcher)
+            .arg("--update-watch")
+            .arg(dir)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(());
+        }
+    }
+    let mut cmd = std::process::Command::new(&watcher);
+    cmd.arg("--update-watch").arg(dir).stdin(std::process::Stdio::null());
+    crate::trial::spawn_detached(&mut cmd).map(|_| ()).map_err(|e| format!("cannot start the watchdog: {e}"))
 }
 
 #[cfg(not(windows))]
-fn apply(staged: &Staged, dir: &Path) -> Applied {
+fn install(staged: &Staged, dir: &Path, exe: &Path, t: &mut crate::trial::Trial) -> Result<Applied, String> {
     use std::process::Command;
+    let root = install_root();
+    t.install_dir = root.to_string_lossy().to_string();
+    // The same program in its new version (citylive-iso, -gnome or -x11).
+    let name = exe.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "citylive-iso".into());
+    let new_exe = root.join("bin").join(&name);
+    t.exe = new_exe.to_string_lossy().to_string();
+    let prev = PathBuf::from(&t.prev);
+    crate::trial::backup(&root, &prev, false).map_err(|e| format!("cannot back up the current version: {e}"))?;
+
     let unpack = dir.join("unpack");
     let _ = std::fs::remove_dir_all(&unpack);
-    if std::fs::create_dir_all(&unpack).is_err() {
-        return Applied::Nothing;
-    }
+    std::fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
     let ok = Command::new("tar")
         .arg("-xzf")
         .arg(&staged.path)
@@ -106,53 +170,53 @@ fn apply(staged: &Staged, dir: &Path) -> Applied {
         .map(|s| s.success())
         .unwrap_or(false);
     if !ok {
-        eprintln!("update: could not unpack {}", staged.path);
-        return Applied::Nothing;
+        return Err(format!("could not unpack {}", staged.path));
     }
     let top = std::fs::read_dir(&unpack)
         .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.join("install.sh").is_file()));
-    let Some(top) = top else {
-        eprintln!("update: the tarball has no install.sh");
-        let _ = std::fs::remove_dir_all(&unpack);
-        return Applied::Nothing;
-    };
+        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.join("install.sh").is_file()))
+        .ok_or("the tarball has no install.sh")?;
+    crate::trial::save(dir, t).map_err(|e| format!("cannot write the trial: {e}"))?;
+    start_watchdog(t, dir)?;
     let ran = Command::new("sh")
         .arg(top.join("install.sh"))
         .args(["--update", "--no-restart"])
+        .stdin(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     let _ = std::fs::remove_dir_all(&unpack);
-    if !ran {
-        eprintln!("update: install.sh failed; staying on the current version");
-        return Applied::Nothing;
+    if !ran || !new_exe.is_file() {
+        // Half a swap is worse than none: put the old files back.
+        let _ = crate::trial::restore(t);
+        return Err("install.sh failed".into());
     }
     let _ = std::fs::remove_file(&staged.path);
-    let new_exe = install_root().join("bin/citylive-iso");
-    if new_exe.is_file() {
-        Applied::Relaunch(new_exe)
-    } else {
-        Applied::Nothing
-    }
+    let mut st = state::load(dir);
+    st.staged = None;
+    state::save(dir, &st);
+    crate::trial::log(dir, &format!("files of {} in place; starting it", staged.version));
+    Ok(Applied::Relaunch(new_exe))
 }
 
 #[cfg(windows)]
-fn apply(staged: &Staged, _dir: &Path) -> Applied {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    match std::process::Command::new(&staged.path)
-        .args(["/S", "/UPDATE"])
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-    {
-        Ok(_) => Applied::Exit,
-        Err(e) => {
-            eprintln!("update: could not start the installer: {e}");
-            Applied::Nothing
-        }
-    }
+fn install(staged: &Staged, dir: &Path, exe: &Path, t: &mut crate::trial::Trial) -> Result<Applied, String> {
+    let root = exe.parent().ok_or("no install folder")?.to_path_buf();
+    t.install_dir = root.to_string_lossy().to_string();
+    t.exe = root.join("citylive.exe").to_string_lossy().to_string();
+    t.args.clear();
+    let prev = PathBuf::from(&t.prev);
+    crate::trial::backup(&root, &prev, true).map_err(|e| format!("cannot back up the current version: {e}"))?;
+    crate::trial::save(dir, t).map_err(|e| format!("cannot write the trial: {e}"))?;
+    start_watchdog(t, dir)?;
+    let mut cmd = std::process::Command::new(&staged.path);
+    cmd.args(["/S", "/UPDATE"]);
+    crate::trial::spawn_detached(&mut cmd).map_err(|e| format!("could not start the installer: {e}"))?;
+    let mut st = state::load(dir);
+    st.staged = None;
+    state::save(dir, &st);
+    crate::trial::log(dir, &format!("installer for {} started; it closes this program and starts the new one", staged.version));
+    Ok(Applied::Exit)
 }
 
 /// Start the freshly installed binary in place of this process (Linux).

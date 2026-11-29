@@ -7,8 +7,14 @@
 //! Everything is a function of its arguments, so a still frame and a test both
 //! reproduce, and a day on which nothing is scheduled costs nothing at all.
 //!
+//! B212: `day_slots_in` / `active_in` add what the country really does that
+//! day (`customs`: midnight New Year shows, Bastille Day, Bonfire Night...).
+//!
 //! Days are civil day numbers (`model::days_from_civil`, 0 = 1970-01-01, a
 //! Thursday). Hours are local, 0..24.
+
+pub use crate::customs::{Kind as CustomKind, Place};
+use crate::customs::customs_on;
 
 /// What can be scheduled for a day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +27,14 @@ pub enum EventKind {
     Fireworks,
     /// Lanterns and stalls along the square, every Friday evening.
     NightMarket,
+    /// B212: wooden huts, lights and a tree on the square through Advent.
+    ChristmasMarket,
+    /// B212: trick-or-treaters door to door, pumpkins lit in the windows.
+    Halloween,
+    /// B212: the city marathon: roads closed 07:00-14:00, runners, crowds.
+    Marathon,
+    /// B212: the New Year countdown crowd at the show site.
+    Countdown,
 }
 
 /// One scheduled thing: its kind and when it starts and ends (local hours).
@@ -29,9 +43,22 @@ pub struct Slot {
     pub kind: EventKind,
     pub start: f32,
     pub end: f32,
+    /// The real name's feed line when a national custom put it on the day
+    /// (B212); `None` for the city's own random events.
+    pub line: Option<&'static str>,
+    /// Shell rate of a show (1 = a city display).
+    pub rate: f32,
+    /// Private rockets over the houses (New Year), 0..1.
+    pub private: f32,
+    /// How much of a thing it is here (Halloween in Japan: 0.25).
+    pub scale: f32,
 }
 
 impl Slot {
+    pub const fn new(kind: EventKind, start: f32, end: f32) -> Self {
+        Self { kind, start, end, line: None, rate: 1.0, private: 0.0, scale: 1.0 }
+    }
+
     pub fn contains(&self, hour: f32) -> bool {
         hour >= self.start && hour < self.end
     }
@@ -81,18 +108,66 @@ pub fn day_slots(seed: u64, day: i64) -> Vec<Slot> {
     let mut v = Vec::new();
     if festival_saturday(seed, day) {
         // Late morning to evening; the crowds peak mid afternoon.
-        v.push(Slot { kind: EventKind::StreetFestival, start: 11.0, end: 19.0 });
+        v.push(Slot::new(EventKind::StreetFestival, 11.0, 19.0));
         // The finale: the same night, a twenty-minute show (the renderer also
         // waits for the glow, so it is a fixed late slot).
-        v.push(Slot { kind: EventKind::Fireworks, start: 21.0, end: 21.0 + 1200.0 / 3600.0 });
+        v.push(Slot::new(EventKind::Fireworks, 21.0, 21.0 + 1200.0 / 3600.0));
     }
     if parade_sunday(seed, day) {
-        v.push(Slot { kind: EventKind::Parade, start: 13.0, end: 15.0 });
+        v.push(Slot::new(EventKind::Parade, 13.0, 15.0));
         // The parade Sunday ends with a short show over the park.
-        v.push(Slot { kind: EventKind::Fireworks, start: 21.0, end: 21.25 });
+        v.push(Slot::new(EventKind::Fireworks, 21.0, 21.25));
     }
     if weekday(day) == 5 {
-        v.push(Slot { kind: EventKind::NightMarket, start: 18.0, end: 23.0 });
+        v.push(Slot::new(EventKind::NightMarket, 18.0, 23.0));
+    }
+    v.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    v
+}
+
+/// Day schedule for a place (B212): the city's own events plus what the
+/// country really does on the day (`customs`). A custom show replaces the
+/// city's invented one that day, so a real midnight show is never doubled.
+/// `sunset` (local hour) places "at dusk" shows.
+pub fn day_slots_in(seed: u64, day: i64, place: &Place, sunset: Option<f32>) -> Vec<Slot> {
+    let mut v = day_slots(seed, day);
+    let customs = customs_on(place, day, place.population);
+    let mut real_show = false;
+    for c in &customs {
+        let kind = match c.kind {
+            CustomKind::Fireworks => EventKind::Fireworks,
+            CustomKind::Parade | CustomKind::Carnival => EventKind::Parade,
+            CustomKind::ChristmasMarket => EventKind::ChristmasMarket,
+            CustomKind::Halloween => EventKind::Halloween,
+            CustomKind::Marathon => EventKind::Marathon,
+            CustomKind::Countdown => EventKind::Countdown,
+            CustomKind::Festival => EventKind::StreetFestival,
+        };
+        if kind == EventKind::Fireworks {
+            real_show = true;
+        }
+        let start = c.start_hour(sunset);
+        let end = c.end_hour(sunset);
+        if end <= start {
+            continue;
+        }
+        v.push(Slot { kind, start, end, line: Some(c.line), rate: c.rate, private: c.private, scale: c.scale });
+    }
+    if real_show {
+        v.retain(|s| s.kind != EventKind::Fireworks || s.line.is_some());
+    }
+    for k in [EventKind::Parade, EventKind::StreetFestival] {
+        if v.iter().any(|s| s.kind == k && s.line.is_some()) {
+            v.retain(|s| s.kind != k || s.line.is_some());
+        }
+    }
+    // The marathon owns the roads in the morning: the city's own parade moves
+    // to another Sunday; the Christmas market replaces the Friday night market.
+    if v.iter().any(|s| s.kind == EventKind::Marathon) {
+        v.retain(|s| s.kind != EventKind::Parade || s.line.is_some());
+    }
+    if v.iter().any(|s| s.kind == EventKind::ChristmasMarket) {
+        v.retain(|s| s.kind != EventKind::NightMarket);
     }
     v.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
     v
@@ -106,29 +181,98 @@ pub struct Active {
     /// Seconds since the show began (a show is 15-20 minutes).
     pub fireworks: Option<f32>,
     pub night_market: Option<f32>,
+    /// The real event's own feed line (B212), when a custom is running.
+    pub fireworks_line: Option<&'static str>,
+    pub parade_line: Option<&'static str>,
+    /// B212: the show's length (s; 0 = the usual), shell rate and private rockets.
+    pub fireworks_secs: f32,
+    pub fireworks_rate: f32,
+    pub private: f32,
+    /// B212: progress through each calendar event, and its feed line.
+    pub christmas_market: Option<f32>,
+    /// Halloween: progress, and how much of a thing it is here (0.25 = light).
+    pub halloween: Option<f32>,
+    pub halloween_scale: f32,
+    pub marathon: Option<f32>,
+    pub countdown: Option<f32>,
+    pub festival_line: Option<&'static str>,
+    pub market_line: Option<&'static str>,
+    pub halloween_line: Option<&'static str>,
+    pub marathon_line: Option<&'static str>,
+    pub countdown_line: Option<&'static str>,
 }
 
 impl Active {
+    /// A show is held back above ~30 km/h of wind and in a thunderstorm
+    /// (organiser practice); the crowd goes home. Parades go on in wind.
+    pub fn weather_gate(&mut self, sky: &SkyNow) {
+        if self.fireworks.is_some() && !crate::customs::fireworks_allowed(sky.wind_kmh, sky.storm) {
+            self.fireworks = None;
+        }
+    }
+
     pub fn any(&self) -> bool {
         self.festival.is_some()
             || self.parade.is_some()
             || self.fireworks.is_some()
             || self.night_market.is_some()
+            || self.christmas_market.is_some()
+            || self.halloween.is_some()
+            || self.marathon.is_some()
+            || self.countdown.is_some()
     }
 }
 
 /// The events running at `hour`, each with its 0..1 progress.
 pub fn active(seed: u64, day: i64, hour: f32) -> Active {
+    active_from(day_slots(seed, day), hour)
+}
+
+/// [`active`] for a place on its calendar (B212).
+pub fn active_in(seed: u64, day: i64, hour: f32, place: &Place, sunset: Option<f32>) -> Active {
+    active_from(day_slots_in(seed, day, place, sunset), hour)
+}
+
+fn active_from(slots: Vec<Slot>, hour: f32) -> Active {
     let mut a = Active::default();
-    for s in day_slots(seed, day) {
+    for s in slots {
         if !s.contains(hour) {
             continue;
         }
         let p = Some(s.progress(hour));
         match s.kind {
-            EventKind::StreetFestival => a.festival = p,
-            EventKind::Parade => a.parade = p,
-            EventKind::Fireworks => a.fireworks = Some((hour - s.start) * 3600.0),
+            EventKind::StreetFestival => {
+                a.festival = p;
+                a.festival_line = s.line;
+            }
+            EventKind::Parade => {
+                a.parade = p;
+                a.parade_line = s.line;
+            }
+            EventKind::Fireworks => {
+                a.fireworks = Some((hour - s.start) * 3600.0);
+                a.fireworks_line = s.line;
+                a.fireworks_secs = (s.end - s.start) * 3600.0;
+                a.fireworks_rate = s.rate;
+                a.private = s.private;
+            }
+            EventKind::ChristmasMarket => {
+                a.christmas_market = p;
+                a.market_line = s.line;
+            }
+            EventKind::Halloween => {
+                a.halloween = p;
+                a.halloween_scale = s.scale;
+                a.halloween_line = s.line;
+            }
+            EventKind::Marathon => {
+                a.marathon = p;
+                a.marathon_line = s.line;
+            }
+            EventKind::Countdown => {
+                a.countdown = p;
+                a.countdown_line = s.line;
+            }
             EventKind::NightMarket => a.night_market = p,
         }
     }
@@ -164,6 +308,10 @@ pub fn feed_line(kind: EventKind, seed: u64, day: i64) -> String {
             "The Friday night market has lit its lanterns.",
             "Night market on the square: lanterns, food stalls and slow strolling.",
         ]),
+        EventKind::ChristmasMarket => "The Christmas market is open: lights, mulled wine, gingerbread.".to_string(),
+        EventKind::Halloween => "Halloween: trick-or-treaters are out with their pumpkins.".to_string(),
+        EventKind::Marathon => "Marathon morning: roads closed, runners streaming past the crowds.".to_string(),
+        EventKind::Countdown => "The crowd is gathering for the countdown.".to_string(),
     }
 }
 
@@ -528,6 +676,67 @@ mod tests {
         }
         let avg = per_day.iter().sum::<usize>() as f32 / per_day.len() as f32;
         assert!((2.0..=5.0).contains(&avg), "a few a day, got {avg}");
+    }
+
+    #[test]
+    fn real_midnight_show_on_new_year_and_no_double_show() {
+        let uk = Place::new("GB");
+        let day = days_from_civil(2026, 1, 1);
+        let a = active_in(5, day, 0.05, &uk, None);
+        let secs = a.fireworks.expect("midnight show");
+        assert!((150.0..200.0).contains(&secs), "{secs}");
+        assert!(a.fireworks_line.is_some());
+        // Fifteen minutes long: over by 00:16.
+        assert!(active_in(5, day, 0.3, &uk, None).fireworks.is_none());
+        // Whatever festival Saturday falls on 1 Jan, the show is the real one only.
+        for seed in 0..40u64 {
+            let n = day_slots_in(seed, day, &uk, None).iter().filter(|s| s.kind == EventKind::Fireworks).count();
+            assert_eq!(n, 1, "seed {seed}");
+        }
+        // Japan has none at midnight.
+        assert!(active_in(5, day, 0.05, &Place::new("JP"), None).fireworks.is_none());
+    }
+
+    #[test]
+    fn bastille_day_has_a_parade_and_a_late_show() {
+        let fr = Place::new("FR");
+        let day = days_from_civil(2026, 7, 14);
+        let a = active_in(1, day, 10.5, &fr, None);
+        assert!(a.parade.is_some() && a.parade_line.unwrap().contains("Bastille"));
+        assert!(active_in(1, day, 23.1, &fr, None).fireworks.is_some());
+        assert!(active_in(1, day, 21.0, &fr, None).fireworks.is_none());
+        // Elsewhere that day is the city's own calendar.
+        assert_eq!(day_slots_in(1, day, &Place::new("DE"), None), day_slots(1, day));
+    }
+
+    #[test]
+    fn dusk_shows_follow_the_sunset() {
+        let us = Place::new("US");
+        let day = days_from_civil(2026, 7, 4);
+        let early = day_slots_in(2, day, &us, Some(19.5));
+        let late = day_slots_in(2, day, &us, Some(21.0));
+        let st = |v: &[Slot]| v.iter().find(|s| s.kind == EventKind::Fireworks && s.line.is_some()).unwrap().start;
+        assert!(st(&late) > st(&early) + 1.0);
+    }
+
+    #[test]
+    fn wind_and_storms_cancel_the_show_not_the_parade() {
+        let uk = Place::new("GB");
+        let day = days_from_civil(2026, 11, 5);
+        let mut a = active_in(1, day, 19.1, &uk, None);
+        assert!(a.fireworks.is_some());
+        let calm = SkyNow { wind_kmh: 10.0, ..SkyNow::default() };
+        a.weather_gate(&calm);
+        assert!(a.fireworks.is_some());
+        a.weather_gate(&SkyNow { wind_kmh: 40.0, ..SkyNow::default() });
+        assert!(a.fireworks.is_none());
+        let mut b = active_in(1, day, 19.1, &uk, None);
+        b.weather_gate(&SkyNow { storm: true, ..calm });
+        assert!(b.fireworks.is_none());
+        let fr = days_from_civil(2026, 7, 14);
+        let mut p = active_in(1, fr, 10.5, &Place::new("FR"), None);
+        p.weather_gate(&SkyNow { wind_kmh: 40.0, ..SkyNow::default() });
+        assert!(p.parade.is_some());
     }
 
     #[test]

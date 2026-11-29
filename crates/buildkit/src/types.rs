@@ -581,6 +581,8 @@ impl BuildingType {
         };
 
         BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             building_type: Some(*self),
             function,
             landmark_kind: l_kind,
@@ -593,6 +595,8 @@ impl BuildingType {
             seed,
             variant,
             biome: crate::style::BiomeStyle::Temperate,
+            front: 1,
+            driveway: 0,
         }
     }
 }
@@ -617,6 +621,15 @@ pub struct BuildingSpec {
     /// The land's building vernacular (D66 item 4): a palette / roof / material
     /// shift applied to the catalogue's own art, never a second catalogue.
     pub biome: crate::style::BiomeStyle,
+    /// Which side the street is on: 0 = +x, 1 = +y, 2 = -x, 3 = -y.
+    pub front: u8,
+    /// Packed `map::driveways::DrivewaySpec` (0 = none).
+    pub driveway: u8,
+    /// B195: the rooftop venue this building's roof carries
+    /// (`map::rooftop::pack`, 0 = an ordinary roof).
+    pub roof_venue: u16,
+    /// B230: packed `map::arch::LotArch` (0 = the legacy temperate mix).
+    pub arch: u16,
 }
 
 impl PartialEq for BuildingSpec {
@@ -633,6 +646,10 @@ impl PartialEq for BuildingSpec {
             && self.seed == other.seed
             && self.variant == other.variant
             && self.biome == other.biome
+            && self.front == other.front
+            && self.driveway == other.driveway
+            && self.roof_venue == other.roof_venue
+            && self.arch == other.arch
     }
 }
 
@@ -652,6 +669,10 @@ impl Hash for BuildingSpec {
         self.seed.hash(state);
         self.variant.hash(state);
         self.biome.hash(state);
+        self.front.hash(state);
+        self.driveway.hash(state);
+        self.roof_venue.hash(state);
+        self.arch.hash(state);
     }
 }
 
@@ -742,6 +763,19 @@ pub struct Light {
     pub tint: [f32; 3],
     /// Time of day in hours (0.0 .. 24.0).
     pub hour: f32,
+    /// B104: which screen side the sun is on, −1 (left, morning) .. +1 (right,
+    /// evening). A wall on that side of a building faces the low sun; the other
+    /// one faces away from it and stays cool. B205: 0 = the real sun lights
+    /// neither visible wall, so both stay cool.
+    pub sun_side: f32,
+    /// B104: how warm that low light is, 0 (none: noon or night) .. 1 (the
+    /// golden hour and the sunset). Applied to walls only — see `color::surf`.
+    pub sun_warm: f32,
+    /// B205: the glass face that mirrors the low sun into the camera, −1 left,
+    /// +1 right, 0 none (`sky::palette::glass_flare`), and how strongly, 0..1.
+    /// Curtain-wall panes on that face flare gold (`parts::paint_glass_curtain_tinted`).
+    pub flare_side: f32,
+    pub flare: f32,
 }
 
 impl Light {
@@ -756,6 +790,10 @@ impl Light {
             night: 0.0,
             tint: [1.0, 1.0, 1.0],
             hour: 12.0,
+            sun_side: 0.0,
+            sun_warm: 0.0,
+            flare_side: 0.0,
+            flare: 0.0,
         }
     }
 
@@ -766,6 +804,10 @@ impl Light {
             night: 0.45,
             tint: [1.05, 0.78, 0.62],
             hour: 18.5,
+            sun_side: 1.0,
+            sun_warm: 1.0,
+            flare_side: 0.0,
+            flare: 0.0,
         }
     }
 
@@ -776,7 +818,36 @@ impl Light {
             night: 1.0,
             tint: [0.38, 0.42, 0.58],
             hour: 22.0,
+            sun_side: 0.0,
+            sun_warm: 0.0,
+            flare_side: 0.0,
+            flare: 0.0,
         }
+    }
+
+    /// B104: the sprite cache key. Two bakes that differ in the wall light must
+    /// not share sprites (a morning bake must not wear the evening's warm
+    /// walls), so the side and the warmth are part of the key.
+    #[inline]
+    pub fn wall_key(&self) -> u8 {
+        let side = if self.sun_side > 0.0 {
+            1
+        } else if self.sun_side < 0.0 {
+            0
+        } else {
+            2 // B205: neither wall faces the sun
+        };
+        let warm = (self.sun_warm.clamp(0.0, 1.0) * 2.0).round() as u8;
+        // B205: the glass flare is baked too (side 2 bits, level 0..2).
+        let flare = (self.flare.clamp(0.0, 1.0) * 2.0).round() as u8;
+        let fside = if flare == 0 {
+            0
+        } else if self.flare_side > 0.0 {
+            1
+        } else {
+            2
+        };
+        side | (warm << 2) | (fside << 4) | (flare << 6)
     }
 
     #[inline]
@@ -796,6 +867,14 @@ impl Light {
 pub struct WinPane {
     pub px: Vec<(i16, i16)>,
     pub warm: bool,
+    /// B240: sealed glazing (a curtain wall's cell): it lights but never opens.
+    pub sealed: bool,
+    /// B240: the storey this window is on and how many the building has, so the
+    /// renderer can give every window of a floor the same light slot (the sim
+    /// plans its lights one floor at a time). `floors == 1` means the painter
+    /// did not say; the renderer then falls back to its old slot order.
+    pub floor: u8,
+    pub floors: u8,
 }
 
 /// A rendered sprite: pixels, the depth/height plane, the roof it drew and the
@@ -814,6 +893,13 @@ pub struct Sprite {
     pub depth: Vec<u16>,
     /// B71: the pitched roof the last roof part drew (eave, ridge, form).
     pub roof: Option<render::scene::RoofInfo>,
+    /// B195: the flat roof deck a rooftop venue was furnished on (tiles from
+    /// the anchor, height in pixels: FIT and the height stretch applied).
+    pub deck: Option<render::scene::Deck>,
+    /// B195 r2: the venue's switchable lights (string lights, the pool's glow,
+    /// the stair door): sprite pixel and its lit colour, for the pixels that
+    /// differ from the sprite as drawn (lights off). Empty unless a night bake.
+    pub lights: Vec<(i16, i16, u32)>,
     /// B72 (D78): the window panes the sim can switch. They are painted **dark**
     /// here; the renderer lights the ones whose building has someone in.
     pub win: Vec<WinPane>,
@@ -822,6 +908,27 @@ pub struct Sprite {
     pub surf: Vec<u8>,
     /// The tag stamped onto every pixel written from now on.
     pub stamp: u8,
+    /// B240: the storey the next pane recorded will belong to, and the
+    /// building's storey count (see [`WinPane::floor`]).
+    pub pane_floor: (u8, u8),
+    /// B240 r2: the storey the volume being painted starts on and the whole
+    /// building's storey count. A painter numbers floors within its own face; a
+    /// setback tower is several volumes, so without this every volume restarted
+    /// at "floor 0 of 2" and its lights missed the sim's per-floor plan.
+    pub pane_storey: Option<(u8, u8)>,
+    /// B240: which recorded pane (1-based index into [`Sprite::win`]) still owns
+    /// the pixel, or 0. Any later part that paints the pixel clears it, so a
+    /// window is only seen where the glass it painted is the topmost thing —
+    /// exact where a colour snapshot is not (a dark slate roof and a dark night
+    /// pane are the same colour, and the roof used to keep the light).
+    pub pane_of: Vec<u16>,
+    /// B109: how far the hand-made art's heights are stretched while it draws
+    /// (see `geom::zscaled`); depth values follow. `1.0` is no scaling.
+    pub zs: f32,
+    /// B136b: the lot's fences, walls and hedges (a front garden's edge, a
+    /// construction site's orange netting): their rects in tiles from the plot's
+    /// origin, so the shadow bake can cast from them like any other fence.
+    pub fences: Vec<render::scene::FenceRun>,
 }
 
 impl Sprite {
@@ -834,9 +941,16 @@ impl Sprite {
             px: vec![0; w * h],
             depth: vec![0; w * h],
             roof: None,
+            deck: None,
+            lights: Vec::new(),
             win: Vec::new(),
             surf: vec![0; w * h],
             stamp: render::snow::NONE,
+            pane_floor: (0, 1),
+            pane_storey: None,
+            pane_of: vec![0; w * h],
+            zs: 1.0,
+            fences: Vec::new(),
         }
     }
 
@@ -855,17 +969,77 @@ impl Sprite {
         self.depth.fill(0);
         self.surf.resize(w * h, 0);
         self.surf.fill(0);
+        self.pane_of.resize(w * h, 0);
+        self.pane_of.fill(0);
         self.stamp = render::snow::NONE;
         self.roof = None;
         self.win.clear();
+        self.fences.clear();
+    }
+
+    /// B240: record a switchable pane. Its `pane_of` ids are written here, so
+    /// [`Sprite::visible_panes`] can tell exactly which of its pixels are still
+    /// its own after every later part has been drawn.
+    pub fn push_pane(&mut self, px: Vec<(i16, i16)>, warm: bool, sealed: bool) {
+        let id = (self.win.len() + 1).min(u16::MAX as usize) as u16;
+        for &(x, y) in &px {
+            if x >= 0 && (x as usize) < self.w && y >= 0 && (y as usize) < self.h {
+                self.pane_of[y as usize * self.w + x as usize] = id;
+            }
+        }
+        let (mut floor, mut floors) = self.pane_floor;
+        if let Some((base, total)) = self.pane_storey {
+            if floors > 1 && total > 1 {
+                floors = total;
+                floor = floor.saturating_add(base).min(total - 1);
+            }
+        }
+        self.win.push(WinPane { px, warm, sealed, floor, floors });
+    }
+
+    fn px_at(&self, x: i32, y: i32) -> u32 {
+        if x >= 0 && (x as usize) < self.w && y >= 0 && (y as usize) < self.h {
+            self.px[y as usize * self.w + x as usize]
+        } else {
+            0
+        }
+    }
+
+    /// B240: the panes as they are finally seen: each keeps only the pixels no
+    /// later part painted over, and a pane left with nothing is dropped.
+    pub fn visible_panes(&self) -> Vec<WinPane> {
+        self.win
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let id = (i + 1).min(u16::MAX as usize) as u16;
+                let px: Vec<(i16, i16)> = p
+                    .px
+                    .iter()
+                    .copied()
+                    .filter(|&(x, y)| {
+                        x >= 0
+                            && (x as usize) < self.w
+                            && y >= 0
+                            && (y as usize) < self.h
+                            && self.pane_of[y as usize * self.w + x as usize] == id
+                            && self.px_at(x as i32, y as i32) != 0
+                    })
+                    .collect();
+                (!px.is_empty()).then_some(WinPane { px, warm: p.warm, sealed: p.sealed, floor: p.floor, floors: p.floors })
+            })
+            .collect()
     }
 
     #[inline]
     pub fn set_pixel(&mut self, x: i32, y: i32, color: u32, depth: u16) {
         if x >= 0 && (x as usize) < self.w && y >= 0 && (y as usize) < self.h {
+            let depth = if self.zs == 1.0 { depth } else { (depth as f32 * self.zs).min(65535.0) as u16 };
             let idx = y as usize * self.w + x as usize;
             self.px[idx] = color;
             self.depth[idx] = depth;
+            // B240: a part painted here is not window glass any more.
+            self.pane_of[idx] = 0;
             if self.stamp != render::snow::NONE {
                 self.surf[idx] = self.stamp;
             } else if color != 0 {
@@ -879,9 +1053,11 @@ impl Sprite {
     #[inline]
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: u32, depth: u16, alpha: f32) {
         if x >= 0 && (x as usize) < self.w && y >= 0 && (y as usize) < self.h && alpha > 0.0 {
+            let depth = if self.zs == 1.0 { depth } else { (depth as f32 * self.zs).min(65535.0) as u16 };
             let idx = y as usize * self.w + x as usize;
             let dst = self.px[idx];
             self.px[idx] = render::palette::blend(dst, color, alpha);
+            self.pane_of[idx] = 0;
             if depth > self.depth[idx] {
                 self.depth[idx] = depth;
             }

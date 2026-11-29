@@ -22,10 +22,15 @@ pub fn is_small_species(s: TreeSpecies) -> bool {
 
 /// The small species a garden tree or a street tree may be, per land (a palm on
 /// a temperate street would look like a mistake).
-pub const GARDEN: [TreeSpecies; 4] = [
+///
+/// B207 r2: the cherry (which also stands for magnolia, plum and almond) is
+/// listed twice, so three in five garden and street trees flower in spring
+/// (a town is planted for its blossom; the wild wood is not).
+pub const GARDEN: [TreeSpecies; 5] = [
     TreeSpecies::Apple,
     TreeSpecies::Cherry,
     TreeSpecies::Birch,
+    TreeSpecies::Cherry,
     TreeSpecies::JapaneseMaple,
 ];
 

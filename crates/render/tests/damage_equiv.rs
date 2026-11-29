@@ -120,6 +120,7 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
     s.set_water_brightness(0.5);
     let (mut cover, mut storm) = (0.3f32, 0.0f32);
     let mut last_traffic: Vec<render::traffic::Body> = Vec::new();
+    let mut last_movers: Vec<render::rail::Body> = Vec::new();
     let mut t = 0.0f32;
     let mut fw = std::env::var("FW_START").ok().and_then(|v| v.parse().ok()).unwrap_or(1040.0f32);
     for step in 0..steps {
@@ -201,6 +202,8 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
                         lift: 0.0,
                         brake: rng.f() > 0.5,
                         signal: 0,
+                        wreck: 0,
+                        motion: render::traffic::Motion::default(),
                     });
                 }
                 last_traffic = v.clone();
@@ -224,8 +227,16 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
                         age: t,
                         set: (rng.next() % 3) as u8,
                         phase: rng.f(),
+                        hidden: 0,
+                        car: render::trains::CarLook {
+                            model: render::trains::Model::from_code((rng.next() % 14) as u8),
+                            livery: (rng.next() % 64) as u8,
+                            flags: (rng.next() % 32) as u8,
+                        },
+                        air: Default::default(),
                     });
                 }
+                last_movers = v.clone();
                 s.set_movers(v);
             }
             "people" => {
@@ -243,6 +254,7 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
                         open: false,
                         lift: 0,
                         frame: 0,
+                        gait: render::people::Gait::NONE,
                     });
                 }
                 s.set_people(&v, t);
@@ -256,6 +268,7 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
                     parade: None,
                     fireworks: Some(fw),
                     night_market: if rng.f() > 0.5 { Some(0.5) } else { None },
+                    ..Default::default()
                 };
                 s.set_events(ev, 21.0 * 3600.0);
             }
@@ -310,6 +323,12 @@ fn run_alt(seed: u64, ops: &[&str], steps: usize, alt: f64) {
                     eprintln!("  near: {:?} {:?} dir {:?} lights {} brake {} box {r:?}", b.kind, b.style, b.dir, b.lights, b.brake);
                 }
             }
+            for b in &last_movers {
+                let r = s.mover_rect(b);
+                if r.x1 > x0 as i32 - 90 && r.x0 < x1 as i32 + 90 && r.y1 > y0 as i32 - 90 && r.y0 < y1 as i32 + 90 {
+                    eprintln!("  near mover: {:?} model {:?} dir {:?} lift {} box {r:?}", b.kind, b.car, b.dir, b.lift);
+                }
+            }
             eprintln!("diff bbox ({x0},{y0})-({x1},{y1}); two fulls differ by {m} px");
         }
         assert_eq!(n, 0, "seed {seed} step {step} after '{op}': {n} px differ (first {first:?})");
@@ -336,7 +355,6 @@ fn damage_matches_full_for_overlay_ops() {
 }
 
 #[test]
-#[ignore = "B93 open item: residual few-pixel debris from lamp pools and shadows on slopes (see the handback); run with --ignored"]
 fn damage_matches_full_for_moving_things() {
     for seed in [4, 8] {
         run(seed, &["traffic", "movers", "people", "light", "ambient"], 200);
@@ -346,7 +364,6 @@ fn damage_matches_full_for_moving_things() {
 /// A low sun throws long shadows from every moving thing; they must be repainted
 /// when the thing moves on.
 #[test]
-#[ignore = "B93 open item: residual few-pixel shadow debris at low sun (see the handback); run with --ignored"]
 fn damage_matches_full_for_moving_things_at_low_sun() {
     for alt in [12.0, 5.0] {
         for op in ["traffic", "movers", "people"] {
@@ -399,6 +416,8 @@ fn vehicle_box_check(alt: Option<f64>) {
                         lift: 0.0,
                         brake: true,
                         signal: 1,
+                        wreck: 0,
+                        motion: render::traffic::Motion::default(),
                     };
                     sc.set_traffic(vec![body]);
                     let r = sc.traffic_rect(&body);
@@ -467,6 +486,14 @@ fn a_mover_paints_inside_its_damage_box() {
                                     age: 0.3,
                                     set,
                                     phase,
+                                    hidden: 0,
+                                    // B182: the tallest, longest and lit units.
+                                    car: render::trains::CarLook {
+                                        model: [render::trains::Model::SteamLoco, render::trains::Model::EmuMid, render::trains::Model::EmuCab][set as usize],
+                                        livery: 0x10,
+                                        flags: render::trains::flag::HEAD | render::trains::flag::TAIL | render::trains::flag::WIRES | render::trains::flag::MOVING,
+                                    },
+                                    air: Default::default(),
                                 };
                                 sc.set_movers(vec![body]);
                                 let r = sc.mover_rect(&body);
@@ -529,6 +556,7 @@ fn a_fire_at_night_leaves_no_glow_behind() {
         h: 4,
         level: 4,
         wall: 24,
+        storeys: 3,
         stage: 1,
         u: 0.5,
     };

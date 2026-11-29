@@ -9,3 +9,7 @@ publish.workspace = true
 [dependencies]
 world = { path = "../world" }
 render = { path = "../render" }
+
+[dev-dependencies]
+map = { path = "../map" }
+libc = "0.2"

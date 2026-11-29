@@ -55,7 +55,8 @@ impl SceneKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LifeScene {
     pub kind: SceneKind,
-    /// Sim seconds at which it begins and how long it lasts.
+    /// Sim seconds at which it begins and how long it lasts (B241: motion
+    /// seconds — the clock the people layer draws it with).
     pub start: f64,
     pub dur: f64,
     /// The tile the gathering is built around (a door, or the middle of a
@@ -208,12 +209,31 @@ fn hazard(age: u16) -> f32 {
     }
 }
 
+/// A slump trims one in this many workers per day it lasts (B121b).
+pub(crate) const SLUMP_TRIM_DAYS: u64 = 48;
+
 /// (B52) The slump is the economy's: `Sim::in_slump`, handed to the life pass
 /// as `People::econ_slump` before each hourly sync.
 
-/// Per life year.
-const BIRTH_RATE: f32 = 0.18;
-const WEDDING_RATE: f32 = 0.14;
+/// B155: births per life year to a wife of this age (a couple with a spare
+/// bed): a young mother is likelier than an older one, none before 18 or after
+/// 43; about three children over a wife's fertile years. A settled town renews
+/// part of itself this way; the rest of the turnover is newcomers, drawn by jobs.
+pub(crate) fn fertility(age: u16) -> f32 {
+    match age {
+        18..=19 => 0.07,
+        20..=24 => 0.16,
+        25..=29 => 0.20,
+        30..=34 => 0.17,
+        35..=39 => 0.09,
+        40..=43 => 0.03,
+        _ => 0.0,
+    }
+}
+/// A household with this many children under 18 has no more.
+const MAX_KIDS: u32 = 3;
+/// Per life year, per available pair of singles.
+const WEDDING_RATE: f32 = 0.25;
 const MOVE_OUT_RATE: f32 = 0.20;
 const LEAVE_RATE: f32 = 0.01;
 /// The share of working-age adults without work above which the town is in
@@ -266,22 +286,38 @@ impl People {
 
     /// Run the life pass for every sim day since the last one (at most a week
     /// at a time: a long catch-up replays the recent past, not all of it).
-    /// `now` is the sim clock in seconds. Cheap when it is not a new day.
-    pub fn life_pass(&mut self, w: &World, homes: &[HomeSlot], now: f64) {
+    /// `now` is the growth clock in seconds; `motion` is B241's motion clock.
+    /// Cheap when it is not a new day.
+    ///
+    /// B241 (D192): the roster pass stays on the growth clock (a life year is
+    /// growth, and the growth calendar decides *whose* day it is), but every
+    /// scene it schedules is read back by the **motion** clock —
+    /// [`scene_figures`] is handed the viewer's time — so the scenes and the
+    /// feed lines that go with them are stamped in motion seconds. At the month
+    /// pace the two clocks are the same and this is the old single clock.
+    pub fn life_pass(&mut self, w: &World, homes: &[HomeSlot], now: f64, motion: f64) {
         let day = (now / 86400.0).floor() as i64;
         if self.last_day >= day {
             return;
         }
         let from = (self.last_day + 1).max(day - 6);
         let c = civic(w.lots);
+        let mday = (motion / 86400.0).floor() as i64;
         for d in from..=day {
-            self.one_day(w, homes, &c, d);
+            // Today's motion midnight for the day being run, one motion day
+            // further back for each older day of the catch-up. Growth days come
+            // faster than motion days at the day pace, so an older day can land
+            // before epoch 0 — which is right: it is long past, so its lines
+            // tell at once and its gatherings are never drawn.
+            let md = mday - (day - d);
+            self.one_day(w, homes, &c, d, md as f64 * 86400.0);
         }
         self.last_day = day;
-        self.scenes.retain(|s| s.start + s.dur > now - 86400.0);
+        self.scenes.retain(|s| s.start + s.dur > motion - 86400.0);
     }
 
-    /// Lines whose scene has begun, oldest first; each is told once.
+    /// Lines whose scene has begun, oldest first; each is told once. `now` is
+    /// B241's motion clock: a line is told when its scene is drawn.
     pub fn due_lines(&mut self, now: f64) -> Vec<String> {
         let mut out = Vec::new();
         self.scenes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
@@ -298,7 +334,8 @@ impl People {
 
     /// A household moved in at `door`: put a truck at the front door at the
     /// next 9 o'clock (a few to a day, so a boom shows a row of trucks, not a
-    /// jam). `tell` gives the first one a feed line.
+    /// jam). `tell` gives the first one a feed line. `now` is B241's motion
+    /// clock: nine o'clock is nine of the real day, at every pace.
     pub fn moves_in(&mut self, w: &World, arrivals: &[Arrival], now: f64, tell: bool) {
         let day = (now / 86400.0).floor();
         let hour = (now / 3600.0).rem_euclid(24.0);
@@ -353,9 +390,8 @@ impl People {
         }
     }
 
-    fn one_day(&mut self, w: &World, homes: &[HomeSlot], c: &Civic, d: i64) {
+    fn one_day(&mut self, w: &World, homes: &[HomeSlot], c: &Civic, d: i64, base: f64) {
         let mut rng = Rng::new(w.seed ^ (d as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x11FE_B48);
-        let base = d as f64 * 86400.0;
         let n = self.list.len();
         // Beds: who sleeps where, so a move or a birth finds a free one.
         let mut cap: std::collections::BTreeMap<(i32, i32), u32> = std::collections::BTreeMap::new();
@@ -402,12 +438,17 @@ impl People {
         let was = self.slump;
         self.slump = self.econ_slump;
         let mut laid_off = 0usize;
-        if self.slump && !was {
+        // B121b: no mass layoff on the first day any more. The closures of the books lay
+        // their own staff off; the slump itself only trims a thin slice each day it lasts
+        // (1 in SLUMP_TRIM_DAYS of the workers, a different slice each day), so
+        // unemployment climbs over days instead of 0 -> 30 % overnight.
+        let _ = was;
+        if self.slump {
             for (id, p) in self.list.iter_mut().enumerate() {
                 if p.alive()
                     && p.kind == AgeGroup::Adult
                     && matches!(p.job_kind, JobKind::Factory | JobKind::Office | JobKind::Shop)
-                    && (id as u64).wrapping_mul(0x9E37_79B9) >> 5 & 3 == (d as u64 & 3)
+                    && ((id as u64).wrapping_mul(0x9E37_79B9) >> 5) % SLUMP_TRIM_DAYS == (d as u64 % SLUMP_TRIM_DAYS)
                 {
                     p.job = None;
                     p.job_kind = JobKind::None;
@@ -466,6 +507,7 @@ impl People {
             }
             let p = self.list[id].clone();
             self.list[id].life = Life::Dead;
+            self.tally[2] += 1;
             self.list[id].job = None;
             self.list[id].job_kind = JobKind::None;
             if let Some(sp) = p.spouse {
@@ -515,7 +557,7 @@ impl People {
             let mut women: Vec<usize> = Vec::new();
             let mut men: Vec<usize> = Vec::new();
             for (id, p) in self.list.iter().enumerate() {
-                if p.alive() && p.spouse.is_none() && (20..=45).contains(&p.age) {
+                if p.alive() && p.spouse.is_none() && (18..=45).contains(&p.age) {
                     if p.female() {
                         women.push(id);
                     } else {
@@ -527,7 +569,7 @@ impl People {
             let expect = pairs * per_day(WEDDING_RATE);
             let mut count = expect.floor() as usize + rng.chance(expect.fract()) as usize;
             let mut tries = 0;
-            while count > 0 && tries < 12 && !women.is_empty() && !men.is_empty() {
+            while count > 0 && tries < 48 && !women.is_empty() && !men.is_empty() {
                 tries += 1;
                 let wi = rng.usize(women.len());
                 let mi = rng.usize(men.len());
@@ -539,6 +581,7 @@ impl People {
                 women.swap_remove(wi);
                 men.swap_remove(mi);
                 count -= 1;
+                self.tally[4] += 1;
                 // Her name is his; the pair set up house together.
                 let (fname, mname) = (self.list[f].given(), self.list[m].given());
                 let last = self.list[m].last;
@@ -596,8 +639,19 @@ impl People {
         // 4. Births: a couple with a spare bed and a mother of an age to.
         {
             let mut births: Vec<usize> = Vec::new();
+            let mut kids_of: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+            for p in self.list.iter() {
+                if p.alive() && p.age < 18 {
+                    if let Some(m) = p.parent {
+                        *kids_of.entry(m).or_insert(0) += 1;
+                    }
+                }
+            }
             for (id, p) in self.list.iter().enumerate() {
-                if !p.alive() || !p.female() || !(20..=40).contains(&p.age) {
+                if !p.alive() || !p.female() || fertility(p.age) <= 0.0 {
+                    continue;
+                }
+                if kids_of.get(&(id as u32)).copied().unwrap_or(0) >= MAX_KIDS {
                     continue;
                 }
                 let Some(sp) = p.spouse else { continue };
@@ -605,18 +659,22 @@ impl People {
                 if !self.list.get(sp as usize).map(|s| s.alive()).unwrap_or(false) {
                     continue;
                 }
-                if free(&cap, &occ, h) < 1 {
+                // A baby sleeps in the parents' room (it takes no bed of its own
+                // until it is two), so a full house still has room for one (a family
+                // may squeeze one over its beds).
+                if occ.get(&h).copied().unwrap_or(0) > cap.get(&h).copied().unwrap_or(0) + 1 {
                     continue;
                 }
-                if rng.f32() < per_day(BIRTH_RATE) {
+                if rng.f32() < per_day(fertility(p.age)) {
                     births.push(id);
                 }
             }
             for mid in births {
                 let Some(door) = self.list[mid].home else { continue };
-                if free(&cap, &occ, door) < 1 || self.list.len() >= MAX_PEOPLE * 2 {
+                if occ.get(&door).copied().unwrap_or(0) > cap.get(&door).copied().unwrap_or(0) + 1 || self.list.len() >= MAX_PEOPLE * 2 {
                     continue;
                 }
+                self.tally[0] += 1;
                 let girl = rng.chance(0.5);
                 let mut first = 0u8;
                 for _ in 0..64 {
@@ -722,6 +780,7 @@ impl People {
                     && p.home.map(|h| !grown_up.contains(&h)).unwrap_or(false)
                 {
                     p.life = Life::Away;
+                    self.tally[3] += 1;
                     p.job = None;
                     p.job_kind = JobKind::None;
                 }
@@ -758,6 +817,7 @@ impl People {
                 let surname = self.list[adults[0]].surname();
                 for &i in &members {
                     self.list[i].life = Life::Away;
+                    self.tally[3] += 1;
                     self.list[i].job = None;
                     self.list[i].job_kind = JobKind::None;
                     // Their partners, if any, went with them: no stale links.
@@ -840,6 +900,7 @@ impl People {
                 dir,
                 open: s.open,
                 lift: 0,
+                gait: Gait::NONE,
             };
             match s.kind {
                 SceneKind::Note => {}

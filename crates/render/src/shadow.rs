@@ -26,7 +26,7 @@ use crate::framebuffer::{Framebuffer, TAG_BUILT, TAG_PROP};
 use crate::iso::Camera;
 use crate::light::{Caster, LightState};
 use crate::palette::{self, TRANSPARENT};
-use map::iso_consts::{HEIGHT_UNIT, TILE_W};
+use map::iso_consts::{height_unit, tile_w};
 use map::TileMap;
 
 /// Shadow samples per tile edge. 8 gives one sample per 8 screen px, which is
@@ -68,6 +68,13 @@ pub struct HeightField {
     tiles_w: usize,
 }
 
+/// How far a sliced [`HeightField::rebuild_step`] has come.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FieldBuild {
+    stage: u8,
+    next: usize,
+}
+
 /// How far outside its rectangle a hit still counts as that roof (the field's
 /// roof and the sprite's differ by a few pixels at the edges).
 const ROOF_MARGIN: f32 = 0.45;
@@ -86,6 +93,20 @@ pub struct RoofRect {
 }
 
 impl RoofRect {
+    /// Bounds in order. A kit roof rect is handed over in tile units from the
+    /// sprite's own corner; a design or a float rounding case can deliver them
+    /// swapped, and every clamp downstream (the roof plane, the grid stamp)
+    /// then takes a min above its max (B166).
+    fn ordered(mut self) -> Self {
+        if self.x1 < self.x0 {
+            std::mem::swap(&mut self.x0, &mut self.x1);
+        }
+        if self.y1 < self.y0 {
+            std::mem::swap(&mut self.y0, &mut self.y1);
+        }
+        self
+    }
+
     fn half(&self) -> (f32, f32, f32, f32) {
         ((self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5, (self.x1 - self.x0) * 0.5, (self.y1 - self.y0) * 0.5)
     }
@@ -143,12 +164,18 @@ impl HeightField {
 
     /// Terrain only.
     pub fn rebuild_ground(&mut self, map: &TileMap) {
+        self.ground_rows(map, 0, self.h);
+        self.ground_done();
+    }
+
+    /// Rows `j0..j1` of the ground (B269: the rebuild is spread over frames).
+    fn ground_rows(&mut self, map: &TileMap, j0: usize, j1: usize) {
         let n = self.n as f32;
-        for j in 0..self.h {
+        for j in j0..j1.min(self.h) {
             let y = (j as f32 + 0.5) / n;
             for i in 0..self.w {
                 let x = (i as f32 + 0.5) / n;
-                let h = px(map.surface_level_at(x, y) * HEIGHT_UNIT as f32);
+                let h = px(map.surface_level_at(x, y) * height_unit() as f32);
                 let k = j * self.w + i;
                 self.ground[k] = h;
                 self.occl[k] = h;
@@ -156,6 +183,9 @@ impl HeightField {
                 self.half[k] = 0;
             }
         }
+    }
+
+    fn ground_done(&mut self) {
         self.max_occl = self
             .ground
             .iter()
@@ -167,29 +197,78 @@ impl HeightField {
 
     /// Terrain, buildings, kit sprites and trees (the whole geometry).
     pub fn rebuild(&mut self, map: &TileMap, buildings: &[Building], city: &[CityObj], kit: &[crate::scene::KitSprite]) {
-        self.rebuild_ground(map);
-        self.roofs.clear();
-        self.roof_grid.iter_mut().for_each(|g| *g = 0);
-        for b in buildings {
-            let top = b.base_z as f32 + b.height as f32;
-            self.stamp_rect(b.tx as f32, b.ty as f32, (b.tx + b.fw) as f32, (b.ty + b.fh) as f32, top);
+        let mut at = FieldBuild::default();
+        while !self.rebuild_step(&mut at, map, buildings, city, kit) {}
+    }
+
+    /// B269: one slice of [`Self::rebuild`] (well under a millisecond each), in the same order; true
+    /// when the field is whole. The inputs must not change between the first slice and the last.
+    pub fn rebuild_step(&mut self, at: &mut FieldBuild, map: &TileMap, buildings: &[Building], city: &[CityObj], kit: &[crate::scene::KitSprite]) -> bool {
+        const ROWS: usize = 8;
+        const OBJS: usize = 64;
+        match at.stage {
+            0 => {
+                self.ground_rows(map, at.next, at.next + ROWS);
+                at.next += ROWS;
+                if at.next >= self.h {
+                    self.ground_done();
+                    self.roofs.clear();
+                    self.roof_grid.iter_mut().for_each(|g| *g = 0);
+                    for b in buildings {
+                        let top = b.base_z as f32 + b.height as f32;
+                        self.stamp_rect(b.tx as f32, b.ty as f32, (b.tx + b.fw) as f32, (b.ty + b.fh) as f32, top);
+                    }
+                    *at = FieldBuild { stage: 1, next: 0 };
+                }
+            }
+            1 | 2 => {
+                let (a, b) = (at.next.min(city.len()), (at.next + OBJS).min(city.len()));
+                if at.stage == 1 {
+                    self.stamp_objects(&city[a..b], kit);
+                } else {
+                    self.stamp_fences(&city[a..b], kit);
+                }
+                at.next = b;
+                if b == city.len() {
+                    *at = FieldBuild { stage: at.stage + 1, next: 0 };
+                }
+            }
+            _ => {
+                // Trees, bushes, boulders: everything `draw_prop` stands up, each with
+                // its own silhouette (B68): a canopy is a ball on a trunk, a conifer a
+                // cone, a bush a dome.
+                let y1 = (at.next as i32 + ROWS as i32).min(map.h);
+                for y in at.next as i32..y1 {
+                    for x in 0..map.w {
+                        let t = map.at(x, y);
+                        self.stamp_prop(&t, x as f32 + 0.5, y as f32 + 0.5);
+                    }
+                }
+                at.next = y1 as usize;
+                return y1 >= map.h;
+            }
         }
+        false
+    }
+
+    /// The city's solid things.
+    fn stamp_objects(&mut self, city: &[CityObj], kit: &[crate::scene::KitSprite]) {
         for o in city {
             // B59b: a car place casts from what stands on it (canopy, kiosk,
             // showroom, deck), not from its whole plot.
             if o.kind.is_car_place() {
                 for (x0, y0, x1, y1, top) in crate::city::place_casters(o) {
-                    self.stamp_rect(x0, y0, x1, y1, o.level as f32 * HEIGHT_UNIT as f32 + top);
+                    self.stamp_rect(x0, y0, x1, y1, o.level as f32 * height_unit() as f32 + top);
                 }
                 continue;
             }
             let Some(shape) = object_shape(o, kit) else {
                 continue;
             };
-            let base = o.level as f32 * HEIGHT_UNIT as f32;
+            let base = o.level as f32 * height_unit() as f32;
             let (x0, y0, x1, y1) = shape.rect;
             if let Some(r) = shape.roof {
-                let rr = RoofRect { x0, y0, x1, y1, eave: base + r.eave, ridge: base + r.ridge, form: r.form };
+                let rr = RoofRect { x0, y0, x1, y1, eave: base + r.eave, ridge: base + r.ridge, form: r.form }.ordered();
                 self.stamp_roof(&rr);
                 self.add_roof(rr);
             } else if shape.eave < shape.top - 3.0 {
@@ -197,21 +276,66 @@ impl HeightField {
                 // A pitched kit house whose roof the builder did not describe: its
                 // field shape is a guess, so it receives no cast shadow (form 0).
                 if shape.guessed {
-                    self.add_roof(RoofRect { x0, y0, x1, y1, eave: base + shape.eave, ridge: base + shape.top, form: 0 });
+                    let rr = RoofRect { x0, y0, x1, y1, eave: base + shape.eave, ridge: base + shape.top, form: 0 }.ordered();
+                    self.add_roof(rr);
                 }
             } else {
                 self.stamp_rect(x0, y0, x1, y1, base + shape.top);
             }
         }
-        // Trees, bushes, boulders: everything `draw_prop` stands up, each with
-        // its own silhouette (B68): a canopy is a ball on a trunk, a conifer a
-        // cone, a bush a dome.
-        for y in 0..map.h {
-            for x in 0..map.w {
-                let t = map.at(x, y);
-                self.stamp_prop(&t, x as f32 + 0.5, y as f32 + 0.5);
+    }
+
+    /// Thin things on the lots.
+    fn stamp_fences(&mut self, city: &[CityObj], kit: &[crate::scene::KitSprite]) {
+        // B136b: the lots' fences, walls and hedges, and the playground's rail.
+        // They are thinner than a field sample, so their rect is widened to one
+        // before it is stamped; the shadow they throw is the bake's own.
+        // A sample sits every 1/n tiles, so a run must be at least one sample
+        // across or it can fall between two of them and cast nothing.
+        let min = 1.2 / self.n as f32;
+        for o in city {
+            let base = o.level as f32 * height_unit() as f32;
+            if o.kit != 0 {
+                if let Some(k) = kit.get(o.kit as usize - 1) {
+                    for f in &k.fences {
+                        self.stamp_thin(
+                            o.x as f32 + f.x0,
+                            o.y as f32 + f.y0,
+                            o.x as f32 + f.x1,
+                            o.y as f32 + f.y1,
+                            base + f.h,
+                            min,
+                        );
+                    }
+                }
+            }
+            if matches!(o.kind, crate::city::ObjKind::Park)
+                && map::ParkKind::of_style(o.style) == map::ParkKind::Playground
+            {
+                let (cx, cy) = (o.x as f32 + o.w as f32 * 0.5, o.y as f32 + o.h as f32 * 0.5);
+                let (px0, px1) = (cx - o.w as f32 * 0.28, cx + o.w as f32 * 0.28);
+                let py = cy + o.h as f32 * 0.24;
+                self.stamp_thin(px0, py, px1, py, base + 4.0, min);
             }
         }
+    }
+
+    /// B136b: a wall, hedge or fence thinner than one field sample: the rect is
+    /// widened to at least `min` across so a sample row falls inside it, and it
+    /// casts from `top` like any other standing thing.
+    pub fn stamp_thin(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, top: f32, min: f32) {
+        let (mut x0, mut x1, mut y0, mut y1) = (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1));
+        if x1 - x0 < min {
+            let c = (x0 + x1) * 0.5;
+            x0 = c - min * 0.5;
+            x1 = c + min * 0.5;
+        }
+        if y1 - y0 < min {
+            let c = (y0 + y1) * 0.5;
+            y0 = c - min * 0.5;
+            y1 = c + min * 0.5;
+        }
+        self.stamp_rect(x0, y0, x1, y1, top);
     }
 
     /// A pitched roof with the builder's own eave and ridge (B71).
@@ -321,6 +445,21 @@ impl HeightField {
                     Some((0.0, rise * (1.0 - d * d).sqrt()))
                 });
             }
+            // B251: a sapling throws a small round shade; a snag a thin
+            // column; rubble a low mound.
+            Prop::Sapling { .. } | Prop::Rubble(_) | Prop::Scrub(_) => {
+                let r = if matches!(t.prop, Prop::Rubble(_) | Prop::Scrub(_)) { 0.34 } else { 0.22 };
+                self.stamp_shape(cx - r, cy - r, cx + r, cy + r, false, &|x, y| {
+                    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() / r;
+                    if d >= 1.0 {
+                        return None;
+                    }
+                    Some((0.0, rise * (1.0 - d * d).sqrt()))
+                });
+            }
+            Prop::Snag { .. } => {
+                self.stamp_shape(cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05, true, &|_, _| Some((0.0, rise)));
+            }
             // Meadow flowers, tall grass, reeds and logs lie too low and too
             // soft to throw a shadow a viewer can read.
             _ => {}
@@ -412,6 +551,17 @@ impl HeightField {
     #[inline]
     pub fn ground_at(&self, x: f32, y: f32) -> f32 {
         self.sample_bilinear(&self.ground, x, y)
+    }
+
+    /// D211: what stands at the sample nearest a tile position: `(ground, top,
+    /// lo, half)` in absolute px (a fire's light marches through these).
+    #[inline]
+    pub fn nearest(&self, x: f32, y: f32) -> (f32, f32, f32, bool) {
+        let n = self.n as f32;
+        let i = ((x * n) as i32).clamp(0, self.w as i32 - 1);
+        let j = ((y * n) as i32).clamp(0, self.h as i32 - 1);
+        let k = self.idx(i, j);
+        (self.ground[k] as f32, self.occl[k] as f32, self.lo[k] as f32, self.half[k] != 0)
     }
 
     #[inline]
@@ -554,7 +704,10 @@ fn object_shape(o: &CityObj, kit: &[crate::scene::KitSprite]) -> Option<Shape> {
                 // roof is a hip from the eave to the ridge; a flat one a box.
                 if let Some(r) = k.roof.filter(|r| r.eave + 3.0 < r.ridge) {
                     // B71: the real roof: its own rectangle, eave and ridge.
-                    let m = 0.05;
+                    // B166: the inset keeps the shadow off the eave's overhang,
+                    // but a wing can be narrower than two insets; never let the
+                    // rect come out inside in.
+                    let m = inset_margin(r.x1 - r.x0, r.y1 - r.y0);
                     let rect = (plot.0 + r.x0 + m, plot.1 + r.y0 + m, plot.0 + r.x1 - m, plot.1 + r.y1 - m);
                     return Some(Shape { rect, eave: r.eave, top: r.ridge, roof: Some(r), guessed: false });
                 }
@@ -564,7 +717,7 @@ fn object_shape(o: &CityObj, kit: &[crate::scene::KitSprite]) -> Option<Shape> {
                     ObjKind::House | ObjKind::Townhouse | ObjKind::Barn | ObjKind::LogCabin | ObjKind::Church | ObjKind::Hall
                 );
                 let f = k.foot;
-                let m = 0.05;
+                let m = inset_margin(f[2] - f[0], f[3] - f[1]);
                 let rect = (plot.0 + f[0] + m, plot.1 + f[1] + m, plot.0 + f[2] - m, plot.1 + f[3] - m);
                 return Some(Shape {
                     rect,
@@ -583,6 +736,13 @@ fn object_shape(o: &CityObj, kit: &[crate::scene::KitSprite]) -> Option<Shape> {
 /// How far a shadow march may run, in tiles (beyond this the light is flat on
 /// the ground and the pixel art cannot show it).
 const MAX_SHADOW_TILES: f32 = 42.0;
+
+/// The margin a shape gives up to its own eave or wall overhang, in tiles:
+/// 0.05 normally, a quarter of the span when the shape is thinner than that
+/// (B166: a 0.09-tile school wing took 0.05 off each side and inverted).
+fn inset_margin(w: f32, h: f32) -> f32 {
+    0.05f32.min(w * 0.25).min(h * 0.25)
+}
 
 /// How much of the sun's disc the penumbra spans, in degrees. The real sun is
 /// 0.53° (a 2-px penumbra on a 200-px shadow); a little more reads as a soft
@@ -615,7 +775,7 @@ pub fn bake_mask_rows(field: &HeightField, caster: &Caster, out: &mut [u8], j0: 
     let n = field.n as f32;
     // March *toward* the light, one sample per step (the field's own pitch): a
     // sample is in shadow when something stands between it and the sun.
-    let step = (TILE_W as f32) / n; // screen px between samples
+    let step = (tile_w() as f32) / n; // screen px between samples
     let (dx, dy) = (caster.toward.0, caster.toward.1);
     let max_steps = (MAX_SHADOW_TILES * n) as i32;
     const BINS: u32 = 32;
@@ -769,7 +929,7 @@ pub fn bake_ceil_rows(field: &HeightField, caster: &Caster, ceil: &mut Ceil, j0:
     let t_hi = (alt + PENUMBRA_DEG).min(89.0).to_radians().tan();
     let t_lo = (alt - PENUMBRA_DEG).max(0.3).to_radians().tan();
     let n = field.n as f32;
-    let step = (TILE_W as f32) / n;
+    let step = (tile_w() as f32) / n;
     let (dx, dy) = (caster.toward.0, caster.toward.1);
     let max_steps = (MAX_SHADOW_TILES * n) as i32;
     let (w, h) = (field.w as i32, field.h as i32);
@@ -894,8 +1054,8 @@ pub fn bake_facets(field: &HeightField, caster: &Caster, ceil: &mut Ceil, r0: us
 
 /// Shadow (0..=255) of the point at sample position `(px, py)` and height `z`.
 fn ceil_shadow(field: &HeightField, ceil: &Ceil, px: f32, py: f32, z: f32) -> u8 {
-    let fx = (px - 0.5).clamp(0.0, field.w as f32 - 1.001);
-    let fy = (py - 0.5).clamp(0.0, field.h as f32 - 1.001);
+    let fx = (px - 0.5).clamp(0.0, (field.w as f32 - 1.001).max(0.0));
+    let fy = (py - 0.5).clamp(0.0, (field.h as f32 - 1.001).max(0.0));
     let (i0, j0) = (fx as usize, fy as usize);
     let (ax, ay) = (fx - i0 as f32, fy - j0 as f32);
     let bil = |p: &[i16]| {
@@ -922,8 +1082,8 @@ fn ceil_shadow(field: &HeightField, ceil: &Ceil, px: f32, py: f32, z: f32) -> u8
 fn view_hit(field: &HeightField, ceil: &Ceil, cam: &Camera, sx: f32, sy: f32) -> Option<(f32, f32, f32, Option<(i32, i32)>)> {
     const DZ: f32 = 2.0;
     let n = field.n as f32;
-    let u = (sx - cam.ox as f32) / map::iso_consts::HALF_W as f32;
-    let hh = map::iso_consts::HALF_H as f32;
+    let u = (sx - cam.ox as f32) / map::iso_consts::half_w() as f32;
+    let hh = map::iso_consts::half_h() as f32;
     let mut z = field.max_occl + 1.0;
     let mut prev: Option<(f32, i32, i32, f32, f32)> = None;
     while z > -20.0 {
@@ -985,7 +1145,10 @@ fn view_hit(field: &HeightField, ceil: &Ceil, cam: &Camera, sx: f32, sy: f32) ->
                             // 1 px of z moves the point 1/4 sample), not the 2 px step it was
                             // found on: a shadow edge then runs smoothly down the wall.
                             let dist = if nrm.0 == 1 { dxp.max(if nrm.1 == 1 { dyp } else { dxp }) } else { dyp };
-                            let zx = (zp - dist / 0.25).clamp(z, zp);
+                            // Between the sample it was met on (z) and the one before it
+                            // (zp): in order, whichever way the walk arrived (B166).
+                            let (lo, hi) = if z <= zp { (z, zp) } else { (zp, z) };
+                            let zx = (zp - dist / 0.25).clamp(lo, hi);
                             (tx * n, ty * n, zx, Some(nrm))
                         }
                     }
@@ -1027,8 +1190,8 @@ fn flat_top(field: &HeightField, px: f32, py: f32) -> bool {
 /// Bilinear roof height at a sample position, when the four samples around it
 /// are one gently sloping surface.
 fn smooth_top(field: &HeightField, px: f32, py: f32) -> Option<f32> {
-    let fx = (px - 0.5).clamp(0.0, field.w as f32 - 1.001);
-    let fy = (py - 0.5).clamp(0.0, field.h as f32 - 1.001);
+    let fx = (px - 0.5).clamp(0.0, (field.w as f32 - 1.001).max(0.0));
+    let fy = (py - 0.5).clamp(0.0, (field.h as f32 - 1.001).max(0.0));
     let (i0, j0) = (fx as usize, fy as usize);
     let (ax, ay) = (fx - i0 as f32, fy - j0 as f32);
     let at = |i: usize, j: usize| (field.occl[j * field.w + i] as f32);
@@ -1061,11 +1224,16 @@ fn receiver_shadow(field: &HeightField, ceil: &Ceil, cam: &Camera, caster: &Cast
                     // Settle the point on the roof plane itself (the ray walk steps 2 px), so a
                     // hip line comes out as a straight edge, not a staircase.
                     let rr = &field.roofs[r];
-                    let u = (sx - cam.ox as f32) / map::iso_consts::HALF_W as f32;
+                    let u = (sx - cam.ox as f32) / map::iso_consts::half_w() as f32;
                     let (mut tx, mut ty, mut zz) = (px / n, py / n, z);
                     for _ in 0..3 {
-                        zz = rr.top_at(tx.clamp(rr.x0, rr.x1), ty.clamp(rr.y0, rr.y1));
-                        let v = (sy - cam.oy as f32 + zz) / map::iso_consts::HALF_H as f32;
+                        // B166: a roof rect is ordered when it is built, and this clamp
+                        // stays inside it either way: a roof thinner than its own eave
+                        // must settle on the plane, not panic.
+                        let (rx0, rx1) = (rr.x0.min(rr.x1), rr.x0.max(rr.x1));
+                        let (ry0, ry1) = (rr.y0.min(rr.y1), rr.y0.max(rr.y1));
+                        zz = rr.top_at(tx.clamp(rx0, rx1), ty.clamp(ry0, ry1));
+                        let v = (sy - cam.oy as f32 + zz) / map::iso_consts::half_h() as f32;
                         tx = (u + v) * 0.5;
                         ty = (v - u) * 0.5;
                     }
@@ -1211,19 +1379,19 @@ pub fn bake_screen_rows(
             // moves a pixel along one diagonal, so two fixed-point steps settle
             // a sloped tile exactly.
             let sx = x as f32 + 0.5;
-            let u = (sx - cam.ox as f32) / map::iso_consts::HALF_W as f32;
+            let u = (sx - cam.ox as f32) / map::iso_consts::half_w() as f32;
             let mut z = 0.0f32;
             let mut tx = 0.0;
             let mut ty = 0.0;
             for _ in 0..2 {
-                let v = (sy - cam.oy as f32 + z) / map::iso_consts::HALF_H as f32;
+                let v = (sy - cam.oy as f32 + z) / map::iso_consts::half_h() as f32;
                 tx = (u + v) * 0.5;
                 ty = (v - u) * 0.5;
                 z = field.ground_at(tx, ty);
             }
             // Bilinear sample of the mask at that tile position.
-            let fx = (tx * n - 0.5).clamp(0.0, field.w as f32 - 1.001);
-            let fy = (ty * n - 0.5).clamp(0.0, field.h as f32 - 1.001);
+            let fx = (tx * n - 0.5).clamp(0.0, (field.w as f32 - 1.001).max(0.0));
+            let fy = (ty * n - 0.5).clamp(0.0, (field.h as f32 - 1.001).max(0.0));
             let (i0, j0) = (fx as usize, fy as usize);
             let (ax, ay) = (fx - i0 as f32, fy - j0 as f32);
             let at = |i: usize, j: usize| mask[j * field.w + i] as f32;
@@ -1236,6 +1404,82 @@ pub fn bake_screen_rows(
             });
         }
     });
+}
+
+/// B207 r3: which way each building pixel faces, for the lightning flash
+/// (light from the sky, not the sun): [`FACE_ROOF`] for a roof or a pitched
+/// slope, [`FACE_X`] / [`FACE_Y`] for a wall whose outward normal is +x / +y
+/// (the two wall faces the camera sees), [`FACE_NONE`] for everything that is
+/// not a building surface (ground, props, sky). Like the sun's screen bake,
+/// the view ray is walked for every 4th pixel of a run and copied between.
+pub const FACE_NONE: u8 = 0;
+pub const FACE_ROOF: u8 = 1;
+pub const FACE_X: u8 = 2;
+pub const FACE_Y: u8 = 3;
+
+pub fn bake_face_rows(static_layer: &Framebuffer, cam: &Camera, field: &HeightField, ceil: &Ceil, out: &mut [u8], y0: usize, y1: usize) {
+    let w = static_layer.w;
+    let h = static_layer.h.min(y1);
+    if h <= y0 || out.len() < h * w {
+        return;
+    }
+    let depth = static_layer.depth().unwrap_or(&[]);
+    let px = static_layer.px();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let rows_per = (h - y0).div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out[y0 * w..h * w].chunks_mut(rows_per * w).enumerate() {
+            sc.spawn(move || {
+                for (yr, orow) in chunk.chunks_mut(w).enumerate() {
+                    let y = y0 + ci * rows_per + yr;
+                    let sy = y as f32 + 0.5;
+                    let row = y * w;
+                    let mut last_b = usize::MAX;
+                    for x in 0..w {
+                        let i = row + x;
+                        let c = px[i];
+                        orow[x] = FACE_NONE;
+                        if c == TRANSPARENT || palette::alpha(c) != TAG_BUILT {
+                            continue;
+                        }
+                        let key = if depth.is_empty() { 0 } else { depth[i] };
+                        if key & 1 == 1 {
+                            continue;
+                        }
+                        if x % 4 != 0 && last_b == x.wrapping_sub(1) {
+                            orow[x] = orow[x - 1];
+                        } else {
+                            orow[x] = face_at(field, ceil, cam, x as f32 + 0.83, sy);
+                        }
+                        last_b = x;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn face_at(field: &HeightField, ceil: &Ceil, cam: &Camera, sx: f32, sy: f32) -> u8 {
+    // A pixel the field does not model (a low wall, a sign) reads as roof:
+    // the flash comes from the sky, so an unknown surface is lit, never black.
+    let Some((px, py, z, normal)) = view_hit(field, ceil, cam, sx, sy) else {
+        return FACE_ROOF;
+    };
+    if !field.roofs.is_empty() {
+        let n = field.n as f32;
+        if let Some(r) = field.roof_at(px / n, py / n).filter(|&r| z <= field.roofs[r].ridge + 8.0) {
+            if z >= field.roofs[r].eave - 2.0 {
+                return FACE_ROOF;
+            }
+        }
+    }
+    match normal {
+        None => FACE_ROOF,
+        Some((1, 0)) => FACE_X,
+        Some((0, 1)) => FACE_Y,
+        // A corner column: the face nearer the camera's left.
+        Some(_) => FACE_X,
+    }
 }
 
 /// B71: the shadow read off a roof or wall is a few pixels noisier than the
@@ -1289,12 +1533,24 @@ pub fn stamp_posts(
     caster: &Caster,
     posts: &[(f32, f32, f32)],
 ) {
+    let weighted: Vec<(f32, f32, f32, f32)> = posts.iter().map(|&(x, y, h)| (x, y, h, 1.0)).collect();
+    stamp_posts_w(plane, static_layer, caster, &weighted);
+}
+
+/// B136: [`stamp_posts`] with a solidity per post (0..=1): a hedge or a wall
+/// shades the ground fully, an open rail fence only about half.
+pub fn stamp_posts_w(
+    plane: &mut [u8],
+    static_layer: &Framebuffer,
+    caster: &Caster,
+    posts: &[(f32, f32, f32, f32)],
+) {
     let (w, h) = (static_layer.w as i32, static_layer.h as i32);
     let depth = static_layer.depth().unwrap_or(&[]);
     let px = static_layer.px();
     let tan = caster.alt.max(2.0).to_radians().tan();
-    for &(fx, fy, ht) in posts {
-        let len = ht / (tan * TILE_W as f32); // tiles
+    for &(fx, fy, ht, solid) in posts {
+        let len = ht / (tan * tile_w() as f32); // tiles
         let (tx, ty) = (-caster.toward.0 * len, -caster.toward.1 * len);
         let (du, dv) = ((tx - ty) * 32.0, (tx + ty) * 16.0);
         let n = (du.abs().max(dv.abs())).ceil().max(1.0) as i32;
@@ -1315,7 +1571,7 @@ pub fn stamp_posts(
             if !(a == 0xFF || (a == TAG_BUILT && key & 1 == 1)) {
                 continue;
             }
-            let v = (225.0 * (1.0 - 0.55 * t)) as u8;
+            let v = (225.0 * solid * (1.0 - 0.55 * t)) as u8;
             plane[k] = plane[k].max(v);
         }
     }
@@ -1330,7 +1586,7 @@ mod tests {
     fn field_with_box() -> HeightField {
         let map = TileMap::fill(20, 20, map::Tile::flat(2), 1);
         let mut f = HeightField::new(&map);
-        let g = 2.0 * HEIGHT_UNIT as f32;
+        let g = 2.0 * height_unit() as f32;
         f.stamp_rect(8.0, 8.0, 10.0, 10.0, g + 57.0);
         f
     }
@@ -1339,6 +1595,22 @@ mod tests {
         let i = (x * f.n as f32) as usize;
         let j = (y * f.n as f32) as usize;
         mask[j * f.w + i]
+    }
+
+    /// B136b: a lot's fence line is far thinner than a field sample, so it is
+    /// widened to one before it is stamped — otherwise it falls between two
+    /// samples and casts nothing.
+    #[test]
+    fn a_fence_thinner_than_a_sample_still_stands_in_the_field() {
+        let map = TileMap::fill(20, 20, map::Tile::flat(2), 1);
+        let mut f = HeightField::new(&map);
+        let g = 2.0 * height_unit() as f32;
+        f.stamp_thin(8.0, 9.96, 10.0, 10.0, g + 17.0, 1.2 / f.n as f32);
+        assert!(
+            f.occl.iter().any(|&o| o as f32 > g + 10.0),
+            "the fence stands in the height field"
+        );
+        assert!(f.occl.iter().all(|&o| o as f32 <= g + 17.5), "and only as tall as it is");
     }
 
     #[test]
@@ -1412,7 +1684,7 @@ mod tests {
     fn tower_and_boxes() -> (HeightField, Caster, Ceil, Camera, (f32, f32), (f32, f32)) {
         let map = TileMap::fill(24, 24, map::Tile::flat(2), 1);
         let mut f = HeightField::new(&map);
-        let g = 2.0 * HEIGHT_UNIT as f32;
+        let g = 2.0 * height_unit() as f32;
         f.stamp_rect(8.0, 8.0, 10.0, 10.0, g + 200.0);
         let mut ls = LightState::default();
         ls.sun = Orb::new(30.0, 200.0);
@@ -1433,7 +1705,7 @@ mod tests {
     #[test]
     fn a_roof_in_a_towers_shadow_is_shaded_and_one_in_the_sun_is_not() {
         let (f, c, ceil, cam, shaded, sunny) = tower_and_boxes();
-        let g = 2 * HEIGHT_UNIT;
+        let g = 2 * height_unit();
         let roof = |p: (f32, f32)| {
             let (sx, sy) = cam.project(p.0, p.1, g + 70);
             receiver_shadow(&f, &ceil, &cam, &c, sx, sy)
@@ -1445,7 +1717,7 @@ mod tests {
     #[test]
     fn a_lone_box_does_not_shade_its_own_roof() {
         let (f, c, ceil, cam, _, sunny) = tower_and_boxes();
-        let g = 2 * HEIGHT_UNIT;
+        let g = 2 * height_unit();
         let (sx, sy) = cam.project(sunny.0 + 0.3, sunny.1 - 0.2, g + 70);
         assert_eq!(receiver_shadow(&f, &ceil, &cam, &c, sx, sy), 0);
     }
@@ -1453,11 +1725,77 @@ mod tests {
     #[test]
     fn a_towers_own_walls_are_not_given_a_cast_shadow() {
         let (f, c, ceil, cam, _, _) = tower_and_boxes();
-        let g = 2 * HEIGHT_UNIT;
+        let g = 2 * height_unit();
         for k in 0..16 {
             let (sx, sy) = cam.project(8.2 + k as f32 * 0.1, 10.0, g + 60);
             let v = receiver_shadow(&f, &ceil, &cam, &c, sx, sy);
             assert!(v < 20, "tower wall pixel {k} shaded {v}");
         }
+    }
+
+    /// B166: swamp seed 222 grew a school whose low wing came out 0.0955 tiles
+    /// wide. The wing's roof rect, handed over as it was, has its x bounds the
+    /// wrong way round, and the roof plane clamped a point to (x0, x1) with the
+    /// min above the max: `min > max, or either was NaN. min = 70.47542,
+    /// max = 70.470924`. Real numbers from that world, moved to the middle of a
+    /// 24 x 24 map.
+    fn a_thin_wing_field() -> (HeightField, Caster, Ceil, Camera, f32) {
+        let map = TileMap::fill(24, 24, map::Tile::flat(2), 1);
+        let mut f = HeightField::new(&map);
+        let g = 2.0 * height_unit() as f32;
+        // The rect as the school drew it: x0 above x1 (the real pair was
+        // 70.47542 and 70.470924, the roof on the wing 0.0955 tiles wide).
+        let (x0, x1) = (12.47542, 12.470924);
+        let (y0, y1) = (11.7004465, 13.9794912);
+        // The wing itself (a wall under the roof) and, as in the city, the roof
+        // registered on its tile: the two are only 0.0955 tiles wide together.
+        f.stamp_rect(12.0, 12.0, 13.0, 14.0, g + 34.0);
+        f.add_roof(RoofRect { x0, y0, x1, y1, eave: g + 18.0, ridge: g + 34.0, form: 1 });
+        let mut ls = LightState::default();
+        ls.sun = Orb::new(28.4, 90.0);
+        ls.dir_strength = 1.0;
+        let mut mask = Vec::new();
+        let c = bake_mask(&f, &ls, &mut mask).expect("the sun is up");
+        let ceil = bake_ceil(&f, &c);
+        (f, c, ceil, Camera::new(0, 0), g)
+    }
+
+    #[test]
+    fn the_receiver_survives_a_roof_rect_inside_out() {
+        let (f, c, ceil, cam, g) = a_thin_wing_field();
+        let (x0, x1) = (f.roofs[0].x0, f.roofs[0].x1);
+        let (y0, y1) = (f.roofs[0].y0, f.roofs[0].y1);
+        // The wing's roof, pixel by pixel: the whole area and both slopes.
+        for k in 0..=24 {
+            for j in 0..=24 {
+                let px = x0 + (x1 - x0) * (k as f32 / 24.0);
+                let py = y0 + (y1 - y0) * (j as f32 / 24.0);
+                for z in [18, 26, 34] {
+                    let (sx, sy) = cam.project(px, py, z + g as i32);
+                    let _ = receiver_shadow(&f, &ceil, &cam, &c, sx, sy);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_roof_rect_handed_over_swapped_is_put_back_in_order() {
+        let r = RoofRect { x0: 70.47542, y0: 59.750446, x1: 70.470924, y1: 61.929493, eave: 10.0, ridge: 24.0, form: 1 };
+        let o = r.ordered();
+        assert!(o.x0 <= o.x1 && o.y0 <= o.y1, "still sideways: {o:?}");
+        let z = o.top_at(o.x0, 60.0);
+        assert!((10.0..=24.0).contains(&z), "the roof plane gives {z} outside its eave and ridge");
+    }
+
+    #[test]
+    fn the_shadow_inset_never_eats_a_thin_shape() {
+        // A shape takes 0.05 tiles off each side, but never more than a quarter
+        // of its own span: the school wing was 0.0955 tiles wide and the two
+        // insets added up to more than the whole wing (B166).
+        let (w, h) = (0.0955143f32, 2.2790447f32);
+        let m = inset_margin(w, h);
+        assert!(m < 0.05, "a {w}-tile shape keeps the full 0.05 inset ({m})");
+        assert!(w - 2.0 * m > 0.0, "the rect comes out inside in");
+        assert_eq!(inset_margin(2.0, 1.5), 0.05, "a normal building is unchanged");
     }
 }

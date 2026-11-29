@@ -28,6 +28,8 @@ fn obj(kind: ObjKind, w: i32, h: i32, storeys: u8, style: u8, seed: u32) -> City
         t: 0.0,
         kit: 0,
         wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }
 }
 

@@ -10,8 +10,8 @@
 //! (the sun is up and to the +x side, as everywhere else), and every structure
 //! anchored on its own ground so nothing floats.
 
-use crate::framebuffer::Framebuffer;
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::framebuffer::{Framebuffer, Rect};
+use crate::iso::{Camera, height_unit};
 use crate::palette::{self, Color};
 use map::TileMap;
 
@@ -25,8 +25,8 @@ const PLATFORM_LIP: Color = palette::rgb(0xa8, 0xa2, 0x94);
 const YELLOW_LINE: Color = palette::rgb(0xe8, 0xc0, 0x40);
 const GLASS: Color = palette::rgb(0x5a, 0x7a, 0x96);
 const GLASS_LIT: Color = palette::rgb(0x86, 0xa8, 0xc0);
-const CANOPY_TOP: Color = palette::rgb(0x3e, 0x44, 0x50);
-const CANOPY_UNDER: Color = palette::rgb(0x76, 0x7c, 0x88);
+const CANOPY_TOP: Color = palette::rgb(0xa8, 0xad, 0xb6);
+const CANOPY_UNDER: Color = palette::rgb(0x5c, 0x62, 0x6e);
 const STEEL: Color = palette::rgb(0x8a, 0x8e, 0x96);
 const DARK_STEEL: Color = palette::rgb(0x3a, 0x3e, 0x44);
 const ASPHALT: Color = palette::rgb(0x3c, 0x3e, 0x44);
@@ -56,13 +56,13 @@ const BEACON: Color = palette::rgb(0xff, 0x5a, 0x3a);
 /// every lamp in the world stays lit at night (B58c: an untagged lamp is a dull
 /// brown pixel after the night multiply).
 #[inline]
-fn emissive(c: Color) -> Color {
+pub(crate) fn emissive(c: Color) -> Color {
     palette::with_alpha(c, 0xFE)
 }
 
 #[inline]
-fn z_of(map: &TileMap, x: i32, y: i32) -> i32 {
-    map.at(x, y).min_level() as i32 * HEIGHT_UNIT
+pub(crate) fn z_of(map: &TileMap, x: i32, y: i32) -> i32 {
+    map.at(x, y).min_level() as i32 * height_unit()
 }
 
 /// The four screen corners of a tile's top face.
@@ -72,10 +72,73 @@ fn quad(cam: &Camera, map: &TileMap, x: i32, y: i32) -> [(f32, f32); 4] {
     cam.corners(x, y, t.corner.map(|v| v as f32))
 }
 
+/// B184: the whole-surface fixtures (airfield, quay, jetties, containers,
+/// cranes) are drawn after every tile, out of painter order. Each piece is
+/// drawn with its own painter key (`static_key` of its diagonal), and a wall,
+/// roof or kit sprite nearer than it (a house in front of the access road) and,
+/// for a ground piece, any wall or roof, is put back afterwards (nearer ground
+/// is not: see `Framebuffer::save_guard_into`).
+/// Without this an access road was painted over the roof of the house in front
+/// of it (the owner's save, B184 round 2). `r` must cover everything `f` paints.
+pub(crate) fn guarded(fb: &mut Framebuffer, r: Rect, key: u16, ground: bool, f: impl FnOnce(&mut Framebuffer)) {
+    use crate::scene::cut_probe;
+    // The B184 probe (debug tools only): building pixels this piece covers.
+    let probe = cut_probe::before(fb, &r);
+    let before: Option<Vec<u32>> = probe.as_ref().map(|v| v.iter().map(|&(i, _)| fb.px()[i as usize]).collect());
+    if crate::scene::b184_off() {
+        f(fb);
+    } else {
+        let (mut saved, mut retag) = (Vec::new(), Vec::new());
+        fb.save_guard_into(&r, key, ground, &mut saved, &mut retag);
+        let old = fb.depth_key();
+        fb.set_depth_key(key);
+        f(fb);
+        fb.set_depth_key(old);
+        cut_probe::watch_check(fb, &|| format!("fixture piece key {key} ground {ground} (drawn) rect {:?}", (r.x0, r.y0, r.x1, r.y1)));
+        fb.restore_built(&saved);
+        fb.restore_tags(&retag);
+    }
+    cut_probe::watch_check(fb, &|| format!("fixture piece key {key} ground {ground} (guarded)"));
+    let src = if ground { cut_probe::SRC_FIXTURE } else { cut_probe::SRC_FIXTURE_BLOCK };
+    cut_probe::after_src(fb, probe, (-1000 - src as i32, key as i32), key, src, before.as_deref());
+}
+
+/// B184: a screen box round tile zone `(x, y, w, h)` from its ground up to
+/// `rise` px above it, with 16 px of slack (a container or a lamp stands a
+/// little past its tile; the guard only keeps pixels, so slack is safe).
+pub(crate) fn zone_rect(cam: &Camera, map: &TileMap, z: (i32, i32, i32, i32), rise: i32) -> Rect {
+    let mut r = Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for ty in [z.1, z.1 + z.3 - 1] {
+        for tx in [z.0, z.0 + z.2 - 1] {
+            let t = map.at(tx, ty);
+            for p in cam.corners(tx, ty, t.corner.map(|v| v as f32)) {
+                r.x0 = r.x0.min(p.0.floor() as i32);
+                r.x1 = r.x1.max(p.0.ceil() as i32);
+                r.y0 = r.y0.min(p.1.floor() as i32 - rise);
+                r.y1 = r.y1.max(p.1.ceil() as i32);
+            }
+        }
+    }
+    r.expanded(16)
+}
+
+/// B184: the painter key of a ground piece on tile `(x, y)` and of a block whose
+/// front tile is `(x, y)` (the same keys `draw_items` gives tiles and lots).
+/// B184: how far above its tiles an airfield or port building can reach (px).
+pub(crate) const BLOCK_RISE: i32 = 260;
+
+pub(crate) fn ground_key(x: i32, y: i32) -> u16 {
+    crate::actors::static_key(x + y, false)
+}
+
+pub(crate) fn block_key(x: i32, y: i32) -> u16 {
+    crate::actors::static_key(x + y, true)
+}
+
 /// Fill a tile's top face, grown by a pixel so two hard surfaces side by side
 /// (runway tiles, apron slabs, quay stones) meet without a hairline of grass
 /// showing through the seam (B58c: a runway with a green grid is not a runway).
-fn fill_tile_grown(
+pub(crate) fn fill_tile_grown(
     fb: &mut Framebuffer,
     cam: &Camera,
     map: &TileMap,
@@ -165,9 +228,9 @@ pub fn draw_station_tile(
         return;
     }
     let z = z_of(map, x, y);
-    // A storey is ~4 px here: a halt's hut is ~11 px, a town hall ~15, a
-    // terminal ~19. (A 24-px hall read as a warehouse roof.)
-    let h = if kind == 0 { 11 } else if kind == 1 { 15 } else { 19 };
+    // B103/D97: a person is 18 px tall, so the door is 20 and the halls grow
+    // with it: a halt's hut ~25 px, a town hall ~29, a terminal ~35.
+    let h = if kind == 0 { 25 } else if kind == 1 { 29 } else { 35 };
     let (x0, y0) = (x as f32 + 0.04, y as f32 + 0.04);
     let (w, d) = (0.92f32, 0.92f32);
     let p = |u: f32, v: f32, zz: i32| cam.project(u, v, zz);
@@ -181,17 +244,17 @@ pub fn draw_station_tile(
     fb.line(p(x0, y0 + d, course), p(x0 + w, y0 + d, course), palette::shade(BRICK, 1.3));
     for k in 0..2 {
         let u = x0 + 0.14 + k as f32 * 0.44;
-        window_on(fb, cam, u, y0 + d, z + 4, 0.24, 4, pane);
-        if h > 12 {
-            window_on(fb, cam, u, y0 + d, z + 9, 0.24, 3, pane);
+        window_on(fb, cam, u, y0 + d, z + 9, 0.24, 8, pane);
+        if h > 27 {
+            window_on(fb, cam, u, y0 + d, z + h - 14, 0.24, 6, pane);
         }
         let v = y0 + 0.14 + k as f32 * 0.44;
         fb.fill_poly(
             &[
-                p(x0 + w, v, z + 7),
-                p(x0 + w, v + 0.24, z + 7),
-                p(x0 + w, v + 0.24, z + 4),
-                p(x0 + w, v, z + 4),
+                p(x0 + w, v, z + 17),
+                p(x0 + w, v + 0.24, z + 17),
+                p(x0 + w, v + 0.24, z + 9),
+                p(x0 + w, v, z + 9),
             ],
             pane,
         );
@@ -201,19 +264,19 @@ pub fn draw_station_tile(
     if front && x == zx {
         fb.fill_poly(
             &[
-                p(x0 + 0.36, y0 + d, z + 7),
-                p(x0 + 0.62, y0 + d, z + 7),
+                p(x0 + 0.34, y0 + d, z + 22),
+                p(x0 + 0.62, y0 + d, z + 22),
                 p(x0 + 0.62, y0 + d, z + 2),
-                p(x0 + 0.36, y0 + d, z + 2),
+                p(x0 + 0.34, y0 + d, z + 2),
             ],
             palette::rgb(0x3a, 0x2a, 0x22),
         );
         fb.fill_poly(
             &[
-                p(x0 + 0.28, y0 + d + 0.05, z + 9),
-                p(x0 + 0.7, y0 + d + 0.05, z + 9),
-                p(x0 + 0.7, y0 + d + 0.05, z + 7),
-                p(x0 + 0.28, y0 + d + 0.05, z + 7),
+                p(x0 + 0.28, y0 + d + 0.05, z + 25),
+                p(x0 + 0.7, y0 + d + 0.05, z + 25),
+                p(x0 + 0.7, y0 + d + 0.05, z + 22),
+                p(x0 + 0.28, y0 + d + 0.05, z + 22),
             ],
             SLATE,
         );
@@ -250,6 +313,52 @@ pub fn draw_station_tile(
         p(x0 + w, y0 + d * 0.5, z + rh),
         palette::shade(SLATE_LIT, 1.18),
     );
+}
+
+/// Benches, lamps and the name board of a platform tile. With a canopy this is
+/// drawn *after* the roof so the roof never hides them (B159).
+pub fn draw_platform_furniture(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i32, side: u8) {
+    let z = z_of(map, x, y);
+    // Furniture, by the tile's own position so it does not repeat every tile: a
+    // bench on every third, a lamp on every third between, a name board on every
+    // fifth (B159). A seat is ~5 px high with a back, wide enough for two.
+    let k = (x + y).rem_euclid(6);
+    let (bx, by) = match side {
+        0 => (0.28, 0.72),
+        1 => (0.72, 0.28),
+        2 => (0.72, 0.28),
+        _ => (0.28, 0.72),
+    };
+    let c = cam.project(x as f32 + bx, y as f32 + by, z + 3);
+    if k == 0 || k == 3 {
+        fb.fill_rect(c.0 as i32 - 4, c.1 as i32 - 6, 9, 1, TIMBER);
+        fb.fill_rect(c.0 as i32 - 4, c.1 as i32 - 10, 9, 1, palette::shade(TIMBER, 0.85));
+        fb.fill_rect(c.0 as i32 - 4, c.1 as i32 - 5, 1, 4, DARK_STEEL);
+        fb.fill_rect(c.0 as i32 + 4, c.1 as i32 - 5, 1, 4, DARK_STEEL);
+    }
+    if k == 1 || k == 4 {
+        // A platform lamp: a slim post with a head.
+        fb.line((c.0, c.1), (c.0, c.1 - 26.0), DARK_STEEL);
+        fb.fill_rect(c.0 as i32 - 2, c.1 as i32 - 28, 5, 2, palette::rgb(0xe8, 0xe4, 0xd0));
+    }
+    if k == 2 {
+        // The station-name board: a dark blue plate on two posts with a pale
+        // generated name (a row of letter-blocks, never a real word, D80).
+        let w = 15;
+        let (bx0, by0) = (c.0 as i32 - w / 2, c.1 as i32 - 22);
+        fb.fill_rect(bx0 + 1, by0 + 6, 1, 12, DARK_STEEL);
+        fb.fill_rect(bx0 + w - 2, by0 + 6, 1, 12, DARK_STEEL);
+        fb.fill_rect(bx0 - 1, by0 - 1, w + 2, 8, palette::rgb(0xe8, 0xe8, 0xe0));
+        fb.fill_rect(bx0, by0, w, 6, palette::rgb(0x2a, 0x3e, 0x72));
+        // B247: wrapping, as a hash means (x * 73856093 overflowed an i32 from
+        // x = 30 in a debug build: b154-check panicked).
+        let mut h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) as u32;
+        for i in 0..6 {
+            h = h.wrapping_mul(1664525).wrapping_add(1013904223);
+            let tall = (h >> 28) % 3 != 0;
+            fb.fill_rect(bx0 + 1 + i * 2, by0 + if tall { 1 } else { 2 }, 1, if tall { 4 } else { 3 }, palette::rgb(0xf0, 0xf0, 0xe8));
+        }
+    }
 }
 
 /// One platform tile: the raised slab, its edge line, a bench and a lamp.
@@ -298,29 +407,21 @@ pub fn draw_platform_tile(
         cam.project(x as f32 + e1.0, y as f32 + e1.1, z + 3),
         YELLOW_LINE,
     );
-    // A bench against the back of the platform (a 6×1 px plank on two legs).
-    let (bx, by) = match side {
-        0 => (0.28, 0.72),
-        1 => (0.72, 0.28),
-        2 => (0.72, 0.28),
-        _ => (0.28, 0.72),
-    };
-    let c = cam.project(x as f32 + bx, y as f32 + by, z + 3);
-    fb.fill_rect(c.0 as i32 - 2, c.1 as i32 - 2, 5, 1, TIMBER);
-    fb.put(c.0 as i32 - 1, c.1 as i32 - 1, DARK_STEEL);
-    fb.put(c.0 as i32 + 1, c.1 as i32 - 1, DARK_STEEL);
+    if !canopy {
+        draw_platform_furniture(fb, cam, map, x, y, side);
+    }
     if canopy {
         // A canopy column with its girder, and the underside of the roof at the
         // back of the platform (the roof itself is drawn by the canopy pass so
         // it sits above the platform furniture).
         let col = cam.project(x as f32 + a.0 + 0.06, y as f32 + b.1 - 0.06, z + 3);
-        fb.line(col, (col.0, col.1 - 8.0), STEEL);
+        fb.line(col, (col.0, col.1 - 22.0), STEEL);
         let tip = cam.project(x as f32 + b.0, y as f32 + a.1 + 0.06, z + 3);
-        fb.line((col.0, col.1 - 8.0), (tip.0, tip.1 - 8.0), DARK_STEEL);
+        fb.line((col.0, col.1 - 22.0), (tip.0, tip.1 - 22.0), DARK_STEEL);
     }
     if glow > 0.35 {
         // The platform lamps are on after dark: a small pool of light.
-        let l = cam.project(x as f32 + 0.5, y as f32 + 0.5, z + 12);
+        let l = cam.project(x as f32 + 0.5, y as f32 + 0.5, z + 24);
         fb.put_blended(l.0 as i32, l.1 as i32, palette::rgb(0xff, 0xe8, 0xb0), 0.85);
     }
 }
@@ -341,12 +442,13 @@ pub fn draw_canopy_tile(
     // One continuous roof along the platform: full width on the track axis, so
     // neighbouring canopy tiles join instead of reading as a row of huts (B58).
     let (a, b) = match side {
-        0 => ((0.0, 0.05), (0.62, 0.95)),
-        1 => ((0.38, 0.05), (1.0, 0.95)),
-        2 => ((0.0, 0.02), (1.0, 0.62)),
-        _ => ((0.0, 0.38), (1.0, 0.98)),
+        0 => ((0.30, 0.05), (0.64, 0.95)),
+        1 => ((0.36, 0.05), (0.70, 0.95)),
+        2 => ((0.0, 0.32), (1.0, 0.64)),
+        _ => ((0.0, 0.36), (1.0, 0.68)),
     };
-    let lift = 10;
+    // B103: the roof clears a person (18 px) standing on the platform (z + 3).
+    let lift = 25;
     let top = [
         cam.project(x as f32 + a.0, y as f32 + a.1, z + lift),
         cam.project(x as f32 + b.0, y as f32 + a.1, z + lift),
@@ -414,28 +516,34 @@ pub fn draw_shelter_tile(
         y as f32 + oy + d,
     );
     let glass = if glow > 0.35 { GLASS_LIT } else { palette::shade(GLASS, 1.15) };
-    fb.fill_poly(&[p(x0, y1, z + 9), p(x1, y1, z + 9), p(x1, y1, z + 1), p(x0, y1, z + 1)], glass);
-    fb.fill_poly(&[p(x1, y0, z + 9), p(x1, y1, z + 9), p(x1, y1, z + 1), p(x1, y0, z + 1)], palette::shade(glass, 0.85));
+    // B103/D97: a person (18 px) stands inside it, so the glass runs to 20 px
+    // and the roof sits at 22.
+    fb.fill_poly(&[p(x0, y1, z + 20), p(x1, y1, z + 20), p(x1, y1, z + 1), p(x0, y1, z + 1)], glass);
+    fb.fill_poly(&[p(x1, y0, z + 20), p(x1, y1, z + 20), p(x1, y1, z + 1), p(x1, y0, z + 1)], palette::shade(glass, 0.85));
     // Frame and roof.
-    fb.line(p(x0, y1, z + 10), p(x1, y1, z + 10), STEEL);
-    fb.line(p(x1, y0, z + 10), p(x1, y1, z + 10), STEEL);
+    fb.line(p(x0, y1, z + 21), p(x1, y1, z + 21), STEEL);
+    fb.line(p(x1, y0, z + 21), p(x1, y1, z + 21), STEEL);
     fb.fill_poly(
         &[
-            p(x0 - 0.03, y0, z + 11),
-            p(x1, y0, z + 11),
-            p(x1, y1 + 0.03, z + 11),
-            p(x0 - 0.03, y1 + 0.03, z + 11),
+            p(x0 - 0.03, y0, z + 22),
+            p(x1, y0, z + 22),
+            p(x1, y1 + 0.03, z + 22),
+            p(x0 - 0.03, y1 + 0.03, z + 22),
         ],
         palette::rgb(0xd8, 0xdc, 0xe4),
     );
     // Bench.
-    let c = p(x0 + w * 0.5, y1 - 0.05, z + 4);
-    fb.fill_rect(c.0 as i32 - 2, c.1 as i32, 5, 1, TIMBER);
-    // The sign pole and its board.
+    let c = p(x0 + w * 0.5, y1 - 0.05, z + 6);
+    fb.fill_rect(c.0 as i32 - 4, c.1 as i32, 9, 1, TIMBER);
+    fb.fill_rect(c.0 as i32 - 4, c.1 as i32 - 4, 9, 1, palette::shade(TIMBER, 0.85));
+    fb.fill_rect(c.0 as i32 - 4, c.1 as i32 + 1, 1, 4, DARK_STEEL);
+    fb.fill_rect(c.0 as i32 + 4, c.1 as i32 + 1, 1, 4, DARK_STEEL);
+    // The sign pole and its board, above a person's head.
     let pole = p(x0 + w + 0.05, y0 + d * 0.5, z + 1);
-    fb.line(pole, (pole.0, pole.1 - 12.0), DARK_STEEL);
-    fb.fill_rect(pole.0 as i32 - 1, pole.1 as i32 - 14, 4, 3, palette::rgb(0x2e, 0x6a, 0xa8));
-    fb.put(pole.0 as i32, pole.1 as i32 - 13, PAINT);
+    fb.line(pole, (pole.0, pole.1 - 24.0), DARK_STEEL);
+    fb.fill_rect(pole.0 as i32 - 2, pole.1 as i32 - 28, 6, 5, palette::rgb(0x2e, 0x6a, 0xa8));
+    fb.put(pole.0 as i32, pole.1 as i32 - 26, PAINT);
+    fb.put(pole.0 as i32 + 1, pole.1 as i32 - 26, PAINT);
 }
 
 /// A bus stop's kerb and its own sign where the shelter is on the other tile.
@@ -461,9 +569,10 @@ pub fn draw_bus_stop_tile(
             _ => (0.5, 0.85),
         };
         let p = cam.project(x as f32 + u, y as f32 + v, z + 1);
-        fb.line(p, (p.0, p.1 - 11.0), DARK_STEEL);
-        fb.fill_rect(p.0 as i32 - 1, p.1 as i32 - 13, 4, 3, palette::rgb(0x2e, 0x6a, 0xa8));
-        fb.put(p.0 as i32, p.1 as i32 - 12, PAINT);
+        fb.line(p, (p.0, p.1 - 24.0), DARK_STEEL);
+        fb.fill_rect(p.0 as i32 - 2, p.1 as i32 - 28, 6, 5, palette::rgb(0x2e, 0x6a, 0xa8));
+        fb.put(p.0 as i32, p.1 as i32 - 26, PAINT);
+        fb.put(p.0 as i32 + 1, p.1 as i32 - 26, PAINT);
     }
 }
 
@@ -654,9 +763,42 @@ pub fn draw_airport(
     ap: &crate::rail::AirportLook,
     glow: f32,
 ) {
+    let (dx, dy) = if ap.runway.len() > 1 {
+        let a = ap.runway[0];
+        let b = *ap.runway.last().unwrap();
+        (b.0 - a.0, b.1 - a.1)
+    } else {
+        (1, 0)
+    };
+    let along_x = dx.abs() >= dy.abs();
     // --- the ground: one grown quad per tile, in diagonal order ---
     let mut ground: Vec<(i32, i32)> = ap.paved.clone();
     ground.extend(ap.taxiway.iter().copied());
+    // B254: connect the far end of the parallel taxiway onto the runway
+    // pavement along the perpendicular axis so aircraft never taxi across
+    // unpaved shoulder tiles.
+    let mut connector: Vec<(i32, i32)> = Vec::new();
+    if ap.stage >= 1 {
+        if let (Some(&tw_end), Some(&rw_end)) = (ap.taxiway.last(), ap.runway.last()) {
+            let (cdx, cdy) = if along_x {
+                (0, (rw_end.1 - tw_end.1).signum())
+            } else {
+                ((rw_end.0 - tw_end.0).signum(), 0)
+            };
+            if (cdx, cdy) != (0, 0) {
+                let mut cur = (tw_end.0 + cdx, tw_end.1 + cdy);
+                while ((along_x && cur.1 != rw_end.1) || (!along_x && cur.0 != rw_end.0))
+                    && (cur.0 - tw_end.0).abs() + (cur.1 - tw_end.1).abs() <= 6
+                {
+                    if !ap.paved.contains(&cur) && !ap.taxiway.contains(&cur) {
+                        connector.push(cur);
+                        ground.push(cur);
+                    }
+                    cur = (cur.0 + cdx, cur.1 + cdy);
+                }
+            }
+        }
+    }
     ground.extend(ap.access.iter().copied());
     let mut zones = vec![ap.apron, ap.terminal];
     zones.extend(ap.hangar);
@@ -669,20 +811,14 @@ pub fn draw_airport(
     }
     ground.sort_by_key(|&(x, y)| (x + y, x));
     ground.dedup();
-    let (dx, dy) = if ap.runway.len() > 1 {
-        let a = ap.runway[0];
-        let b = *ap.runway.last().unwrap();
-        (b.0 - a.0, b.1 - a.1)
-    } else {
-        (1, 0)
-    };
-    let along_x = dx.abs() >= dy.abs();
     let first = ap.runway.first().copied().unwrap_or((0, 0));
     let last_i = ap.runway.len().saturating_sub(1) as i32;
     let in_zone = |z: (i32, i32, i32, i32), x: i32, y: i32| {
         x >= z.0 && x < z.0 + z.2 && y >= z.1 && y < z.1 + z.3
     };
     for &(x, y) in &ground {
+        // B184: each tile with its own key; nearer things and walls stay on top.
+        guarded(fb, zone_rect(cam, map, (x, y, 1, 1), 2), ground_key(x, y), true, |fb| {
         if ap.paved.contains(&(x, y)) {
             let (along, across) = if along_x {
                 (x - first.0, y - first.1)
@@ -710,6 +846,8 @@ pub fn draw_airport(
                 let along_x = ap.taxiway.len() > 1 && ap.taxiway[0].1 == ap.taxiway[1].1;
                 draw_taxiway_tile(fb, cam, map, x, y, along_x);
             }
+        } else if connector.contains(&(x, y)) {
+            draw_taxiway_tile(fb, cam, map, x, y, !along_x);
         } else if in_zone(ap.apron, x, y)
             || in_zone(ap.terminal, x, y)
             || ap.hangar.is_some_and(|h| in_zone(h, x, y))
@@ -724,6 +862,7 @@ pub fn draw_airport(
             let along_x = ap.access.windows(2).any(|w| w[0].1 == w[1].1);
             draw_access_tile(fb, cam, map, x, y, along_x);
         }
+        });
     }
     // --- the runway's lights, after every pavement tile (B58c) ---
     if glow > 0.35 {
@@ -733,18 +872,20 @@ pub fn draw_airport(
             } else {
                 (y - first.1, x - first.0)
             };
-            draw_runway_lights(
-                fb,
-                cam,
-                map,
-                x,
-                y,
-                along_x,
-                along.clamp(0, last_i),
-                last_i,
-                across,
-                ap.width.max(1),
-            );
+            guarded(fb, zone_rect(cam, map, (x, y, 1, 1), 16), ground_key(x, y), true, |fb| {
+                draw_runway_lights(
+                    fb,
+                    cam,
+                    map,
+                    x,
+                    y,
+                    along_x,
+                    along.clamp(0, last_i),
+                    last_i,
+                    across,
+                    ap.width.max(1),
+                );
+            });
         }
     }
     // --- the buildings, far to near ---
@@ -769,26 +910,50 @@ pub fn draw_airport(
     }
     blocks.sort_by_key(|(k, _)| *k);
     for (_, what) in blocks {
+        // B184: a block keys itself by its front tile, like a lot; what stands
+        // nearer stays in front of it.
+        let zone_key = |z: (i32, i32, i32, i32)| block_key(z.0 + z.2 - 1, z.1 + z.3 - 1);
         match what {
-            0 => draw_terminal(fb, cam, map, ap.terminal, glow),
+            0 => {
+                let z = ap.terminal;
+                guarded(fb, zone_rect(cam, map, z, BLOCK_RISE), zone_key(z), false, |fb| {
+                    draw_terminal(fb, cam, map, z, glow)
+                });
+            }
             1 => {
                 if let Some(h) = ap.hangar {
-                    draw_hangar(fb, cam, map, h);
+                    guarded(fb, zone_rect(cam, map, h, BLOCK_RISE), zone_key(h), false, |fb| {
+                        draw_hangar(fb, cam, map, h)
+                    });
                 }
             }
             2 => {
                 if let Some((tx, ty, _)) = ap.tower {
-                    draw_tower(fb, cam, map, tx, ty, glow);
+                    guarded(fb, zone_rect(cam, map, (tx - 1, ty - 1, 3, 3), BLOCK_RISE), block_key(tx, ty), false, |fb| {
+                        draw_tower(fb, cam, map, tx, ty, glow)
+                    });
                 }
             }
             3 => {
-                for (i, &(px, py)) in ap.parked.iter().enumerate() {
-                    if i > 0 {
-                        draw_parked_plane(fb, cam, map, px, py, i as u8);
+                // B126: the flying club's aircraft stand on the apron of a grass
+                // field. At a regional or international airport the apron is
+                // left to the flights themselves: a plane standing there is one
+                // that has really landed (a static airliner was a looping prop).
+                if ap.stage == 0 {
+                    for (i, &(px, py)) in ap.parked.iter().enumerate().skip(1).take(1) {
+                        let livery = (i % 2) as u8;
+                        guarded(fb, zone_rect(cam, map, (px - 2, py - 2, 5, 5), 80), block_key(px, py), false, |fb| {
+                            draw_parked_craft(fb, cam, map, px, py, crate::aircraft_art::Kind::Cessna, livery)
+                        });
                     }
                 }
             }
-            _ => draw_windsock(fb, cam, map, ap.windsock.0, ap.windsock.1),
+            _ => {
+                let (wx, wy) = ap.windsock;
+                guarded(fb, zone_rect(cam, map, (wx - 1, wy - 1, 3, 3), 80), block_key(wx, wy), false, |fb| {
+                    draw_windsock(fb, cam, map, wx, wy)
+                });
+            }
         }
     }
 }
@@ -1249,47 +1414,23 @@ pub fn draw_windsock(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, 
     }
 }
 
-/// A parked aircraft on the apron: a fuselage with windows and a cheat line,
-/// swept wings, engines, a tail fin and its shadow on the concrete.
-pub fn draw_parked_plane(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i32, variant: u8) {
+/// A parked aircraft on the apron (B126): the flying club's own aeroplane,
+/// drawn from the kit so it is the same aircraft that flies the circuits.
+pub fn draw_parked_craft(
+    fb: &mut Framebuffer,
+    cam: &Camera,
+    map: &TileMap,
+    x: i32,
+    y: i32,
+    kind: crate::aircraft_art::Kind,
+    livery: u8,
+) {
     let z = z_of(map, x, y);
+    let s = crate::aircraft_art::sprite(kind, livery);
     let c = cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
-    let cx = c.0 as i32;
-    let cy = c.1 as i32;
-    let body = if variant % 2 == 0 {
-        palette::rgb(0xf0, 0xf2, 0xf6)
-    } else {
-        palette::rgb(0xe4, 0xd8, 0xb8)
-    };
-    let shade = palette::shade(body, 0.8);
-    let win = palette::rgb(0x3a, 0x4a, 0x62);
-    let trim = palette::rgb(0x2e, 0x5a, 0x9a);
-    for i in 0..16 {
-        fb.put(cx - 7 + i, cy, body);
-        fb.put(cx - 7 + i, cy + 1, shade);
-        if (3..13).contains(&i) && i % 2 == 0 {
-            fb.put(cx - 7 + i, cy, win);
-        }
-        if i % 4 == 0 {
-            fb.put(cx - 7 + i, cy + 1, trim);
-        }
-    }
-    for i in 0..5 {
-        fb.put(cx - 2 - i, cy - 1 - i / 2, shade);
-        fb.put(cx + 2 + i, cy - 1 - i / 2, shade);
-        fb.put(cx - 2 - i, cy + 2 + i / 2, shade);
-        fb.put(cx + 2 + i, cy + 2 + i / 2, shade);
-    }
-    fb.fill_rect(cx - 3, cy + 2, 2, 2, palette::rgb(0x9a, 0xa0, 0xaa));
-    fb.fill_rect(cx + 3, cy + 2, 2, 2, palette::rgb(0x9a, 0xa0, 0xaa));
-    for k in 0..4 {
-        fb.put(cx - 8, cy - 1 - k, trim);
-        fb.put(cx - 9, cy - k, trim);
-    }
-    fb.put(cx - 8, cy - 1, body);
-    for i in 0..14 {
-        fb.put_blended(cx - 6 + i, cy + 3, palette::rgb(0x20, 0x22, 0x26), 0.18);
-    }
+    let (px, py) = (c.0 as i32 - s.ax, c.1 as i32 - s.ay);
+    fb.blit_sprite(&s, px, py);
+    crate::aircraft_art::overlay(fb, kind, px, py, false, 0, 0.25, false);
 }
 
 /// The access drive from the terminal to the street: asphalt with a white edge
@@ -1328,7 +1469,7 @@ pub fn draw_harbour(
     let (dx, dy) = h.water_dir;
     // The water's own surface, per tile, so the wall knows how deep to go.
     let water_z = |x: i32, y: i32| -> i32 {
-        (map.surface_level_at(x as f32, y as f32) * HEIGHT_UNIT as f32).round() as i32
+        (map.surface_level_at(x as f32, y as f32) * height_unit() as f32).round() as i32
     };
     // 1. The quay's stone paving, one grown quad per tile.
     for &(x, y) in &h.quay {
@@ -1341,11 +1482,16 @@ pub fn draw_harbour(
             (x as f32, x as f32 + 1.0)
         };
         let along_x = dx != 0;
+        // B268 (H258 04): `v` is the offset inside the quay tile across the
+        // wall's axis, so it is added to the tile's own coordinate. Projected
+        // bare, the coping and the wall landed a tile row at the map's origin
+        // (tens of tiles away), where the guard cannot protect what they paint
+        // over: a stone band across a back-row tower and out into the sky.
         let at = |u: f32, v: f32, zz: i32| {
             if along_x {
-                cam.project(v, u, zz)
+                cam.project(x as f32 + v, u, zz)
             } else {
-                cam.project(u, v, zz)
+                cam.project(u, y as f32 + v, zz)
             }
         };
         // The edge line faces the water: v = 1 when the water is at +y/+x.
@@ -1451,7 +1597,7 @@ pub fn draw_harbour(
     // 3. The piers: a continuous timber deck on posts.
     for pier in &h.piers {
         for &(x, y) in pier {
-            let z = (map.surface_level_at(x as f32, y as f32) * HEIGHT_UNIT as f32).round() as i32 + 3;
+            let z = (map.surface_level_at(x as f32, y as f32) * height_unit() as f32).round() as i32 + 3;
             fill_tile_grown(fb, cam, map, x, y, TIMBER, 1.0, 3);
             // Plank lines across the deck.
             let along_x = dx != 0;
@@ -1473,7 +1619,7 @@ pub fn draw_harbour(
         }
         // A bollard at the pier's end.
         if let Some(&(x, y)) = pier.last() {
-            let z = (map.surface_level_at(x as f32, y as f32) * HEIGHT_UNIT as f32).round() as i32 + 3;
+            let z = (map.surface_level_at(x as f32, y as f32) * height_unit() as f32).round() as i32 + 3;
             let b = cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
             fb.fill_rect(b.0 as i32 - 1, b.1 as i32 - 3, 2, 3, palette::rgb(0x3a, 0x3c, 0x40));
         }
@@ -1486,36 +1632,36 @@ pub fn draw_harbour(
         let (x0, y0) = (sx as f32 + 0.04, sy as f32 + 0.04);
         let (w, d) = (sw as f32 - 0.08, sh as f32 - 0.08);
         let p = |u: f32, v: f32, zz: i32| cam.project(u, v, zz);
-        box_at(fb, cam, x0, y0, z, w, d, 9, SLATE_LIT, palette::rgb(0xb0, 0x9a, 0x7c), palette::rgb(0x8a, 0x76, 0x5c));
+        box_at(fb, cam, x0, y0, z, w, d, 24, SLATE_LIT, palette::rgb(0xb0, 0x9a, 0x7c), palette::rgb(0x8a, 0x76, 0x5c));
         // A slate roof with a ridge.
         box_at(
             fb,
             cam,
             x0 - 0.06,
             y0 - 0.06,
-            z + 9,
+            z + 24,
             w + 0.12,
             d + 0.12,
-            3,
+            5,
             SLATE_LIT,
             SLATE,
             palette::shade(SLATE, 0.75),
         );
         fb.line(
-            p(x0, y0 + d * 0.5, z + 12),
-            p(x0 + w, y0 + d * 0.5, z + 12),
+            p(x0, y0 + d * 0.5, z + 29),
+            p(x0 + w, y0 + d * 0.5, z + 29),
             palette::shade(SLATE_LIT, 1.15),
         );
         // The sign board across the front, and the lamp over the door.
-        let s = p(x0 + 0.12, y0 + d, z + 7);
+        let s = p(x0 + 0.12, y0 + d, z + 22);
         fb.fill_rect(s.0 as i32, s.1 as i32, 9, 2, palette::rgb(0x2e, 0x4a, 0x6a));
         for k in 0..3 {
             fb.put(s.0 as i32 + 1 + k * 3, s.1 as i32, palette::rgb(0xf0, 0xec, 0xd8));
         }
         let d2 = p(x0 + w * 0.5, y0 + d, z + 3);
-        fb.fill_rect(d2.0 as i32 - 2, d2.1 as i32, 5, 3, palette::rgb(0x4a, 0x3a, 0x2c));
+        fb.fill_rect(d2.0 as i32 - 4, d2.1 as i32 - 17, 9, 20, palette::rgb(0x4a, 0x3a, 0x2c));
         if glow > 0.35 {
-            let l = p(x0 + w * 0.5, y0 + d + 0.05, z + 8);
+            let l = p(x0 + w * 0.5, y0 + d + 0.05, z + 25);
             fb.put_blended(l.0 as i32, l.1 as i32, palette::rgb(0xff, 0xe0, 0xa0), 0.9);
         }
     }
@@ -1548,7 +1694,7 @@ pub fn draw_harbour(
 pub fn draw_moored_boat(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32, y: i32, variant: u8, water_dir: (i32, i32)) {
     use crate::boats::{self, BoatKind, Pose};
     let level = map.surface_level_at(x as f32, y as f32);
-    let z = (level * HEIGHT_UNIT as f32).round() as i32;
+    let z = (level * height_unit() as f32).round() as i32;
     let c = cam.project(x as f32 + 0.5, y as f32 + 0.5, z);
     let kinds = [BoatKind::Fishing, BoatKind::Lobster, BoatKind::Dinghy, BoatKind::Launch, BoatKind::Fishing, BoatKind::Rowboat];
     let kind = kinds[(variant as usize * 5 + x as usize + y as usize) % kinds.len()];
@@ -1569,6 +1715,8 @@ pub fn draw_moored_boat(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i3
             depth: None,
             haze: None,
             haze_to: 0,
+            code: 9.0,
+            wake: &[],
         },
     );
 }
@@ -1609,11 +1757,11 @@ pub fn draw_crossing(
     for (i, &(px, py)) in posts.iter().enumerate() {
         let base = cam.project(px, py, z);
         // The post: nine pixels of red/white banding.
-        for k in 0..9 {
+        for k in 0..14 {
             let c = if (k / 3) % 2 == 0 { white } else { red };
             fb.put(base.0 as i32, base.1 as i32 - k, c);
         }
-        let top = (base.0, base.1 - 9.0);
+        let top = (base.0, base.1 - 14.0);
         let side = if i == 0 { -1.0 } else { 1.0 };
         // Phase 0: straight up. Phase 1: flat across the road.
         let end = (
@@ -1634,9 +1782,14 @@ pub fn draw_crossing(
         // The light on the post: red and flashing while the crossing is shut.
         let on = phase > 0.02 && ((blink * 1.6) as i32) % 2 == 0;
         let lc = if on { palette::rgb(0xff, 0x4a, 0x30) } else { palette::rgb(0x5a, 0x1a, 0x14) };
-        fb.put(base.0 as i32, base.1 as i32 - 11, lc);
-        if on {
-            fb.put_blended(base.0 as i32 + 1, base.1 as i32 - 10, palette::rgb(0xff, 0x9a, 0x70), 0.45);
+        // Two lamps side by side on the post head: they alternate while shut.
+        let on2 = phase > 0.02 && !on;
+        let lc2 = if on2 { palette::rgb(0xff, 0x4a, 0x30) } else { palette::rgb(0x5a, 0x1a, 0x14) };
+        fb.fill_rect(base.0 as i32 - 2, base.1 as i32 - 17, 5, 3, palette::rgb(0x22, 0x22, 0x26));
+        fb.put(base.0 as i32 - 1, base.1 as i32 - 16, lc);
+        fb.put(base.0 as i32 + 1, base.1 as i32 - 16, lc2);
+        if on || on2 {
+            fb.put_blended(base.0 as i32 + if on { -1 } else { 1 }, base.1 as i32 - 17, palette::rgb(0xff, 0x9a, 0x70), 0.5);
         }
     }
 }
@@ -1678,7 +1831,7 @@ pub fn draw_crane_trolley(
 
 /// A worker on the cut-and-cover: helmet, vest, a shovel (B58: the crews).
 pub fn draw_crew(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: f32, y: f32, frame: bool) {
-    let z = (map.surface_level_at(x, y) * HEIGHT_UNIT as f32).round() as i32;
+    let z = (map.surface_level_at(x, y) * height_unit() as f32).round() as i32;
     let c = cam.project(x, y, z + 1);
     let (cx, cy) = (c.0 as i32, c.1 as i32);
     fb.put(cx, cy - 1, VEST);
@@ -1783,15 +1936,26 @@ pub fn draw_catenary_tile(
     };
     fb.line(top, over, palette::rgb(0x5a, 0x5e, 0x64));
     fb.put(over.0 as i32, over.1 as i32 + 1, palette::rgb(0x3a, 0x3e, 0x44));
-    // The wire: forward to the next mast on the same track.
-    let (nx, ny) = if along_x { (x + 1, y) } else { (x, y + 1) };
-    if track.contains(&(nx, ny)) {
+    // The contact wire: on to the next mast, three tiles on (the masts stand on
+    // every third tile of the line), with a slight sag in the middle and a
+    // second, higher messenger wire above it.
+    let (nx, ny) = if along_x { (x + 3, y) } else { (x, y + 3) };
+    let mid_ok = if along_x {
+        track.contains(&(x + 1, y)) && track.contains(&(x + 2, y))
+    } else {
+        track.contains(&(x, y + 1)) && track.contains(&(x, y + 2))
+    };
+    if mid_ok && track.contains(&(nx, ny)) {
         let next = if along_x {
-            cam.project(nx as f32, my, z + 24)
+            cam.project(nx as f32, my + 0.46, z + 24)
         } else {
-            cam.project(mx, ny as f32, z + 24)
+            cam.project(mx + 0.46, ny as f32, z + 24)
         };
-        fb.line(over, next, palette::rgb(0x2e, 0x32, 0x38));
+        let wire = palette::rgb(0x2e, 0x32, 0x38);
+        let mid = ((over.0 + next.0) * 0.5, (over.1 + next.1) * 0.5 + 2.0);
+        fb.line(over, mid, wire);
+        fb.line(mid, next, wire);
+        fb.line((over.0, over.1 - 3.0), (next.0, next.1 - 3.0), palette::shade(wire, 1.3));
     }
 }
 
@@ -1885,5 +2049,94 @@ pub fn draw_depot_shed(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: i32
             ],
             palette::rgb(0x2a, 0x2c, 0x30),
         );
+    }
+}
+
+/// B188: a block signal's damage box (half-width, up, down) around its foot,
+/// glow included.
+pub const SIGNAL_EXTENT: (i32, i32, i32) = (9, 40, 4);
+
+/// B188: a colour-light block signal beside the main line: a dark post about
+/// one and a half people tall with a three-lamp head under a hood. The lit lamp
+/// is red (a train in the block beyond), yellow (in the one after) or green;
+/// at night it glows. Depth-tested against the scene, so a building in front
+/// still hides it.
+pub fn draw_signal(fb: &mut Framebuffer, cam: &Camera, map: &TileMap, x: f32, y: f32, aspect: u8, night: bool, depth: &[u16]) {
+    let z = map.ground_px(x, y);
+    let (bx, by) = cam.project(x, y, z);
+    let (bx, by) = (bx.round() as i32, by.round() as i32);
+    let key = crate::actors::actor_key(x.floor() as i32, y.floor() as i32);
+    let clip = fb.clip();
+    let mut put = |fb: &mut Framebuffer, px: i32, py: i32, c: Color, a: f32| {
+        if px < clip.x0 || px >= clip.x1 || py < clip.y0 || py >= clip.y1 {
+            return;
+        }
+        let i = fb.index(px, py);
+        if depth.get(i).is_some_and(|&d| d > key) {
+            return;
+        }
+        if a >= 1.0 {
+            fb.put(px, py, c);
+        } else {
+            fb.put_blended(px, py, c, a);
+        }
+    };
+    let real = crate::worldscale::is_real();
+    let post_h = if real { 22 } else { 12 };
+    let (hw, hh) = if real { (5, 12) } else { (3, 7) };
+    let post = palette::rgb(0x3c, 0x3e, 0x42);
+    let post_lit = palette::rgb(0x62, 0x66, 0x6c);
+    let head = palette::rgb(0x16, 0x17, 0x1a);
+    let hood = palette::rgb(0x2a, 0x2c, 0x30);
+    // Foot plate and the post (two pixels, the left one catching the light).
+    for dx in -1..=1 {
+        put(fb, bx + dx, by, post, 1.0);
+    }
+    for k in 1..=post_h {
+        put(fb, bx, by - k, post_lit, 1.0);
+        put(fb, bx + 1, by - k, post, 1.0);
+    }
+    // The head: a dark box on top of the post, with a hood over each lamp.
+    let top = by - post_h - hh;
+    let left = bx + 1 - hw / 2;
+    for yy in 0..hh {
+        for xx in 0..hw {
+            put(fb, left + xx, top + yy, head, 1.0);
+        }
+    }
+    for xx in -1..=hw {
+        put(fb, left + xx, top - 1, hood, 1.0);
+    }
+    // Three lamps top to bottom: red, yellow, green.
+    let lit = [palette::rgb(0xff, 0x3c, 0x2a), palette::rgb(0xff, 0xc4, 0x2e), palette::rgb(0x5a, 0xff, 0x7a)];
+    let dark = [palette::rgb(0x46, 0x16, 0x12), palette::rgb(0x44, 0x36, 0x12), palette::rgb(0x14, 0x3a, 0x1e)];
+    let lamp = if real { 3 } else { 1 };
+    let pitch = (hh - 1) / 3;
+    for k in 0..3usize {
+        let on = match aspect {
+            0 => k == 0,
+            1 => k == 1,
+            _ => k == 2,
+        };
+        let c = if on { lit[k] } else { dark[k] };
+        let ly = top + 1 + k as i32 * pitch;
+        let lx = left + (hw - lamp) / 2;
+        for yy in 0..lamp.min(pitch) {
+            for xx in 0..lamp {
+                put(fb, lx + xx, ly + yy, c, 1.0);
+            }
+        }
+        if on && night {
+            // A soft glow round the lit lamp.
+            let (cx, cy) = (lx + lamp / 2, ly + lamp.min(pitch) / 2);
+            for yy in -3..=3 {
+                for xx in -3..=3 {
+                    let d2 = (xx * xx + yy * yy) as f32;
+                    if d2 > 0.5 && d2 <= 10.0 {
+                        put(fb, cx + xx, cy + yy, lit[k], 0.32 * (1.0 - d2 / 11.0));
+                    }
+                }
+            }
+        }
     }
 }

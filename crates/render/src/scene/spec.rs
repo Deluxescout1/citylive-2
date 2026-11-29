@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::tex;
-use crate::people::{Figure, POSE_CHAT, POSE_PLAY, POSE_STAND, POSE_WALK, POSE_WAVE, POSE_WORK};
+use crate::people::{Figure, Gait, POSE_CHAT, POSE_PLAY, POSE_STAND, POSE_WALK, POSE_WAVE, POSE_WORK};
 use crate::spectacle::{self as art, Dress, Events, Light, Show, Square};
 
 /// What a balloon in the sky is doing, as the schedule reads it.
@@ -55,6 +55,12 @@ pub(crate) struct Anchors {
     /// The parade's road, in tile coordinates (tile centres), in walking order.
     avenue: Vec<(f32, f32)>,
     show: Option<Show>,
+    show_mask: Option<art::ShowMask>,
+    /// The show site's tile (the New Year crowd gathers round it).
+    show_tile: Option<(f32, f32)>,
+    /// B212: per tile, a building stands on it (parks and plazas are open
+    /// ground a crowd may stand on).
+    solid: Vec<bool>,
     /// Open ground a balloon can lift off from or land on, tile coordinates.
     fields: Vec<(i32, i32)>,
     /// The clock tower's tile and level.
@@ -77,6 +83,8 @@ pub(crate) struct SpecState {
     pub events: Events,
     pub day_secs: f32,
     pub show_dur: f32,
+    /// Shell rate (1 = a city display; long hanabi and private-limit towns fire fewer).
+    pub show_rate: f32,
     pub anchors: Option<Anchors>,
     /// Crowd and performers, appended to the people each frame.
     pub extra: Vec<Figure>,
@@ -85,7 +93,7 @@ pub(crate) struct SpecState {
     crowd_key: u64,
     balloon_sig: Vec<(i32, i32, i32, i32)>,
     #[allow(clippy::type_complexity)]
-    ground_cache: std::cell::RefCell<Vec<((i32, i32, i32, u32, bool), Option<(f32, f32, f32, f32)>)>>,
+    ground_cache: std::sync::Mutex<Vec<((i32, i32, i32, u32, bool), Option<(f32, f32, f32, f32)>)>>,
     pub balloons: Vec<BalloonNow>,
     paths: Vec<(u32, [f32; 4])>,
     pub wind: (f32, f32),
@@ -93,7 +101,7 @@ pub(crate) struct SpecState {
     pub rainbow: f32,
     pub rainbow_cx: f32,
     pub storm_special: bool,
-    bolt: Option<(u32, f32)>,
+    bolt: Option<(u32, f32, f32)>,
     bolt_count: u32,
     last_flash: f32,
     pub zones: Vec<Rect>,
@@ -109,6 +117,7 @@ impl Default for SpecState {
             events: Events::default(),
             day_secs: 12.0 * 3600.0,
             show_dur: art::SHOW_SECS,
+            show_rate: 1.0,
             anchors: None,
             extra: Vec::new(),
             extra_from: usize::MAX,
@@ -169,7 +178,14 @@ impl SpecState {
 
 impl Events {
     fn any_active(&self) -> bool {
-        self.festival.is_some() || self.parade.is_some() || self.fireworks.is_some() || self.night_market.is_some()
+        self.festival.is_some()
+            || self.parade.is_some()
+            || self.fireworks.is_some()
+            || self.night_market.is_some()
+            || self.christmas_market.is_some()
+            || self.halloween.is_some()
+            || self.marathon.is_some()
+            || self.countdown.is_some()
     }
 }
 
@@ -237,8 +253,24 @@ impl Scene {
             }
             y += 2;
         }
+        // B212: which tiles a building stands on.
+        a.solid = vec![false; (w * h) as usize];
+        for o in &self.city {
+            if matches!(o.kind, crate::city::ObjKind::Park | crate::city::ObjKind::Landmark(crate::city::LandmarkKind::Plaza)) {
+                continue;
+            }
+            for y in o.y.max(0)..(o.y + o.h).min(h) {
+                for x in o.x.max(0)..(o.x + o.w).min(w) {
+                    a.solid[(y * w + x) as usize] = true;
+                }
+            }
+        }
         // The fireworks site.
-        a.show = self.find_show_site(&a);
+        if let Some((show, site)) = self.find_show_site(&a) {
+            a.show_mask = Some(self.show_mask(&show, site));
+            a.show = Some(show);
+            a.show_tile = Some(site);
+        }
         // Zoo and the gameday lot.
         for o in &self.city {
             if let crate::city::ObjKind::Landmark(crate::city::LandmarkKind::Zoo) = o.kind {
@@ -362,7 +394,10 @@ impl Scene {
         path.into_iter().map(|(x, y)| (x as f32 + 0.5, y as f32 + 0.5)).collect()
     }
 
-    fn find_show_site(&self, a: &Anchors) -> Option<Show> {
+    /// The show's site (B212 r2): a shore near the middle of town with room above
+    /// it for real-height shells, else the biggest park. Returns the show and its
+    /// tile, for the mask.
+    fn find_show_site(&self, a: &Anchors) -> Option<(Show, (f32, f32))> {
         let map = &self.map;
         let (fw, fh) = (self.width() as f32, self.height() as f32);
         let sky = self.sky_h as f32;
@@ -372,8 +407,13 @@ impl Scene {
             let p = self.cam.project(x, y, lvl);
             (p.0 > 360.0 && p.0 < fw - 360.0 && p.1 > sky + 160.0 && p.1 < fh - 24.0).then_some(p)
         };
+        // The room above a site: a site low in the frame gets big shells (they
+        // are close), one on the horizon small ones (far). Prefer room, then the
+        // middle of town.
+        let room = |py: f32| ((py - sky) / (fh - sky).max(1.0)).clamp(0.0, 1.0);
+        let score = |d: f32, py: f32| d - 34.0 * room(py).min(0.8);
         // A shore: water with dry land beside it, near the middle of town.
-        let mut best: Option<(f32, (f32, f32))> = None;
+        let mut best: Option<(f32, (f32, f32), (f32, f32))> = None;
         for y in (1..map.h - 1).step_by(2) {
             for x in (1..map.w - 1).step_by(2) {
                 if !map.at(x, y).is_water() {
@@ -390,15 +430,16 @@ impl Scene {
                         continue;
                     }
                     if let Some(p) = on_screen(fx, fy) {
-                        if best.map_or(true, |(bd, _)| d < bd) {
-                            best = Some((d, p));
+                        let sc = score(d, p.1);
+                        if best.map_or(true, |(bs, _, _)| sc < bs) {
+                            best = Some((sc, p, (fx, fy)));
                         }
                     }
                 }
             }
         }
-        if let Some((_, (x, y))) = best {
-            return Some(Show { cx: x, ground_y: y, span: 300.0, water: true, burst_top: sky * 0.16, burst_bot: sky * 0.82 });
+        if let Some((_, (x, y), t)) = best {
+            return Some((Show::at(x, y, 520.0, true), t));
         }
         // Else over the biggest park.
         let park = self
@@ -406,8 +447,81 @@ impl Scene {
             .iter()
             .filter(|o| matches!(o.kind, crate::city::ObjKind::Park))
             .max_by_key(|o| o.w * o.h)?;
-        let p = on_screen(park.x as f32 + park.w as f32 * 0.5, park.y as f32 + park.h as f32 * 0.5)?;
-        Some(Show { cx: p.0, ground_y: p.1, span: 260.0, water: false, burst_top: sky * 0.16, burst_bot: sky * 0.82 })
+        let t = (park.x as f32 + park.w as f32 * 0.5, park.y as f32 + park.h as f32 * 0.5);
+        let p = on_screen(t.0, t.1)?;
+        Some((Show::at(p.0, p.1, 440.0, false), t))
+    }
+
+    /// What hides the show (the buildings between the camera and the site, as a
+    /// per-column skyline) and where it is mirrored (water under the reflection
+    /// band). Built once with the anchors.
+    fn show_mask(&self, s: &Show, site: (f32, f32)) -> art::ShowMask {
+        let b = art::show_bounds(&Show { wind: (0.0, 0.0), ..*s });
+        let (x0, x1) = (b.x0.max(0), b.x1.min(self.width() as i32));
+        let w = (x1 - x0).max(0) as usize;
+        let mut occ = vec![i16::MAX; w];
+        let depth = site.0 + site.1;
+        for o in &self.city {
+            // Buildings only (not parks, plazas, fields or yards), and only
+            // those wholly nearer the camera than the site (their back corner
+            // is in front of it): a big lot half behind the site hides nothing.
+            let building = matches!(
+                    o.kind,
+                    crate::city::ObjKind::Townhouse
+                        | crate::city::ObjKind::Apartment
+                        | crate::city::ObjKind::Office
+                        | crate::city::ObjKind::Tower
+                        | crate::city::ObjKind::Industry
+                        | crate::city::ObjKind::CarParkDeck
+                        | crate::city::ObjKind::House
+                        | crate::city::ObjKind::Shop
+                        | crate::city::ObjKind::Store
+                        | crate::city::ObjKind::Church
+                        | crate::city::ObjKind::Hall
+                        | crate::city::ObjKind::Barn
+                );
+            if !building || ((o.x + o.y) as f32) <= depth + 0.5 {
+                continue;
+            }
+            let lvl = self.level_px(o.level);
+            let l = self.cam.project(o.x as f32, (o.y + o.h) as f32, lvl);
+            let r = self.cam.project((o.x + o.w) as f32, o.y as f32, lvl);
+            let back = self.cam.project(o.x as f32, o.y as f32, lvl);
+            // The wall top plus a roof allowance.
+            let top = back.1 - (o.wall_height() as f32 + 14.0);
+            for x in (l.0 as i32).max(x0)..(r.0 as i32 + 1).min(x1) {
+                let i = (x - x0) as usize;
+                occ[i] = occ[i].min(top.max(0.0) as i16);
+            }
+        }
+        let wy0 = s.ground_y as i32;
+        let wh = if s.water { (b.y1 - wy0).max(0) } else { 0 };
+        let mut water = vec![false; w * wh as usize];
+        let (hw, hh) = (map::iso_consts::half_w() as f32, map::iso_consts::half_h() as f32);
+        let map = &self.map;
+        for j in 0..wh {
+            let sy = (wy0 + j) as f32 - self.cam.oy as f32;
+            for i in 0..w {
+                let sx = (x0 + i as i32) as f32 - self.cam.ox as f32;
+                // Invert the projection at level 0: x - y = sx / hw, x + y = sy / hh.
+                let (a, c) = (sx / hw, sy / hh);
+                let (tx, ty) = (((a + c) * 0.5).floor() as i32, ((c - a) * 0.5).floor() as i32);
+                if tx >= 0 && ty >= 0 && tx < map.w && ty < map.h && map.at(tx, ty).is_water() {
+                    water[j as usize * w + i] = true;
+                }
+            }
+        }
+        art::ShowMask { x0, occ, wy0, wh, water }
+    }
+
+    /// The show as it is drawn now: the site, the wind on the smoke, the rate.
+    fn live_show(&self) -> Option<(Show, Option<&art::ShowMask>)> {
+        let a = self.spec.anchors.as_ref()?;
+        let mut s = a.show?;
+        let ms = self.spec.wind_kmh / 3.6 * s.ppm;
+        s.wind = (self.spec.wind.0 * ms, self.spec.wind.1 * ms * 0.5);
+        s.rate = self.spec.show_rate;
+        Some((s, a.show_mask.as_ref()))
     }
 
     fn anchors(&mut self) {
@@ -421,7 +535,7 @@ impl Scene {
         self.spec.anchors = None;
         self.spec.crowd_key = u64::MAX;
         self.spec.paths.clear();
-        self.spec.ground_cache.borrow_mut().clear();
+        self.spec.ground_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Where the fireworks go (for the spike and the tests).
@@ -462,6 +576,8 @@ impl Scene {
         let dress_changed = before.dress() != ev.dress();
         self.spec.events = ev;
         self.spec.day_secs = day_secs;
+        self.spec.show_dur = if ev.show_secs > 0.0 { ev.show_secs } else { art::SHOW_SECS };
+        self.spec.show_rate = if ev.show_rate > 0.0 { ev.show_rate } else { 1.0 };
         self.anchors();
         if dress_changed {
             self.rebuild_static();
@@ -471,15 +587,20 @@ impl Scene {
         // Damage: the show, the parade's reach and the lanterns move or flicker.
         let mut show: Vec<Rect> = Vec::new();
         if ev.fireworks.is_some() {
-            if let Some(s) = self.spec.anchors.as_ref().and_then(|a| a.show) {
+            if let Some((s, _)) = self.live_show() {
                 show = art::show_rects(&s, ev.fireworks.unwrap_or(0.0), self.spec.show_dur, self.seed as u32);
             }
+        }
+        if ev.fireworks.is_some() && ev.private > 0.0 {
+            show.extend(art::private_rects(&self.rocket_sites(), ev.fireworks.unwrap_or(0.0), ev.private, self.seed as u32));
         }
         self.spec_mark(K_SHOW, show);
         let mut parade: Vec<Rect> = Vec::new();
         if let Some(p) = ev.parade {
             parade = self.spec_parade_rects(p);
         }
+        // B212: the sweeper and the barriers it lifts.
+        parade.extend(self.closure_rects());
         self.spec_mark(K_PARADE, parade);
         // The clock's hands move once a minute.
         let min = (day_secs / 60.0) as i32;
@@ -501,7 +622,7 @@ impl Scene {
         let mut night = Vec::new();
         if ev.night_market.is_some() {
             if let Some(sq) = self.spec.anchors.as_ref().and_then(|a| a.square) {
-                let c = self.cam.project(sq.x + sq.w * 0.5, sq.y + sq.h * 0.5, sq.level as i32 * crate::iso::HEIGHT_UNIT);
+                let c = self.cam.project(sq.x + sq.w * 0.5, sq.y + sq.h * 0.5, sq.level as i32 * crate::iso::height_unit());
                 let w = (sq.w + sq.h) * 34.0;
                 night.push(Rect::new((c.0 - w) as i32, (c.1 - w * 0.6) as i32, (c.0 + w) as i32, (c.1 + w * 0.4) as i32));
             }
@@ -618,11 +739,11 @@ impl Scene {
         // The search walks the map; the answer does not change while the city
         // does not, so it is remembered (invalidated with the anchors).
         let key = (zone.x0, zone.x1, (spot * 1000.0) as i32, seed, want_road);
-        if let Some((_, v)) = self.spec.ground_cache.borrow().iter().find(|(k, _)| *k == key) {
+        if let Some((_, v)) = self.spec.ground_cache.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
             return *v;
         }
         let v = self.zone_ground_search(zone, spot, seed, want_road);
-        let mut c = self.spec.ground_cache.borrow_mut();
+        let mut c = self.spec.ground_cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() > 32 {
             c.clear();
         }
@@ -875,7 +996,13 @@ impl Scene {
         let bills = self.holiday.holiday.is_bills();
         let hour = self.spec.day_secs / 3600.0;
         let zoo_open = (9.0..17.5).contains(&hour);
-        let always = ev.parade.is_some() || ev.night_market.is_some() || !self.spec.side.is_empty();
+        let always = ev.parade.is_some()
+            || ev.night_market.is_some()
+            || ev.christmas_market.is_some()
+            || ev.halloween.is_some()
+            || ev.marathon.is_some()
+            || ev.countdown.is_some()
+            || !self.spec.side.is_empty();
         let att = ev.festival.map_or(0, |p| (attendance(p) * 16.0).round() as u64 + 1);
         let key = att
             | (ev.night_market.is_some() as u64) << 8
@@ -902,6 +1029,13 @@ impl Scene {
         if let Some(p) = ev.parade {
             self.crowd_parade(&mut v, &a, p, t);
         }
+        // B212 stage 2: the calendar's events.
+        if let (Some(sq), true) = (a.square, ev.christmas_market.is_some()) {
+            cal::crowd_xmas(&mut v, &sq, t, self.seed as u32);
+        }
+        self.crowd_marathon(&mut v, &a);
+        self.crowd_halloween(&mut v, &a);
+        self.crowd_countdown(&mut v, &a);
         if bills || matches!(self.holiday.holiday, crate::holiday::Holiday::BillsWin) {
             if let Some((lx, ly, span, _)) = a.lot {
                 crowd_tailgate(&mut v, lx, ly, span, matches!(self.holiday.holiday, crate::holiday::Holiday::BillsWin), self.seed as u32);
@@ -930,14 +1064,14 @@ impl Scene {
         // The marching band: a drum major, then two ranks of three.
         if on(head) {
             let (x, y, d) = at(head, 0.0);
-            v.push(Figure { x, y, pose: POSE_WAVE, tone: 14, child: false, prop: 0, dir: d, open: false, lift: 0, frame: 0 });
+            v.push(Figure { x, y, pose: POSE_WAVE, tone: 14, child: false, prop: 0, dir: d, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
         }
         for (rank, behind) in [1.2f32, 2.1].iter().enumerate() {
             for (i, off) in [-0.26f32, 0.0, 0.26].iter().enumerate() {
                 let s = head - behind;
                 if on(s) {
                     let (x, y, d) = at(s, *off);
-                    v.push(Figure { x, y, pose: if (i + rank) % 2 == 0 { POSE_PLAY } else { POSE_WORK }, tone: 14, child: false, prop: 0, dir: d, open: false, lift: 0, frame: 0 });
+                    v.push(Figure { x, y, pose: if (i + rank) % 2 == 0 { POSE_PLAY } else { POSE_WORK }, tone: 14, child: false, prop: 0, dir: d, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
                 }
             }
         }
@@ -947,13 +1081,13 @@ impl Scene {
             for (i, off) in [-0.28f32, 0.28].iter().enumerate() {
                 if on(s - 2.2) {
                     let (x, y, d) = at(s - 2.2, *off);
-                    v.push(Figure { x, y, pose: POSE_WAVE, tone: (3 + k * 2 + i) as u8 % 8, child: i == 1, prop: 0, dir: d, open: false, lift: 0, frame: 0 });
+                    v.push(Figure { x, y, pose: POSE_WAVE, tone: (3 + k * 2 + i) as u8 % 8, child: i == 1, prop: 0, dir: d, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
                 }
             }
             if on(s) {
                 for (i, off) in [-0.14f32, 0.14].iter().enumerate() {
                     let (x, y, d) = at(s + *off, 0.0);
-                    v.push(Figure { x, y, pose: POSE_WAVE, tone: (k + i) as u8 % 8, child: false, prop: 0, dir: d, open: false, lift: 3, frame: 0 });
+                    v.push(Figure { x, y, pose: POSE_WAVE, tone: (k + i) as u8 % 8, child: false, prop: 0, dir: d, open: false, lift: 3, frame: 0, gait: Gait::NONE,});
                 }
             }
         }
@@ -966,16 +1100,14 @@ impl Scene {
             }
             for (si, side) in [-1.0f32, 1.0].iter().enumerate() {
                 let h = hs(seed, (i as u32) * 7 + si as u32 * 3);
-                if h > 0.8 {
+                // B103: a tenth thinner (0.8 before): bigger people, same kerb.
+                if h > 0.72 {
                     continue;
                 }
                 let (x, y, _) = at(i as f32, side * (0.95 + (h - 0.4) * 0.3));
-                let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-                if !self.map.in_bounds(ix, iy)
-                    || self.city_key[(iy * self.map.w + ix) as usize] != 0
-                    || self.map.at(ix, iy).is_water()
-                    || self.map.at(ix, iy).kind.is_lane()
-                {
+                // B212: open ground only (not a lot, water, the road, a tree),
+                // and not on the barrier line.
+                if !self.standable(x, y, false) {
                     continue;
                 }
                 // Facing the route.
@@ -992,6 +1124,7 @@ impl Scene {
                     open: false,
                     lift: 0,
                     frame: 0,
+                    gait: Gait::NONE,
                 });
             }
         }
@@ -1002,20 +1135,20 @@ impl Scene {
             SideKind::Kite => {
                 let Some(zone) = self.spec.zones.get(s.zone) else { return };
                 let Some((tx, ty, _, _)) = self.zone_ground(*zone, s.spot, s.seed, false) else { return };
-                v.push(Figure { x: tx, y: ty, pose: POSE_WAVE, tone: 5, child: true, prop: 0, dir: 3, open: false, lift: 0, frame: 0 });
-                v.push(Figure { x: tx + 0.5, y: ty - 0.2, pose: POSE_STAND, tone: 2, child: false, prop: 0, dir: 3, open: false, lift: 0, frame: 0 });
+                v.push(Figure { x: tx, y: ty, pose: POSE_WAVE, tone: 5, child: true, prop: 0, dir: 3, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
+                v.push(Figure { x: tx + 0.5, y: ty - 0.2, pose: POSE_STAND, tone: 2, child: false, prop: 0, dir: 3, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
             }
             SideKind::Musician => {
                 let Some(zone) = self.spec.zones.get(s.zone) else { return };
                 let Some((tx, ty, _, _)) = self.zone_ground(*zone, s.spot, s.seed, false) else { return };
-                v.push(Figure { x: tx, y: ty, pose: POSE_PLAY, tone: 6, child: false, prop: 0, dir: 1, open: false, lift: 0, frame: 0 });
+                v.push(Figure { x: tx, y: ty, pose: POSE_PLAY, tone: 6, child: false, prop: 0, dir: 1, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
                 // Two listeners drift up as the evening goes on, then leave.
                 let near = smooth(s.progress / 0.2) * smooth((1.0 - s.progress) / 0.2);
                 if near > 0.3 {
-                    v.push(Figure { x: tx + 0.7, y: ty + 0.55, pose: POSE_STAND, tone: 1, child: false, prop: 0, dir: 3, open: false, lift: 0, frame: 0 });
+                    v.push(Figure { x: tx + 0.7, y: ty + 0.55, pose: POSE_STAND, tone: 1, child: false, prop: 0, dir: 3, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
                 }
                 if near > 0.7 {
-                    v.push(Figure { x: tx - 0.6, y: ty + 0.7, pose: POSE_CHAT, tone: 4, child: true, prop: 0, dir: 3, open: false, lift: 0, frame: 0 });
+                    v.push(Figure { x: tx - 0.6, y: ty + 0.7, pose: POSE_CHAT, tone: 4, child: true, prop: 0, dir: 3, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
                 }
             }
             _ => {}
@@ -1034,6 +1167,9 @@ impl Scene {
                 art::tailgate_lot(dst, &self.cam, lx, ly, span, lvl, sp.day_secs, self.seed as u32);
             }
         }
+        // B212: barriers, the water table and the sweeper; the market's huts.
+        self.draw_closure(dst, a);
+        self.draw_xmas_market(dst, a, self.glow > 0.2);
         if let Some(p) = sp.events.parade {
             if let Some((head, n)) = self.parade_head(a, p) {
                 let _ = n;
@@ -1078,6 +1214,9 @@ impl Scene {
             let dress = sp.events.dress();
             if dress.night_market {
                 art::night_lights(dst, &self.cam, &sq, dress, glow > 0.3);
+            }
+            if dress.xmas {
+                art::xmas_lights(dst, &self.cam, &sq, glow > 0.2);
             }
         }
         // Balloons.
@@ -1126,13 +1265,20 @@ impl Scene {
             }
         }
         // The fireworks, then the light they cast.
-        if let (Some(t), Some(show)) = (sp.events.fireworks, a.show) {
+        // B212: Halloween's pumpkins on the doorsteps.
+        self.draw_pumpkins(dst, glow > 0.2);
+        if let (Some(t), Some((show, mask))) = (sp.events.fireworks, self.live_show()) {
             let night = glow;
+            if night > 0.2 && sp.events.private > 0.0 {
+                let mut lights: Vec<Light> = Vec::with_capacity(16);
+                art::draw_private(dst, &self.rocket_sites(), t, sp.events.private, self.seed as u32, &mut lights);
+                art::apply_lights(dst, &lights, ((night - 0.2) / 0.5).clamp(0.0, 1.0));
+            }
             if night > 0.2 {
                 let b = art::show_bounds(&show);
                 if b.intersects(&r) {
-                    let mut lights: Vec<Light> = Vec::with_capacity(12);
-                    art::draw_show(dst, &show, t, sp.show_dur, self.seed as u32, &mut lights);
+                    let mut lights: Vec<Light> = Vec::with_capacity(24);
+                    art::draw_show(dst, &show, mask, t, sp.show_dur, self.seed as u32, &mut lights);
                     art::apply_lights(dst, &lights, ((night - 0.2) / 0.5).clamp(0.0, 1.0));
                 }
             }
@@ -1143,7 +1289,7 @@ impl Scene {
                 let cycle = self.holiday_t.rem_euclid(3600.0);
                 if cycle < 900.0 && art::show_bounds(&show).intersects(&r) {
                     let mut lights: Vec<Light> = Vec::with_capacity(12);
-                    art::draw_show(dst, &show, cycle, 900.0, self.seed as u32 ^ 0xB11, &mut lights);
+                    art::draw_show(dst, &show, None, cycle, 900.0, self.seed as u32 ^ 0xB11, &mut lights);
                     art::apply_lights(dst, &lights, ((glow - 0.3) / 0.5).clamp(0.0, 1.0));
                 }
             }
@@ -1154,7 +1300,8 @@ impl Scene {
     pub(crate) fn gameday_show(&self) -> Option<Show> {
         let (cx, cy, span, _) = self.gameday_host_screen()?;
         let sky = self.sky_h as f32;
-        Some(Show { cx, ground_y: cy + span * 0.25, span: (span * 1.6).clamp(220.0, 420.0), water: false, burst_top: sky * 0.16, burst_bot: sky * 0.82 })
+        let _ = sky;
+        Some(Show::at(cx, cy + span * 0.25, (span * 1.6).clamp(220.0, 420.0), false))
     }
 
     /// The rainbow, painted into the sky band.
@@ -1171,24 +1318,50 @@ impl Scene {
 
     /// The lightning bolt of the current strike.
     pub(crate) fn draw_bolt(&self, dst: &mut Framebuffer) {
-        let Some((seed, k)) = self.spec.bolt else { return };
+        // Round 2: the triple is (seed, strength, place). An in-cloud flicker
+        // never reaches for the ground: the stroke ends high in the band.
+        let Some((seed, k, xf)) = self.spec.bolt else { return };
         let (w, sky) = (self.width() as f32, self.sky_h as f32);
-        let x = w * (0.12 + 0.76 * hs(seed, 1));
+        let x = w * xf.max(0.02).min(0.98);
         let ground = sky + (self.height() as f32 - sky) * (0.1 + 0.45 * hs(seed, 2));
         let y1 = if self.spec.storm_special { ground } else { sky + 6.0 };
         art::draw_bolt(dst, x, sky * 0.1, y1, seed, self.spec.storm_special, k);
     }
 
-    /// Watch the weather's flash for a new strike (called from `set_ambient`).
-    pub(crate) fn spec_flash(&mut self, flash: f32) {
+    /// Watch the weather's flash for a strike (called from `set_ambient`).
+    ///
+    /// B153a round 2: the scene's own stroke is now only for the *in-cloud*
+    /// flicker (a short white line high in the band, at the strike); the
+    /// cloud-to-ground bolt belongs to the weather overlay, and a sheet draws
+    /// no stroke at all. Kinds and the strike place travel on the ambient.
+    pub(crate) fn spec_flash(
+        &mut self,
+        flash: f32,
+        kind: u8,
+        x_frac: u32,
+    ) {
         let prev = self.spec.last_flash;
         self.spec.last_flash = flash;
         if flash > 0.12 && prev <= 0.12 {
             self.spec.bolt_count += 1;
-            self.spec.bolt = Some((self.spec.bolt_count.wrapping_mul(0x9E37_79B1) ^ self.seed as u32, (flash / 0.5).clamp(0.2, 1.0)));
+            let strength = (flash / 0.5).clamp(0.2, 1.0);
+            self.spec.bolt = match kind {
+                // A cloud-to-ground bolt is drawn by the weather overlay.
+                // A sheet lights the clouds and washes the frame; no stroke.
+                2 => {
+                    let seed = self.spec.bolt_count.wrapping_mul(0x9E37_79B1) ^ self.seed as u32;
+                    Some((seed, strength.max(0.2), (x_frac % 1024) as f32 / 1024.0))
+                }
+                _ => None,
+            };
         } else if flash > 0.03 {
-            if let Some((s, _)) = self.spec.bolt {
-                self.spec.bolt = Some((s, (flash / 0.5).clamp(0.1, 1.0)));
+            if kind == 2 {
+                if let Some((s, _, _)) = self.spec.bolt {
+                    let strength = (flash / 0.5).clamp(0.1, 1.0);
+                    self.spec.bolt = Some((s, strength, (x_frac % 1024) as f32 / 1024.0));
+                }
+            } else {
+                self.spec.bolt = None;
             }
         } else {
             self.spec.bolt = None;
@@ -1205,7 +1378,7 @@ impl Scene {
     /// Show a bolt now (stills; a running wallpaper takes its strikes from the
     /// weather's flash).
     pub fn force_bolt(&mut self) {
-        self.spec.bolt = Some((0xB017_5EED ^ self.seed as u32, 1.0));
+        self.spec.bolt = Some((0xB017_5EED ^ self.seed as u32, 1.0, 0.5));
         self.mark_full();
     }
 
@@ -1286,7 +1459,7 @@ pub fn attendance(p: f32) -> f32 {
 }
 
 fn fig(x: f32, y: f32, pose: u8, tone: u8, child: bool, dir: u8) -> Figure {
-    Figure { x, y, pose, tone, child, prop: 0, dir, open: true, lift: 0, frame: 0 }
+    Figure { x, y, pose, tone, child, prop: 0, dir, open: true, lift: 0, frame: 0, gait: Gait::NONE,}
 }
 
 fn crowd_festival(v: &mut Vec<Figure>, sq: &Square, att: f32, seed: u32) {
@@ -1304,10 +1477,12 @@ fn crowd_festival(v: &mut Vec<Figure>, sq: &Square, att: f32, seed: u32) {
     up(cx + 0.82, sy0 + 0.58, POSE_PLAY, 1);
     // The audience: jittered rows in front of the stage, thicker near it.
     let (fx, fy) = (sq.x + sq.w * 0.5, sq.y + sq.h * 0.5);
-    let max = ((sq.w * sq.h) * 3.2) as usize;
+    // B103: people are bigger, so the audience is a fifth thinner (3.2 before).
+    let max = ((sq.w * sq.h) * 2.6) as usize;
     let want = (max as f32 * att) as usize;
     let mut placed = 0;
     let mut i = 0u32;
+    let first = v.len();
     while placed < want && i < 600 {
         i += 1;
         let h1 = hs(seed, i * 3);
@@ -1336,6 +1511,11 @@ fn crowd_festival(v: &mut Vec<Figure>, sq: &Square, att: f32, seed: u32) {
         } else {
             POSE_STAND
         };
+        // B212 (D182 physics): a shoulder apart from everyone already standing
+        // (0.14 tiles, ~0.5 m), so no two of the audience share a spot.
+        if v[first..].iter().any(|o| o.lift == 0 && (o.x - x).powi(2) + (o.y - y).powi(2) < 0.14 * 0.14) {
+            continue;
+        }
         v.push(fig(x, y, pose, (placed * 5 + 1) as u8 % 8, hs(seed, i + 91) < 0.15, 3));
         placed += 1;
     }
@@ -1343,7 +1523,11 @@ fn crowd_festival(v: &mut Vec<Figure>, sq: &Square, att: f32, seed: u32) {
     for (k, &(x, y)) in sq.stall_spots(false).iter().enumerate() {
         if hs(seed, k as u32 + 700) < att + 0.1 {
             let toward = if x < sq.x + sq.w * 0.5 { 0.62 } else { -0.62 };
-            v.push(fig(x + toward, y + 0.15, POSE_CHAT, (k + 2) as u8 % 8, false, if toward > 0.0 { 2 } else { 0 }));
+            let (cx, cy) = (x + toward, y + 0.15);
+            if v[first..].iter().any(|o| o.lift == 0 && (o.x - cx).powi(2) + (o.y - cy).powi(2) < 0.14 * 0.14) {
+                continue;
+            }
+            v.push(fig(cx, cy, POSE_CHAT, (k + 2) as u8 % 8, false, if toward > 0.0 { 2 } else { 0 }));
         }
     }
 }
@@ -1363,7 +1547,7 @@ fn crowd_night_market(v: &mut Vec<Figure>, sq: &Square, with_festival: bool, t: 
         if with_festival {
             continue;
         }
-        v.push(Figure { x, y, pose: POSE_WALK, tone: (i as usize * 3) as u8 % 8, child: h > 0.86, prop: 0, dir: if fwd { 1 } else { 3 }, open: true, lift: 0, frame: 0 });
+        v.push(Figure { x, y, pose: POSE_WALK, tone: (i as usize * 3) as u8 % 8, child: h > 0.86, prop: 0, dir: if fwd { 1 } else { 3 }, open: true, lift: 0, frame: 0, gait: Gait::NONE,});
     }
     for (k, &(x, y)) in sq.stall_spots(!with_festival).iter().enumerate() {
         if hs(seed, k as u32 + 5000) < 0.8 && !with_festival {
@@ -1383,7 +1567,7 @@ fn crowd_tailgate(v: &mut Vec<Figure>, lx: f32, ly: f32, span: f32, win: bool, s
             let jersey = if (i as u32 + k + seed) % 2 == 0 { 12 } else { 13 };
             let pose = if win { POSE_WAVE } else if k == 0 { POSE_WORK } else if k == 3 { POSE_PLAY } else { POSE_CHAT };
             let (dx, dy) = [(0.7f32, 0.3f32), (-0.1, 0.55), (0.35, 0.7), (0.95, 0.65)][k as usize];
-            v.push(Figure { x: tx + dx, y: ly + dy + (h - 0.5) * 0.1, pose, tone: jersey, child: k == 3, prop: 0, dir: 1, open: false, lift: 0, frame: 0 });
+            v.push(Figure { x: tx + dx, y: ly + dy + (h - 0.5) * 0.1, pose, tone: jersey, child: k == 3, prop: 0, dir: 1, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
         }
     }
     if win {
@@ -1391,7 +1575,7 @@ fn crowd_tailgate(v: &mut Vec<Figure>, lx: f32, ly: f32, span: f32, win: bool, s
         for k in 0..16u32 {
             let h = hs(seed, 6500 + k);
             let x = lx - span * 0.5 + h * span;
-            v.push(Figure { x, y: ly + 1.1 + hs(seed, 6600 + k) * 0.8, pose: POSE_WAVE, tone: if k % 2 == 0 { 12 } else { 13 }, child: false, prop: 0, dir: 1, open: false, lift: 0, frame: 0 });
+            v.push(Figure { x, y: ly + 1.1 + hs(seed, 6600 + k) * 0.8, pose: POSE_WAVE, tone: if k % 2 == 0 { 12 } else { 13 }, child: false, prop: 0, dir: 1, open: false, lift: 0, frame: 0, gait: Gait::NONE,});
         }
     }
 }
@@ -1404,9 +1588,11 @@ fn crowd_zoo(v: &mut Vec<Figure>, zx: f32, zy: f32, zw: f32, zh: f32, seed: u32)
         let o = (hs(seed, 7100 + i) - 0.5) * (if along_x { zw } else { zh }) * 0.8;
         let (x, y) = if along_x { (cx + o, cy + 0.0) } else { (cx, cy + o) };
         let pose = if h < 0.5 { POSE_STAND } else if h < 0.8 { POSE_CHAT } else { POSE_WAVE };
-        v.push(Figure { x, y, pose, tone: (i * 2 + 1) as u8 % 8, child: h > 0.75, prop: 0, dir: (i % 4) as u8, open: true, lift: 0, frame: 0 });
+        v.push(Figure { x, y, pose, tone: (i * 2 + 1) as u8 % 8, child: h > 0.75, prop: 0, dir: (i % 4) as u8, open: true, lift: 0, frame: 0, gait: Gait::NONE,});
     }
 }
+
+mod cal;
 
 #[cfg(test)]
 mod tests;

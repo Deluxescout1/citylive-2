@@ -18,6 +18,7 @@ pub mod backdrop;
 pub mod live;
 pub mod clouds;
 pub mod draw;
+pub mod glow;
 pub mod palette;
 
 // Re-exported so call sites read `sky::state`, `sky::palette`, `sky::draw`,
@@ -66,6 +67,14 @@ pub fn local_hour(ms: i64, lon: f64) -> f32 {
     (local.rem_euclid(86400.0) / 3600.0) as f32
 }
 
+/// B280: the local solar hour right now, to the millisecond and in an f64. [`clock_ms`] is whole seconds (a keyed sky
+/// needs no more) and [`local_hour`] an f32 (7 ms steps in the afternoon): neither may pose anything that moves.
+pub fn local_hour_now(lon: f64) -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    (now + lon / 15.0 * 3600.0).rem_euclid(86400.0) / 3600.0
+}
+
 /// Howard Hinnant's days-from-civil (no chrono dependency).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -80,7 +89,7 @@ pub use palette::palette;
 pub use palette::Palette;
 pub use render::palette::Color;
 
-use world::{moon, sun};
+use world::ephem;
 
 /// Coarse classification of the sky for the hour: what a person calls it.
 /// Derived purely from the sun's altitude and the sign of its vertical
@@ -117,22 +126,39 @@ pub struct SkyState {
     pub lon: f64,
     /// Sun altitude (deg).
     pub sun_alt: f64,
-    /// Sun azimuth (deg from north, east-positive).
+    /// Sun azimuth (deg from north, east-positive) in the *view's* frame
+    /// ([`view_az`]): the true azimuth in the north, turned 180° in the south,
+    /// where the view faces the equator (B205 r2).
     pub sun_az: f64,
     /// Moon altitude (deg).
     pub moon_alt: f64,
-    /// Moon azimuth (deg from north, east-positive).
+    /// Moon azimuth in the view's frame, like `sun_az`.
     pub moon_az: f64,
-    /// Moon phase fraction 0 = new … 0.5 = full … 1 (matches `moon::phase_fraction`).
+    /// Moon phase fraction 0 = new … 0.5 = full … 1 (B205: the real
+    /// elongation Moon − Sun / 360, `world::ephem::MoonLight::lunation`).
     pub moon_phase: f64,
-    /// Illuminated fraction of the moon, 0..=1 (matches the JS `illum`).
+    /// Illuminated fraction of the moon, 0..=1 (B205: Meeus ch.48,
+    /// `world::ephem::MoonLight::fraction`; USNO-checked to 1 %).
     pub moon_illum: f64,
+    /// B205: the bright limb's angle from the zenith (deg), counter-clockwise on
+    /// the sky picture (towards screen-left), so the lit side points at the
+    /// real sun (Meeus ch.48 χ minus the parallactic angle q).
+    pub moon_limb: f64,
     /// Vertical sun velocity over ±1 min (deg), ≥ 0 when the sun is climbing.
     pub sun_rate: f64,
     /// Coarse phase class (see [`Phase`]).
     pub phase: Phase,
     /// Cloud cover 0..1 from the weather (B27): more puffs, a greyer band.
     pub cloud: f32,
+    /// B104: how hard it is raining or snowing right now, 0..1 (the weather's
+    /// own precipitation). A sky that is raining is closed and grey.
+    pub rain: f32,
+    /// B104: 0 = it has just stopped raining, 1 = a long dry spell. The air
+    /// after rain is clean, so the sky's colour reaches further.
+    pub dry: f32,
+    /// B205: fog 0..1 (the weather's own). Fog scatters the beam everywhere,
+    /// so there are no crepuscular rays in it.
+    pub fog: f32,
 }
 
 /// Classify the phase from an altitude and whether the sun is climbing.
@@ -155,14 +181,32 @@ fn classify(alt: f64, climbing: bool) -> Phase {
 /// Compute the sky state at `ms` for the given location (lat/lon deg).
 /// Cheap (a handful of trigs on top of `world::sun` / `world::moon`);
 /// measured `state` + `palette` together in the H12 measurements.
+/// B205 r2: the view always faces the equator. The band, the walls, the flare and
+/// the shadows were all laid out for a south-facing camera (south at the centre,
+/// east on the left); in the southern hemisphere the camera faces north, which is
+/// the same layout with every azimuth turned 180° (north at the centre, west on
+/// the left, as a viewer facing north sees it). Wind directions turn with it.
+#[inline]
+pub fn view_az(az: f64, lat: f64) -> f64 {
+    if lat < 0.0 {
+        (az + 180.0).rem_euclid(360.0)
+    } else {
+        az
+    }
+}
+
 pub fn state(ms: i64, lat: f64, lon: f64) -> SkyState {
-    let (sun_alt, sun_az) = sun::position(ms, lat, lon);
+    // B205: the precise, USNO-checked ephemeris (Meeus ch.25/47/48 with
+    // refraction, `world::ephem`), not the old city.js simplified ports.
+    let sun = ephem::sun_place(ms, lat, lon);
+    let (sun_alt, sun_az) = (sun.alt, view_az(sun.az, lat));
     // Vertical velocity over a 2-min window, deg/min.
-    let (up, _) = sun::position(ms + 60_000, lat, lon);
-    let (dn, _) = sun::position(ms - 60_000, lat, lon);
+    let up = ephem::sun_place(ms + 60_000, lat, lon).alt;
+    let dn = ephem::sun_place(ms - 60_000, lat, lon).alt;
     let sun_rate = (up - dn) / 2.0;
-    let (moon_alt, moon_az) = moon::position(ms, lat, lon);
-    let ph = moon::Phase::at(ms);
+    let moon = ephem::moon_place(ms, lat, lon);
+    let (moon_alt, moon_az) = (moon.alt, view_az(moon.az, lat));
+    let ml = ephem::moon_light(ms, lat, lon);
 
     let phase = classify(sun_alt, sun_rate >= 0.0);
 
@@ -174,18 +218,47 @@ pub fn state(ms: i64, lat: f64, lon: f64) -> SkyState {
         sun_az,
         moon_alt,
         moon_az,
-        moon_phase: ph.fraction,
-        moon_illum: ph.illumination,
+        moon_phase: ml.lunation,
+        moon_illum: ml.fraction,
+        moon_limb: ml.limb_zenith,
         sun_rate,
         phase,
         // A fair-weather default: the wallpaper replaces it with the real cover.
         cloud: 0.15,
+        // B104: no precipitation, and the air has been dry for a while.
+        rain: 0.0,
+        dry: 1.0,
+        fog: 0.0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B205 r2: the view faces the equator — south-facing in the north, the
+    /// same layout turned 180° in the south (north at the centre, west left).
+    #[test]
+    fn the_view_faces_the_equator() {
+        assert_eq!(view_az(250.0, 51.5), 250.0);
+        assert_eq!(view_az(0.0, -33.9), 180.0, "the noon sun in Sydney is at the band's centre");
+        assert_eq!(view_az(270.0, -33.9), 90.0, "west is on the left facing north");
+        assert_eq!(view_az(90.0, -33.9), 270.0);
+        // Sydney, 24 Nov 2026 01:40 UT: the sun due north at ~77° is now central.
+        let ms = days_from_civil_for_test(2026, 11, 24) * 86_400_000 + (100 * 60_000);
+        let st = state(ms, -33.8688, 151.2093);
+        assert!((st.sun_az - 180.0).abs() < 10.0, "view az {}", st.sun_az);
+    }
+
+    fn days_from_civil_for_test(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (m + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
 
     const SITE_LAT: f64 = 41.0;
     const SITE_LON: f64 = -75.0;

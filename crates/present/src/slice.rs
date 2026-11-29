@@ -59,14 +59,14 @@ pub fn slice_into_output(
     for bx in 0..px_w {
         let lx = (bx / head_scale_factor as usize) as i32;
         let gx = x_offset + lx;
-        let fx = (gx / scale as i32).clamp(0, fb_w as i32 - 1) as usize;
+        let fx = map::iso_consts::screen_to_fb(gx, scale).clamp(0, fb_w as i32 - 1) as usize;
         lut.push(fx as u32);
     }
 
     for by in 0..px_h {
         let ly = (by as i32) / head_scale_factor;
         let gy = y_offset + ly;
-        let fy = (gy / scale as i32).clamp(0, fb_h as i32 - 1) as usize;
+        let fy = map::iso_consts::screen_to_fb(gy, scale).clamp(0, fb_h as i32 - 1) as usize;
 
         let dst_row_start = by * px_w;
         let dst_row_end = dst_row_start + px_w;
@@ -116,10 +116,13 @@ pub fn head_crop(
     if fb_w <= 0 || fb_h <= 0 || head_size.0 == 0 || head_size.1 == 0 {
         return None;
     }
-    let x0 = (head_pos.0 - union_min.0) / scale;
-    let y0 = (head_pos.1 - union_min.1) / scale;
-    let w = (head_size.0 as i32 / scale).max(1);
-    let h = (head_size.1 as i32 / scale).max(1);
+    // D174: through the view zoom (10/9 framebuffer pixels per screen pixel in
+    // the product view); the Plasma plugin draws the crop at the head's size.
+    let s = scale as u32;
+    let x0 = map::iso_consts::screen_to_fb(head_pos.0 - union_min.0, s);
+    let y0 = map::iso_consts::screen_to_fb(head_pos.1 - union_min.1, s);
+    let w = (map::iso_consts::screen_to_fb(head_pos.0 - union_min.0 + head_size.0 as i32, s) - x0).max(1);
+    let h = (map::iso_consts::screen_to_fb(head_pos.1 - union_min.1 + head_size.1 as i32, s) - y0).max(1);
     if x0 < 0 || y0 < 0 || x0 + w > fb_w || y0 + h > fb_h {
         return None;
     }
@@ -244,6 +247,26 @@ mod tests {
         let _ = half;
     }
 
+    /// D174/B190: a city saved at the old view's size (162x162 on the owner's desk)
+    /// keeps the old view while it is the newest save; a newer 90 % world, or
+    /// none at the old size, takes the new view.
+    #[test]
+    fn test_keep_old_view() {
+        assert_eq!(map::world_for_viewport(7822, 1600).w, 180);
+        let dir = std::env::temp_dir().join(format!("b190-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("city.sav");
+        let (old, new) = ((162, 162), (180, 180));
+        assert!(!crate::keep_old_view(&base, old, new), "no saves: new view");
+        std::fs::write(crate::world_save_path(&base, 162, 162), b"x").unwrap();
+        assert!(crate::keep_old_view(&base, old, new), "only an old save: keep it");
+        assert!(!crate::keep_old_view(&base, old, old), "same size: nothing to keep");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(crate::world_save_path(&base, 180, 180), b"x").unwrap();
+        assert!(!crate::keep_old_view(&base, old, new), "a newer 90 % world wins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A pre-B34 save keyed by framebuffer size is found and migrated to the
     /// world-keyed name.
     #[test]
@@ -326,9 +349,9 @@ mod tests {
             // Verify founding tile projects within 10% of framebuffer center
             let (found_x, found_y) = s.founding;
             let sx = vp.origin.0 as f32
-                + (found_x as f32 + 0.5 - found_y as f32 - 0.5) * map::iso_consts::HALF_W as f32;
+                + (found_x as f32 + 0.5 - found_y as f32 - 0.5) * map::iso_consts::half_w() as f32;
             let sy = vp.origin.1 as f32
-                + (found_x as f32 + 0.5 + found_y as f32 + 0.5) * map::iso_consts::HALF_H as f32;
+                + (found_x as f32 + 0.5 + found_y as f32 + 0.5) * map::iso_consts::half_h() as f32;
             let dx = (sx - fb_w as f32 * 0.5).abs() / fb_w as f32;
             let dy = (sy - fb_h as f32 * 0.5).abs() / fb_h as f32;
             assert!(
@@ -402,6 +425,12 @@ pub fn slice_into_output_rect(
     // The head's own rectangle in framebuffer pixels.
     let x_offset = head_x - union_min_x;
     let y_offset = head_y - union_min_y;
+    if map::iso_consts::view_zoomed() {
+        return slice_rect_zoomed(
+            src_fb, fb_w, fb_h, scale, x_offset, y_offset, px_w, px_h, hsf, dst_px, rect,
+            map::iso_consts::view_zoom(),
+        );
+    }
     // Intersect the dirty rect with this head.
     let head_fb_w = (head_w as i32) / scale as i32;
     let head_fb_h = (head_h as i32) / scale as i32;
@@ -487,4 +516,98 @@ pub fn slice_into_output_rect(
     let bx1 = ((ix1 * scale as i32 - x_offset) * hsf).min(px_w as i32);
     let by1 = ((iy1 * scale as i32 - y_offset) * hsf).min(px_h as i32);
     render::Rect::new(bx0, by0, bx1, by1)
+}
+
+/// D174: [`slice_into_output_rect`] under the 90 % view: the head pixels whose
+/// nearest framebuffer pixel lies in `rect`, each read through the same rule
+/// as [`slice_into_output`] (so a damaged rectangle repaints exactly what a
+/// full slice would).
+#[allow(clippy::too_many_arguments)]
+fn slice_rect_zoomed(
+    src_fb: &[u32],
+    fb_w: usize,
+    fb_h: usize,
+    scale: u32,
+    x_offset: i32,
+    y_offset: i32,
+    px_w: usize,
+    px_h: usize,
+    hsf: i32,
+    dst_px: &mut [u32],
+    rect: render::Rect,
+    z: (i32, i32),
+) -> render::Rect {
+    let fb_to_screen = |f: i32, s: u32| map::iso_consts::fb_to_screen_z(f, s, z);
+    let screen_to_fb = |p: i32, s: u32| map::iso_consts::screen_to_fb_z(p, s, z);
+    let fx0 = rect.x0.max(0);
+    let fy0 = rect.y0.max(0);
+    let fx1 = rect.x1.min(fb_w as i32);
+    let fy1 = rect.y1.min(fb_h as i32);
+    if fx1 <= fx0 || fy1 <= fy0 {
+        return render::Rect::EMPTY;
+    }
+    // Logical head pixels covered, clipped to the head.
+    let (lw, lh) = (px_w as i32 / hsf, px_h as i32 / hsf);
+    let lx0 = (fb_to_screen(fx0, scale) - x_offset).max(0);
+    let lx1 = (fb_to_screen(fx1, scale) - x_offset).min(lw);
+    let ly0 = (fb_to_screen(fy0, scale) - y_offset).max(0);
+    let ly1 = (fb_to_screen(fy1, scale) - y_offset).min(lh);
+    if lx1 <= lx0 || ly1 <= ly0 {
+        return render::Rect::EMPTY;
+    }
+    let (bx0, bx1) = ((lx0 * hsf) as usize, (lx1 * hsf) as usize);
+    let (by0, by1) = ((ly0 * hsf) as usize, (ly1 * hsf) as usize);
+    let cols: Vec<usize> = (bx0..bx1)
+        .map(|bx| screen_to_fb(x_offset + bx as i32 / hsf, scale).clamp(0, fb_w as i32 - 1) as usize)
+        .collect();
+    for by in by0..by1 {
+        let fy = screen_to_fb(y_offset + by as i32 / hsf, scale).clamp(0, fb_h as i32 - 1) as usize;
+        let src = &src_fb[fy * fb_w..(fy + 1) * fb_w];
+        let dst = &mut dst_px[by * px_w + bx0..by * px_w + bx1];
+        for (d, &fx) in dst.iter_mut().zip(cols.iter()) {
+            *d = src[fx];
+        }
+    }
+    render::Rect::new(bx0 as i32, by0 as i32, bx1 as i32, by1 as i32)
+}
+
+#[cfg(test)]
+mod zoom_slice_tests {
+    use super::slice_rect_zoomed;
+    use map::iso_consts::screen_to_fb_z;
+
+    /// D174: a damaged rectangle under the 90 % view repaints exactly the head
+    /// pixels a full nearest-neighbour slice gives, and nothing else.
+    #[test]
+    fn zoomed_rect_matches_full_slice() {
+        let z = (9, 10);
+        let (sw, sh) = (300usize, 120usize); // the head, in screen pixels
+        let (fw, fh) = (screen_to_fb_z(sw as i32, 1, z) as usize, screen_to_fb_z(sh as i32, 1, z) as usize);
+        assert_eq!((fw, fh), (333, 133));
+        let src: Vec<u32> = (0..fw * fh).map(|i| 0xFF00_0000 | (i as u32).wrapping_mul(2_654_435_761) >> 8).collect();
+        let full: Vec<u32> = (0..sw * sh)
+            .map(|i| {
+                let (x, y) = ((i % sw) as i32, (i / sw) as i32);
+                src[screen_to_fb_z(y, 1, z) as usize * fw + screen_to_fb_z(x, 1, z) as usize]
+            })
+            .collect();
+        for r in [(0, 0, 10, 10), (17, 3, 91, 44), (300, 100, 333, 133), (5, 5, 6, 6), (0, 0, 333, 133)] {
+            let rect = render::Rect::new(r.0, r.1, r.2, r.3);
+            let mut dst = vec![0u32; sw * sh];
+            let got = slice_rect_zoomed(&src, fw, fh, 1, 0, 0, sw, sh, 1, &mut dst, rect, z);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (fx, fy) = (screen_to_fb_z(x as i32, 1, z), screen_to_fb_z(y as i32, 1, z));
+                    let inside = fx >= r.0 && fx < r.2 && fy >= r.1 && fy < r.3;
+                    let v = dst[y * sw + x];
+                    if inside {
+                        assert_eq!(v, full[y * sw + x], "rect {r:?} px {x},{y}");
+                        assert!(got.x0 <= x as i32 && (x as i32) < got.x1 && got.y0 <= y as i32 && (y as i32) < got.y1);
+                    } else {
+                        assert_eq!(v, 0, "rect {r:?} wrote outside at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
 }

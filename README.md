@@ -42,9 +42,13 @@ installs it for your user (nothing needs root):
   Fedora: `sudo dnf install cmake gcc-c++ qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel`;
   Arch: `sudo pacman -S --needed cmake gcc qt6-base qt6-declarative`). Without them it still installs, and you can run
   `sh ~/.local/share/citylive-2/install.sh --install-plasma` once they are there;
-- on **GNOME** and **X11** it uses the GNOME shell extension and the X11 presenter that ship in the tarball. These
-  are simpler than the Plasma one and do not show every feature. Other Wayland compositors with layer-shell support
-  (sway, Hyprland and so on) use the main program directly.
+- on **GNOME** and **X11** (XFCE, Cinnamon, MATE) it uses the GNOME shell extension and the X11 presenter that ship
+  in the tarball. They show the frames of the same main program as every other desktop (sky, weather, day and
+  night, water, everything). On XFCE and MATE the desktop icons stay on top of the city: the desktop's backdrop is
+  set to a plain colour while Citylive runs and put back when it stops. Other Wayland compositors with layer-shell
+  support (sway, Hyprland and so on) use the main program directly.
+- installed from a **system package** (.deb, .rpm, AUR) on KDE Plasma, it shows the city at once and offers the
+  Plasma wallpaper with a notification (or run `citylive-2 --install-plasma`).
 
 Options: `--yes` (no questions), `--no-plasma`, `--version X.Y.Z`, `--presenter plasma|wayland|gnome|x11`,
 `--no-service`. Run `sh install.sh --help` for the list.
@@ -90,8 +94,13 @@ public services for data, and each request carries only what the service needs t
 | api.github.com, github.com | looking for and downloading updates | your IP address |
 | api.airplanes.live, api.open-notify.org, services.swpc.noaa.gov | aircraft overhead, the ISS, the aurora (each can be switched off) | your approximate latitude and longitude (flights only) |
 | site.api.espn.com | Bills game scores (can be switched off) | nothing about you |
+| www.eia.gov, energy.ec.europa.eu | the fuel price on the gas station signs (US, EU) | nothing but which public file is opened |
+| www.gov.uk, assets.publishing.service.gov.uk | the fuel price on the gas station signs (UK) | nothing but which public statistics file is opened |
+| www2.nrcan.gc.ca | the fuel price on the gas station signs (Canada) | the year and grade in the query string; nothing personal |
 
-The detected place is cached on your computer (latitude, longitude, name; never your IP address).
+The detected place is cached on your computer (latitude, longitude, name; never your IP address), and beside it the
+fuel price the signs show (the figure, its date and where it came from). The signs use that cache first, the bundled
+figures that ship with the program when there is no network, and fetch fresh figures once a week.
 
 ## Build from source
 

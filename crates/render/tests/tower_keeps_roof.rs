@@ -4,7 +4,7 @@
 //! and the far land with every pixel of its roof; only bare ground behind the
 //! horizon is masked away.
 
-use map::{generate, world_for_viewport};
+use map::{Biome, WorldRecipe, try_generate_recipe, world_for_viewport};
 use render::framebuffer::{Framebuffer, TAG_BUILT, TAG_PROP};
 use render::palette;
 use render::{CityObj, ObjKind, Scene, SceneConfig, SceneMode};
@@ -15,7 +15,12 @@ const SKY: f32 = 0.30;
 
 fn scene(seed: u64) -> Scene {
     let vp = world_for_viewport(W as i32, (H as f32 * (1.0 - SKY)) as i32);
-    let map = generate(seed, vp.w, vp.h);
+    // B302 r2: pinned to the pre-B302 ground (the legacy recipe does not mix
+    // the land into the terrain seed). The land mix moved this seed's world
+    // (seed 5 rolls a savanna; its new ground put the test tile in a lake),
+    // so this keeps the test on the ground it was written for.
+    let recipe = WorldRecipe::legacy(Biome::pick(seed));
+    let map = try_generate_recipe(seed, vp.w, vp.h, &recipe, true).expect("world size");
     let cfg = SceneConfig {
         width: W,
         height: H,
@@ -78,6 +83,8 @@ fn check(overcast: bool) {
         t: 0.0,
         kit: 0,
         wear: Default::default(),
+        driveway: 0,
+        arch: 0,
     }]);
     let mut fb = Framebuffer::new(W, H);
     s.composite(&mut fb);

@@ -184,3 +184,53 @@ pub fn far_lights(seed: u64, n: usize, u: f32) -> Vec<(f32, f32, f32)> {
     }
     v
 }
+
+// ---------------------------------------------------------------------------
+// B246: the nuclear ending's shockwave, shared by the sim (which lots it has
+// reached) and the renderer (where the ring is drawn).
+// ---------------------------------------------------------------------------
+
+/// Seconds into the spectacle when the shockwave leaves ground zero.
+pub const NUKE_RING_T0: f32 = 1.5;
+/// Seconds into the spectacle when it has reached its full reach.
+pub const NUKE_RING_T1: f32 = 80.0;
+
+/// The radius of the shockwave, in tiles, `secs` into the spectacle: fast at
+/// first, slowing as it spreads (an ease-out), `rmax` at the end.
+pub fn nuke_ring(secs: f32, rmax: f32) -> f32 {
+    let x = ramp(secs, NUKE_RING_T0, NUKE_RING_T1);
+    rmax * (1.0 - (1.0 - x) * (1.0 - x))
+}
+
+/// When the shockwave reaches distance `d` (seconds into the spectacle), or
+/// `None` when it never does.
+pub fn nuke_ring_secs(d: f32, rmax: f32) -> Option<f32> {
+    if rmax <= 0.0 || d > rmax {
+        return None;
+    }
+    let f = (d / rmax).clamp(0.0, 1.0);
+    let x = 1.0 - (1.0 - f).sqrt();
+    Some(NUKE_RING_T0 + x * (NUKE_RING_T1 - NUKE_RING_T0))
+}
+
+#[cfg(test)]
+mod nuke_tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_grows_and_its_inverse_agrees() {
+        let rmax = 40.0;
+        let mut last = -1.0;
+        for k in 0..100 {
+            let s = k as f32;
+            let r = nuke_ring(s, rmax);
+            assert!(r >= last && r <= rmax);
+            last = r;
+        }
+        for d in [0.0f32, 3.0, 10.0, 25.0, 39.9] {
+            let s = nuke_ring_secs(d, rmax).unwrap();
+            assert!((nuke_ring(s, rmax) - d).abs() < 0.05, "{d}");
+        }
+        assert!(nuke_ring_secs(41.0, rmax).is_none());
+    }
+}

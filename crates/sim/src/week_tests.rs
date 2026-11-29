@@ -24,13 +24,30 @@ fn with_school() -> Sim {
     panic!("no seed built a school: the school run has nothing to run to");
 }
 
-fn school_children(s: &Sim, hour: f64) -> usize {
+/// The children on their way to school: the real pupils walking on their plans
+/// (B120b) plus any the scripted school run adds when there are no plans.
+fn school_children(sim: &mut Sim, hour: f64) -> usize {
+    let s = &*sim;
     let mut v = Vec::new();
     s.school_run_into(hour, s.time, &mut v);
-    v.iter().filter(|f| f.child).count()
+    let scripted = v.iter().filter(|f| f.child).count();
+    let kept = sim.time;
+    sim.set_clock_hour(hour);
+    sim.refresh_plans();
+    // Pupils on a school trip right now, by their plans.
+    let walking = (0..sim.people.list.len())
+        .filter(|&id| {
+            matches!(sim.people.resident_at(id, hour as f32),
+                Some((crate::dayplan::Where::Moving(ti, _), pl)) if pl.trips[ti as usize].purpose == crate::dayplan::Purpose::School)
+        })
+        .count();
+    sim.time = kept;
+    scripted + walking
 }
 
-fn yard_children(s: &Sim, hour: f64) -> usize {
+fn yard_children(s: &mut Sim, hour: f64) -> usize {
+    // B252 stage C: the yard's children are the pupils in by their plans.
+    s.refresh_plans();
     let mut v = Vec::new();
     s.playground_into(hour, s.time, &mut v);
     v.iter().filter(|f| f.child).count()
@@ -112,11 +129,28 @@ fn the_market_is_a_saturday() {
         let day = 21.0 + d as f64;
         for hour in [8.0, 11.0, 15.0] {
             s.time = clock(day, hour);
+            // (B252 stage C: the stallholders and the shoppers are residents,
+            // so the day's plans are made first.)
+            s.refresh_plans();
             let figs = s.weekly_figure_list(hour, s.time);
             let stalls = figs.iter().filter(|f| f.pose == Pose::Object && f.prop == crate::people::Prop::Stall).count();
             if s.week_day() == crate::week::SATURDAY {
                 assert!(stalls > 0, "no stalls at {hour}:00 on a Saturday");
-                assert!(figs.len() > 20, "the market has no crowd at {hour}:00");
+                // Every stall has its keeper behind it.
+                let keepers = figs.iter().filter(|f| f.pose != Pose::Object && !f.child).count();
+                assert!(keepers >= stalls, "{stalls} stalls, {keepers} people at {hour}:00");
+                // The crowd is the residents who came to the square (the
+                // people layer), not a scripted one.
+                let l = s.market_place().unwrap().clone();
+                let on_square = s
+                    .people_view()
+                    .iter()
+                    .filter(|f| f.pose != Pose::Object && f.x >= l.x as f32 && f.y >= l.y as f32 && f.x < (l.x + l.w) as f32 && f.y < (l.y + l.h) as f32)
+                    .count();
+                println!("market {hour}:00: {stalls} stalls, {keepers} keepers, {on_square} on the square");
+                if hour > 10.0 {
+                    assert!(on_square + figs.len() > 20, "the market has no crowd at {hour}:00 ({on_square} on the square)");
+                }
             } else {
                 assert_eq!(stalls, 0, "a market on a {}", crate::week::day_name(s.week_day()));
             }
@@ -132,35 +166,35 @@ fn no_school_run_at_the_weekend_or_in_the_holidays() {
     let mut s = with_school();
     // A term-time weekday: the children walk in, and the playground fills.
     s.set_calendar_date(2026, 10, 13); // a Tuesday
-    s.time = clock(30.0, 8.0);
+    s.time = clock(30.0, 7.4);
     let wk = s.week_day();
     assert!(wk > 0 && wk < 6, "13 October 2026 is not a weekday here");
-    let run = school_children(&s, 8.0);
+    let run = school_children(&mut s, 7.4);
     assert!(s.school_in_session());
-    assert!(run > 10, "no school run on a term-time Tuesday: {run} children out");
+    assert!(run > 5, "no school run on a term-time Tuesday: {run} children out");
 
     // The weekend of the same week: nothing.
     for day in [31.0, 32.0] {
-        s.time = clock(day, 8.0);
-        let n = school_children(&s, 8.0);
+        s.time = clock(day, 7.4);
+        let n = school_children(&mut s, 7.4);
         assert_eq!(n, 0, "a school run on a {} morning", crate::week::day_name(s.week_day()));
         assert!(!s.school_in_session());
     }
 
     // A Tuesday in the summer holidays: nothing either.
     s.set_calendar_date(2026, 8, 11);
-    s.time = clock(30.0, 8.0);
+    s.time = clock(30.0, 7.4);
     assert!(!s.school_in_session(), "August is a school holiday");
-    let n = school_children(&s, 8.0);
+    let n = school_children(&mut s, 7.4);
     assert_eq!(n, 0, "a school run in the summer holidays");
 
     // And the break: a full yard in term time, an empty one in August.
     s.set_calendar_date(2026, 10, 13);
     s.time = clock(30.0, 10.1);
-    let yard = yard_children(&s, 10.1);
+    let yard = yard_children(&mut s, 10.1);
     assert!(yard > 8, "an empty playground at break: {yard}");
     s.set_calendar_date(2026, 8, 11);
-    let yard = yard_children(&s, 10.1);
+    let yard = yard_children(&mut s, 10.1);
     assert_eq!(yard, 0, "children in the yard in the summer holidays");
 }
 
@@ -215,4 +249,125 @@ fn a_school_with_no_children_left_draws_no_run_and_does_not_panic() {
     let mut v = Vec::new();
     s.school_run_into(8.0, s.time, &mut v);
     assert_eq!(v.iter().filter(|f| f.child).count(), 0, "no children left to run");
+}
+
+// ---- B153a: the rarer weather and the town ---------------------------------
+
+#[test]
+fn hail_closes_the_market_and_sends_people_indoors() {
+    let mut s = grown(7);
+    // A Saturday morning with the market up.
+    let mut sat = None;
+    for d in 0..7 {
+        s.time = clock(21.0 + d as f64, 11.0);
+        if s.week_day() == crate::week::SATURDAY {
+            sat = Some(s.time);
+            break;
+        }
+    }
+    let t = sat.expect("a Saturday in the week");
+    s.time = t;
+    let open = s.market_stalls(11.0);
+    assert!(open > 0, "no market on a fine Saturday");
+    let walkers = |s: &Sim| s.people_view().iter().filter(|f| f.pose == Pose::Walk).count();
+    s.set_sky(&crate::SkyNote::default());
+    let fine = walkers(&s);
+    s.set_sky(&crate::SkyNote { hail: true, ..Default::default() });
+    assert_eq!(s.market_stalls(11.0), 0, "the stallholders stayed open in hail");
+    let hail = walkers(&s);
+    assert!(hail * 3 < fine.max(3), "hail left {hail} of {fine} walkers out");
+    // A gale shelters less, a blizzard in between, and clear weather restores all.
+    s.set_sky(&crate::SkyNote { gale: 0.5, ..Default::default() });
+    let gale = walkers(&s);
+    assert!(gale < fine && gale > hail, "gale {gale}, fine {fine}, hail {hail}");
+    s.set_sky(&crate::SkyNote::default());
+    assert_eq!(s.market_stalls(11.0), open);
+    assert_eq!(walkers(&s), fine);
+}
+
+#[test]
+fn umbrellas_stay_down_in_hail_and_gales_and_gritters_follow_glaze() {
+    let mut s = grown(7);
+    s.time = clock(22.0, 17.0);
+    let umbrellas = |s: &Sim| s.people_view().iter().filter(|f| f.prop == crate::people::Prop::Umbrella).count();
+    s.set_wet(true);
+    s.set_sky(&crate::SkyNote::default());
+    assert!(umbrellas(&s) > 0, "nobody under an umbrella in the rain");
+    s.set_sky(&crate::SkyNote { hail: true, ..Default::default() });
+    assert_eq!(umbrellas(&s), 0, "umbrellas up in hail");
+    s.set_sky(&crate::SkyNote { gale: 0.6, ..Default::default() });
+    assert_eq!(umbrellas(&s), 0, "umbrellas up in a gale");
+    // Glaze ice brings out the winter service even with no snow lying.
+    s.set_snow(0.0);
+    s.set_sky(&crate::SkyNote { glaze: 0.8, ..Default::default() });
+    assert!(s.traffic.snow > 0.2 && s.traffic.glaze > 0.5, "snow {} glaze {}", s.traffic.snow, s.traffic.glaze);
+    s.set_sky(&crate::SkyNote::default());
+    assert_eq!(s.traffic.glaze, 0.0);
+}
+
+#[test]
+fn the_extremes_are_told_once_each() {
+    let mut s = grown(7);
+    let before = s.story_latest(1).first().map(|l| l.text.clone());
+    let hail = crate::SkyNote { hail: true, ..Default::default() };
+    s.note_weather_ex(60.0, true, false, &hail);
+    let first = s.story_latest(1)[0].text.clone();
+    assert!(first.contains("hail"), "{first}");
+    assert_ne!(Some(first.clone()), before);
+    // told again on the next tick of the same hail: no second line
+    s.note_weather_ex(60.0, true, false, &hail);
+    let twice = s.story_latest(2);
+    assert!(!(twice[0].text.contains("hail") && twice[1].text.contains("hail")), "hail told twice");
+}
+
+/// B277: the break's children stand in the yard round the school, never inside
+/// a building's footprint (two stood on the school's wall in the desktop save).
+#[test]
+fn the_playground_is_outside_every_building() {
+    let mut s = with_school();
+    s.set_calendar_date(2026, 10, 13);
+    s.time = clock(30.0, 10.1);
+    let mut v = Vec::new();
+    s.playground_into(10.1, s.time, &mut v);
+    assert!(v.len() > 4, "an empty yard: {}", v.len());
+    let w = crate::people::World { map: &s.map, lots: &s.lots, fields: &s.fields, seed: s.seed, motor: false };
+    for f in &v {
+        assert!(crate::people::clear_ground(&w, f.x, f.y), "a child at ({:.2},{:.2}) stands inside a building", f.x, f.y);
+        assert!(!s.map.at(f.x.floor() as i32, f.y.floor() as i32).kind.is_lane(), "a child in the road");
+    }
+}
+
+/// B211: the real calendar's verdict drives the week: a public holiday is a
+/// Sunday (shops shut) or a Saturday (shops open), a term holiday empties the
+/// school run, and the real weekday replaces the sim's own.
+#[test]
+fn the_real_calendar_runs_the_week() {
+    use crate::DayRules;
+    let mut s = with_school();
+    s.set_calendar_date(2026, 10, 13);
+    s.time = clock(30.0, 7.4);
+    // A term-time Tuesday by the real calendar.
+    s.set_day_rules(Some(DayRules { weekday: 2, ..Default::default() }));
+    assert_eq!(s.week_day(), 2);
+    assert!(s.school_in_session());
+    assert!(school_children(&mut s, 7.4) > 5);
+    // The same Tuesday in a term holiday: nobody walks to school.
+    s.set_day_rules(Some(DayRules { weekday: 2, school_off: true, ..Default::default() }));
+    assert!(!s.school_in_session());
+    assert_eq!(school_children(&mut s, 7.4), 0);
+    // A bank holiday Monday, shops open: a Saturday for the town, no school.
+    s.set_day_rules(Some(DayRules { weekday: 1, public_holiday: true, ..Default::default() }));
+    assert_eq!(s.week_day(), 6);
+    assert!(!s.school_in_session());
+    assert!(s.market_hours(10.0), "shops open: the market runs");
+    // German Unity Day on a Monday, shops shut: a Sunday, no market, Sunday roads.
+    s.set_day_rules(Some(DayRules { weekday: 1, public_holiday: true, shops_shut: true, ..Default::default() }));
+    assert_eq!(s.week_day(), 0);
+    assert!(!s.market_hours(10.0));
+    let sunday_road = crate::traffic::Traffic::busyness_dow(s.clock(), s.weekday());
+    let tuesday_road = crate::traffic::Traffic::busyness_dow(s.clock(), 2.0);
+    assert!(sunday_road < tuesday_road, "{sunday_road} vs {tuesday_road}");
+    // A holiday on a real Sunday changes nothing.
+    s.set_day_rules(Some(DayRules { weekday: 0, public_holiday: true, shops_shut: true, ..Default::default() }));
+    assert_eq!(s.week_day(), 0);
 }

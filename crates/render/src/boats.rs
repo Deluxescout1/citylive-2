@@ -9,7 +9,13 @@
 //!
 //! Local axes: `l` runs stern (0) to bow (nl-1), `w` across (+ is starboard,
 //! the right-hand side looking forward), `z` up from the waterline.
-//! Heading 0 is +x on the tile grid, 1 is +y, 2 is -x, 3 is -y.
+//! B215 r2: eight headings, 45 degrees apart: heading 0 is +x on the tile
+//! grid, 1 is +x+y, 2 is +y, 3 is -x+y, 4 is -x, 5 -x-y, 6 -y, 7 +x-y, so a
+//! boat turns through a corner and a sailboat on a tack (45 degrees off a tile
+//! axis) points where it goes. The two sailing kinds also carry a *bare* rig
+//! (mast and stays, no sails): their sails are drawn per frame from the sim's
+//! trim ([`Pose::code`]), so they swing across in a tack and set to the real
+//! wind.
 
 use std::sync::OnceLock;
 
@@ -36,13 +42,19 @@ pub enum BoatKind {
     CarFerry,
     Coaster,
     Container,
+    /// B215 r2: the pilot boat (orange and black, PILOT on the wheelhouse).
+    Pilot,
+    /// B215 r2: a grab dredger: a pontoon hull, a crane and its bucket.
+    Dredger,
 }
 
-pub const KINDS: usize = 17;
+pub const KINDS: usize = 19;
+/// B215 r2: headings per sprite set (45 degrees apart).
+pub const HEADINGS: usize = 8;
 pub const VARIANTS: usize = 8;
 
 /// The small-craft index list the sim uses in `Mover::set` (low five bits).
-pub const SMALL: [BoatKind; 13] = [
+pub const SMALL: [BoatKind; 15] = [
     BoatKind::Launch,
     BoatKind::Rowboat,
     BoatKind::Dinghy,
@@ -56,6 +68,8 @@ pub const SMALL: [BoatKind; 13] = [
     BoatKind::Pontoon,
     BoatKind::Tug,
     BoatKind::Barge,
+    BoatKind::Pilot,
+    BoatKind::Dredger,
 ];
 
 impl BoatKind {
@@ -77,6 +91,8 @@ impl BoatKind {
         BoatKind::CarFerry,
         BoatKind::Coaster,
         BoatKind::Container,
+        BoatKind::Pilot,
+        BoatKind::Dredger,
     ];
 
     pub fn index(self) -> usize {
@@ -102,6 +118,8 @@ impl BoatKind {
             BoatKind::CarFerry => "car ferry",
             BoatKind::Coaster => "coaster",
             BoatKind::Container => "container ship",
+            BoatKind::Pilot => "pilot boat",
+            BoatKind::Dredger => "dredger",
         }
     }
 
@@ -131,6 +149,14 @@ impl BoatKind {
         (kind, v)
     }
 
+    /// B215 r2: does this kind carry the four diagonal headings? The big hulls
+    /// (ferries, ships, the barge, the dredger) keep the four tile headings:
+    /// they turn slowly and their sprites are the kit's bulk (the kit stays
+    /// inside its 5 MB).
+    pub fn diagonals(self) -> bool {
+        !matches!(self, BoatKind::Barge | BoatKind::Ferry | BoatKind::CarFerry | BoatKind::Coaster | BoatKind::Container | BoatKind::Dredger)
+    }
+
     /// Nominal length in pixels along the heading.
     pub fn len(self) -> f32 {
         self.dims().0 as f32
@@ -156,6 +182,8 @@ impl BoatKind {
             BoatKind::CarFerry => (36, 7, 18),
             BoatKind::Coaster => (44, 6, 22),
             BoatKind::Container => (54, 8, 28),
+            BoatKind::Pilot => (16, 4, 14),
+            BoatKind::Dredger => (30, 6, 26),
         }
     }
 
@@ -200,7 +228,11 @@ impl BoatKind {
         // And whatever the sprites themselves (hull, rig, lamps, contact ring)
         // reach, plus a pixel to bob in and the night glow.
         let (ka, kb, kc) = kit(self).ext;
-        (a.max(ka + 3), b.max(kb + 3), c.max(kc + 3))
+        // B215 r2: plus the lamp halos (radius 4), the signal lights stacked
+        // over the mast head, and a sailing boat's boom and sails swung out
+        // (drawn per frame, outside the bare rig's sprite).
+        let swing = if rig_geom(self).is_some() { (self.len() * 0.9) as i32 } else { 0 };
+        (a.max(ka + 6 + swing), b.max(kb + 16), c.max(kc + 6 + swing / 2))
     }
 }
 
@@ -638,6 +670,20 @@ fn look(kind: BoatKind, variant: usize) -> Look {
             deck = rgb(0x6a, 0x6e, 0x72);
             cabin = white();
         }
+        BoatKind::Pilot => {
+            // Pilot boats wear high-visibility orange over a dark hull.
+            hull = pick(&[rgb(0x2c, 0x30, 0x38), rgb(0x22, 0x26, 0x2c), rgb(0x30, 0x40, 0x62)], v);
+            cabin = pick(&[rgb(0xf0, 0x7a, 0x22), rgb(0xe8, 0x6a, 0x1c)], v);
+            trim = rgb(0xf0, 0x7a, 0x22);
+            boot = rgb(0x1c, 0x20, 0x24);
+            deck = rgb(0x6a, 0x6e, 0x72);
+        }
+        BoatKind::Dredger => {
+            hull = pick(&[rgb(0x6a, 0x3a, 0x2c), rgb(0x4a, 0x50, 0x58), rgb(0xc8, 0x8a, 0x2a), rgb(0x30, 0x40, 0x62)], v);
+            boot = rgb(0x1c, 0x20, 0x24);
+            deck = rgb(0x6a, 0x5a, 0x48);
+            cabin = pick(&[white(), rgb(0xe6, 0xdc, 0xc0)], v);
+        }
     }
     Look { hull, trim, deck, cabin, roof, sail, boot, wear, seed }
 }
@@ -655,8 +701,38 @@ fn green_lamp() -> Color {
     rgb(0x40, 0xe0, 0x60)
 }
 
+/// B215 r2: where a sailing kind's rig stands, in the model's own voxels
+/// (`l` from the stern of the grid, `z` up): mast, mast head, boom height, the
+/// stem and the stern, and the mast's lean. The per-frame sails use it.
+#[derive(Clone, Copy, Debug)]
+pub struct RigGeom {
+    pub mast_l: f32,
+    pub top: f32,
+    pub foot: f32,
+    pub bow_l: f32,
+    pub stern_l: f32,
+    pub lean: f32,
+    /// Half the grid's length (the model's centre, where the anchor is).
+    pub half: f32,
+}
+
+pub fn rig_geom(kind: BoatKind) -> Option<RigGeom> {
+    let (len, _, _) = kind.dims();
+    let o = 2.0;
+    let half = (len as f32 + 2.0 * o) * 0.5;
+    match kind {
+        BoatKind::Sailboat => Some(RigGeom { mast_l: o + 7.0, top: 17.0, foot: 3.0, bow_l: o + len as f32 - 1.0, stern_l: o + 0.5, lean: 0.09, half }),
+        BoatKind::Sloop => Some(RigGeom { mast_l: o + 11.0, top: 27.0, foot: 4.5, bow_l: o + len as f32 - 1.5, stern_l: o + 0.5, lean: 0.08, half }),
+        _ => None,
+    }
+}
+
 /// Build one kind's voxel model in a variant.
 fn model(kind: BoatKind, variant: usize) -> Vox {
+    model_with(kind, variant, false)
+}
+
+fn model_with(kind: BoatKind, variant: usize, bare: bool) -> Vox {
     let lk = look(kind, variant);
     let (len, hw, hz) = kind.dims();
     let o = 2;
@@ -753,7 +829,7 @@ fn model(kind: BoatKind, variant: usize) -> Vox {
                 }
             }
             v.cabin(o + 6, o + 10, -1, 1, 3, 5, lk.cabin, shade(lk.cabin, 0.96), glass());
-            rig(&mut v, o as f32 + 7.0, 17.0, 3.0, (o + len) as f32 - 1.0, o as f32 + 0.5, lk.sail, 0.09, var, false);
+            rig_with(&mut v, o as f32 + 7.0, 17.0, 3.0, (o + len) as f32 - 1.0, o as f32 + 0.5, lk.sail, 0.09, var, false, bare);
         }
         BoatKind::Sloop => {
             h.beam = 7.0;
@@ -777,7 +853,7 @@ fn model(kind: BoatKind, variant: usize) -> Vox {
                     }
                 }
             }
-            rig(&mut v, o as f32 + 11.0, 27.0, 4.5, (o + len) as f32 - 1.5, o as f32 + 0.5, lk.sail, 0.08, var, true);
+            rig_with(&mut v, o as f32 + 11.0, 27.0, 4.5, (o + len) as f32 - 1.5, o as f32 + 0.5, lk.sail, 0.08, var, true, bare);
         }
         BoatKind::MotorYacht => {
             h.beam = 8.0;
@@ -1026,6 +1102,54 @@ fn model(kind: BoatKind, variant: usize) -> Vox {
             v.cube(o + 1, o + 3, -1, 1, 4, 6, dark);
             v.put(o + 1, 0, 6, rgb(0xc8, 0xc0, 0xa0), M_PLAIN);
         }
+        BoatKind::Pilot => {
+            h.beam = 6.4;
+            h.depth = 4;
+            h.sheer = 1.6;
+            h.stern = 0.82;
+            h.bow_pt = 0.55;
+            h.bow_pow = 1.25;
+            h.fill(&mut v);
+            // A forward wheelhouse in orange with PILOT on its sides (a white
+            // band reads as the lettering at this size), a short mast.
+            v.cabin(o + 6, o + 12, -2, 2, 4, 8, lk.cabin, shade(lk.cabin, 0.92), glass());
+            for l in o + 7..o + 11 {
+                v.put(l, -2, 7, white(), M_PLAIN);
+                v.put(l, 1, 7, white(), M_PLAIN);
+            }
+            v.line((o as f32 + 9.0, 0.0, 8.0), (o as f32 + 9.0, 0.0, 12.5), rgb(0xd8, 0xd4, 0xc8));
+            v.put(o + 9, 0, 13, white(), M_LAMP);
+            v.put(o + 9, 0, 11, rgb(0xd8, 0x32, 0x2a), M_PLAIN);
+            v.put(o + 12, -2, 4, red_lamp(), M_PORT);
+            v.put(o + 12, 1, 4, green_lamp(), M_STBD);
+        }
+        BoatKind::Dredger => {
+            h.beam = 10.0;
+            h.depth = 3;
+            h.sheer = 0.6;
+            h.stern = 0.92;
+            h.bow_pt = 0.9;
+            h.bow_pow = 1.8;
+            h.flare = 0.0;
+            h.fill(&mut v);
+            // A hopper of grey spoil amidships, the crane house aft, its jib
+            // reaching over the bow with the grab hanging under it.
+            let spoil = rgb(0x6a, 0x62, 0x54);
+            v.cube(o + 9, o + 21, -3, 3, 3, 5, shade(lk.hull, 0.8));
+            v.cube(o + 10, o + 20, -2, 2, 4, 5, spoil);
+            v.cabin(o + 2, o + 8, -3, 3, 3, 9, lk.cabin, shade(lk.roof, 0.9), glass());
+            v.cube(o + 4, o + 7, -1, 1, 9, 12, rgb(0xd8, 0xa0, 0x30));
+            let yel = rgb(0xe8, 0xb0, 0x30);
+            v.line((o as f32 + 6.0, 0.0, 11.0), (o as f32 + len as f32 - 1.0, 0.0, 23.0), yel);
+            v.line((o as f32 + 6.0, 0.5, 11.0), (o as f32 + len as f32 - 1.0, 0.5, 23.0), shade(yel, 0.8));
+            v.line((o as f32 + 4.0, 0.0, 12.0), (o as f32 + len as f32 - 1.0, 0.0, 23.0), rgb(0x9a, 0x9a, 0x9a));
+            v.line((o as f32 + len as f32 - 1.0, 0.0, 23.0), (o as f32 + len as f32 - 1.0, 0.0, 9.0), rgb(0x3a, 0x3a, 0x3a));
+            v.cube(o + len - 3, o + len, -1, 2, 5, 8, rgb(0x3a, 0x3c, 0x40));
+            v.put(o + len - 2, 0, 4, rgb(0x5a, 0x50, 0x40), M_PLAIN);
+            v.put(o + 5, 0, 12, white(), M_LAMP);
+            v.put(o + len - 4, -3, 3, red_lamp(), M_PORT);
+            v.put(o + len - 4, 2, 3, green_lamp(), M_STBD);
+        }
         BoatKind::Barge => {
             h.beam = 9.0;
             h.depth = 3;
@@ -1226,15 +1350,34 @@ fn model(kind: BoatKind, variant: usize) -> Vox {
 /// Mast, boom, main and head sails, stays, with a lean to leeward. `big` adds
 /// a larger jib.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn rig(v: &mut Vox, mast_l: f32, top: f32, foot: f32, bow_l: f32, stern_l: f32, sail: Color, lean: f32, var: usize, big: bool) {
+    rig_with(v, mast_l, top, foot, bow_l, stern_l, sail, lean, var, big, false)
+}
+
+/// The rig; `bare` leaves out the sails and the boom (drawn per frame, B215 r2).
+#[allow(clippy::too_many_arguments)]
+fn rig_with(v: &mut Vox, mast_l: f32, top: f32, foot: f32, bow_l: f32, stern_l: f32, sail: Color, lean: f32, var: usize, big: bool, bare: bool) {
     let mast_c = rgb(0xd8, 0xd4, 0xc8);
     let rigc = rgb(0xa8, 0xaa, 0xac);
     let lw = |z: f32| lean * (z - foot);
     v.line((mast_l, 0.0, foot - 1.0), (mast_l, lw(top), top), mast_c);
     let boom_end = stern_l + 1.0;
-    v.line((mast_l - 0.5, 0.0, foot + 0.5), (boom_end, 0.3, foot + 0.8), mast_c);
+    if !bare {
+        v.line((mast_l - 0.5, 0.0, foot + 0.5), (boom_end, 0.3, foot + 0.8), mast_c);
+    }
     v.line((mast_l, lw(top), top), (bow_l, 0.0, foot), rigc);
     v.line((mast_l, lw(top), top), (stern_l, 0.0, foot), rigc);
+    if bare {
+        // Lamps and the burgee stay with the hull; the sails are drawn later.
+        let pc = pick(&[rgb(0xc8, 0x3c, 0x30), rgb(0x2e, 0x5a, 0x8a), rgb(0xe8, 0xb8, 0x30), rgb(0x30, 0x34, 0x3c)], var);
+        v.put((mast_l - 1.0).round() as i32, lw(top).round() as i32, top as i32, pc, M_PLAIN);
+        v.put(mast_l.round() as i32, lw(top).round() as i32, (top as i32) + 1, white(), M_LAMP);
+        v.put((mast_l + 1.0) as i32, -2, foot as i32, red_lamp(), M_PORT);
+        v.put((mast_l + 1.0) as i32, 1, foot as i32, green_lamp(), M_STBD);
+        let _ = (sail, big);
+        return;
+    }
     let zt = top - 1.0;
     let sw = |z: f32| (lw(z) + 0.3).round() as i32;
     let mut z = foot + 1.0;
@@ -1285,22 +1428,20 @@ struct Raster {
     contact: Vec<(i16, i16)>,
 }
 
+/// Heading index (0..8, 45 degrees apart from +x towards +y) to its cos/sin.
+fn rot(dir: usize) -> (f32, f32) {
+    const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    [(1.0, 0.0), (K, K), (0.0, 1.0), (-K, K), (-1.0, 0.0), (-K, -K), (0.0, -1.0), (K, -K)][dir % HEADINGS]
+}
+
 fn to_local(dir: usize, x: f32, y: f32) -> (f32, f32) {
-    match dir {
-        0 => (x, y),
-        1 => (y, -x),
-        2 => (-x, -y),
-        _ => (-y, x),
-    }
+    let (c, s) = rot(dir);
+    (x * c + y * s, -x * s + y * c)
 }
 
 fn to_world(dir: usize, l: f32, w: f32) -> (f32, f32) {
-    match dir {
-        0 => (l, w),
-        1 => (-w, l),
-        2 => (-l, -w),
-        _ => (w, -l),
-    }
+    let (c, s) = rot(dir);
+    (l * c - w * s, l * s + w * c)
 }
 
 fn raycast(v: &Vox, dir: usize) -> Raster {
@@ -1458,10 +1599,88 @@ fn raycast(v: &Vox, dir: usize) -> Raster {
 
 // ----------------------------------------------------------------- the kit
 
-/// One variant's pictures: day and night, four headings.
+/// One variant's pictures: eight headings by day, and each pixel's material,
+/// from which the night picture is coloured as it is drawn (B215 r2: a stored
+/// night copy doubled the kit when the headings went from four to eight).
 pub struct VariantSprites {
-    pub day: [Sprite; 4],
-    pub night: [Sprite; 4],
+    pub day: [Sprite; HEADINGS],
+    pub mat: [Vec<u8>; HEADINGS],
+}
+
+impl VariantSprites {
+    /// The night picture of one heading (sheets and tests; `draw` colours it
+    /// pixel by pixel).
+    pub fn night(&self, d: usize) -> Sprite {
+        let mut s = self.day[d].clone();
+        for (i, c) in s.px.iter_mut().enumerate() {
+            if *c != 0 {
+                *c = night_px(*c, self.mat[d][i]);
+            }
+        }
+        s
+    }
+}
+
+/// A day pixel's colour at night, by its material (as `night_of` did).
+fn night_px(c: Color, m: u8) -> Color {
+    match m {
+        M_GLASS => rgb(0xff, 0xd8, 0x84),
+        M_LAMP => rgb(0xff, 0xfb, 0xe0),
+        M_PORT => rgb(0xff, 0x44, 0x34),
+        M_STBD => rgb(0x44, 0xff, 0x70),
+        _ => {
+            let (rr, gg, bb) = (palette::r(c) as f32, palette::g(c) as f32, palette::b(c) as f32);
+            rgb((rr * 0.52) as u8, (gg * 0.58) as u8, (bb * 0.76) as u8)
+        }
+    }
+}
+
+/// The material plane of a raster cropped the way `sprite_of` crops it.
+fn mat_of(r: &Raster) -> Vec<u8> {
+    let (x0, y0, x1, y1) = bbox(r);
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            out.push(r.mat[y * r.w + x]);
+        }
+    }
+    out
+}
+
+/// Blit a boat sprite coloured for the night, with the painter's test and the
+/// distance haze.
+#[allow(clippy::too_many_arguments)]
+fn blit_night(fb: &mut Framebuffer, s: &Sprite, mat: &[u8], x0: i32, y0: i32, depth: Option<(u16, &[u16])>, rows: Option<&[f32]>, bg: Color) {
+    let clip = fb.clip().intersect(&crate::framebuffer::Rect::from_size(fb.w, fb.h));
+    let w = fb.w;
+    for sy in 0..s.h as i32 {
+        let y = y0 + sy;
+        if y < clip.y0 || y >= clip.y1 {
+            continue;
+        }
+        let amount = rows.and_then(|r| r.get(y as usize).copied()).unwrap_or(0.0);
+        for sx in 0..s.w as i32 {
+            let x = x0 + sx;
+            if x < clip.x0 || x >= clip.x1 {
+                continue;
+            }
+            let k = sy as usize * s.w + sx as usize;
+            let c = s.px[k];
+            if c == 0 {
+                continue;
+            }
+            let i = y as usize * w + x as usize;
+            if let Some((key, plane)) = depth {
+                if plane[i] > key {
+                    continue;
+                }
+            }
+            let c = night_px(c, mat[k]);
+            // B320: `set_at` addresses the whole-frame pixel, so a composite band (a window onto
+            // some rows) takes the same write as a whole frame.
+            fb.set_at(i, if amount > 0.0 { palette::mix(c, bg, amount) } else { c });
+        }
+    }
 }
 
 /// One kind in all its variants.
@@ -1469,9 +1688,13 @@ pub struct KindKit {
     pub kind: BoatKind,
     pub variants: Vec<VariantSprites>,
     /// Per heading: the water ring that darkens round the hull.
-    pub contact: [Vec<(i16, i16)>; 4],
+    pub contact: [Vec<(i16, i16)>; HEADINGS],
     /// Per variant and heading: lamps visible in the picture (dx, dy, kind).
-    pub lamps: Vec<[Vec<(i16, i16, u8)>; 4]>,
+    pub lamps: Vec<[Vec<(i16, i16, u8)>; HEADINGS]>,
+    /// B215 r2: each variant's sail colour for the sailing kinds (whose
+    /// sprites are the bare rig: mast and stays, no sails, no boom); empty for
+    /// every other kind.
+    pub sail: Vec<Color>,
     /// The most any sprite, contact ring or lamp of this kind reaches from the
     /// anchor: (half-width, up, down). The damage rect is never smaller.
     pub ext: (i32, i32, i32),
@@ -1481,7 +1704,7 @@ impl KindKit {
     pub fn bytes(&self) -> usize {
         self.variants
             .iter()
-            .map(|v| v.day.iter().chain(v.night.iter()).map(|s| s.bytes()).sum::<usize>())
+            .map(|v| v.day.iter().map(|s| s.bytes()).sum::<usize>() + v.mat.iter().map(|m| m.len()).sum::<usize>())
             .sum::<usize>()
             + self.contact.iter().map(|c| c.capacity() * 4).sum::<usize>()
     }
@@ -1524,19 +1747,6 @@ fn sprite_of(r: &Raster, f: impl Fn(u32, u8) -> u32) -> Sprite {
     s
 }
 
-fn night_of(r: &Raster) -> Sprite {
-    sprite_of(r, |c, m| match m {
-        M_GLASS => rgb(0xff, 0xd8, 0x84),
-        M_LAMP => rgb(0xff, 0xfb, 0xe0),
-        M_PORT => rgb(0xff, 0x44, 0x34),
-        M_STBD => rgb(0x44, 0xff, 0x70),
-        _ => {
-            let (rr, gg, bb) = (palette::r(c) as f32, palette::g(c) as f32, palette::b(c) as f32);
-            rgb((rr * 0.52) as u8, (gg * 0.58) as u8, (bb * 0.76) as u8)
-        }
-    })
-}
-
 fn day_of(r: &Raster) -> Sprite {
     sprite_of(r, |c, m| match m {
         M_LAMP => shade(c, 0.95),
@@ -1546,36 +1756,72 @@ fn day_of(r: &Raster) -> Sprite {
     })
 }
 
+/// D108: a boat is drawn at the tile's scale. Its voxel model has its own grid,
+/// so at the 2x tile the finished raster is grown by nearest neighbour (anchor,
+/// contact points and lamp pixels follow).
+fn grow(r: Raster) -> Raster {
+    let k = map::iso_consts::tile_k() as usize;
+    if k <= 1 {
+        return r;
+    }
+    let (w, h) = (r.w * k, r.h * k);
+    let mut px = vec![0u32; w * h];
+    let mut mat = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let si = (y / k) * r.w + x / k;
+            px[y * w + x] = r.px[si];
+            mat[y * w + x] = r.mat[si];
+        }
+    }
+    let kk = k as i16;
+    let mut contact = Vec::with_capacity(r.contact.len() * k);
+    for &(cx, cy) in &r.contact {
+        for d in 0..kk {
+            contact.push((cx * kk + d, cy * kk));
+        }
+    }
+    Raster { w, h, ax: r.ax * k as i32, ay: r.ay * k as i32, px, mat, contact }
+}
+
 fn build_kind(kind: BoatKind) -> KindKit {
     let mut variants = Vec::with_capacity(VARIANTS);
     let mut lamps = Vec::new();
-    let mut contact: [Vec<(i16, i16)>; 4] = Default::default();
+    let mut contact: [Vec<(i16, i16)>; HEADINGS] = Default::default();
+    let mut sail = Vec::new();
+    let lamps_of = |r: &Raster| {
+        let mut out = Vec::new();
+        for (i, &m) in r.mat.iter().enumerate() {
+            if matches!(m, M_LAMP | M_PORT | M_STBD) && r.px[i] != 0 {
+                out.push(((i % r.w) as i16 - r.ax as i16, (i / r.w) as i16 - r.ay as i16, m));
+            }
+        }
+        out
+    };
+    let used = |d: usize| kind.diagonals() || d % 2 == 0;
+    let empty = || Raster { w: 1, h: 1, ax: 0, ay: 0, px: vec![0], mat: vec![0], contact: Vec::new() };
     for var in 0..VARIANTS {
-        let v = model(kind, var);
-        let rs: Vec<Raster> = (0..4).map(|d| raycast(&v, d)).collect();
+        // B215 r2: a sailing kind's only sprites are its bare rig; the sails
+        // are always drawn per frame (`draw_sails`).
+        let v = model_with(kind, var, rig_geom(kind).is_some());
+        let rs: Vec<Raster> = (0..HEADINGS).map(|d| if used(d) { grow(raycast(&v, d)) } else { empty() }).collect();
         if var == 0 {
-            for d in 0..4 {
+            for d in 0..HEADINGS {
                 contact[d] = rs[d].contact.clone();
             }
         }
-        let day: [Sprite; 4] = std::array::from_fn(|d| day_of(&rs[d]));
-        let night: [Sprite; 4] = std::array::from_fn(|d| night_of(&rs[d]));
-        let lp: [Vec<(i16, i16, u8)>; 4] = std::array::from_fn(|d| {
-            let r = &rs[d];
-            let mut out = Vec::new();
-            for (i, &m) in r.mat.iter().enumerate() {
-                if matches!(m, M_LAMP | M_PORT | M_STBD) && r.px[i] != 0 {
-                    out.push(((i % r.w) as i16 - r.ax as i16, (i / r.w) as i16 - r.ay as i16, m));
-                }
-            }
-            out
-        });
+        let day: [Sprite; HEADINGS] = std::array::from_fn(|d| day_of(&rs[d]));
+        let mat: [Vec<u8>; HEADINGS] = std::array::from_fn(|d| mat_of(&rs[d]));
+        let lp: [Vec<(i16, i16, u8)>; HEADINGS] = std::array::from_fn(|d| lamps_of(&rs[d]));
         lamps.push(lp);
-        variants.push(VariantSprites { day, night });
+        variants.push(VariantSprites { day, mat });
+        if rig_geom(kind).is_some() {
+            sail.push(look(kind, var).sail);
+        }
     }
     let (mut hw, mut up, mut down) = (0i32, 0i32, 0i32);
     for v in &variants {
-        for s in v.day.iter().chain(v.night.iter()) {
+        for s in v.day.iter() {
             hw = hw.max(s.ax).max(s.w as i32 - s.ax);
             up = up.max(s.ay);
             down = down.max(s.h as i32 - s.ay);
@@ -1586,7 +1832,7 @@ fn build_kind(kind: BoatKind) -> KindKit {
         up = up.max(-(c.1 as i32) + 1);
         down = down.max(c.1 as i32 + 1);
     }
-    KindKit { kind, variants, contact, lamps, ext: (hw, up, down) }
+    KindKit { kind, variants, contact, lamps, sail, ext: (hw, up, down) }
 }
 
 static KITS: [OnceLock<KindKit>; KINDS] = [const { OnceLock::new() }; KINDS];
@@ -1595,6 +1841,16 @@ static KITS: [OnceLock<KindKit>; KINDS] = [const { OnceLock::new() }; KINDS];
 /// by every scene after that (the car kit's rule: build once).
 pub fn kit(kind: BoatKind) -> &'static KindKit {
     KITS[kind.index()].get_or_init(|| build_kind(kind))
+}
+
+/// B269: build every kind (0.4 s, 4 MB) on a thread of its own, so that no boat is first drawn in a
+/// frame (6-74 ms a kind). Call after the world scale is chosen.
+pub fn warm() {
+    let _ = std::thread::Builder::new().name("citylive-boats".into()).spawn(|| {
+        for k in BoatKind::ALL {
+            kit(k);
+        }
+    });
 }
 
 /// Bytes of boat sprites built so far (for the memory report).
@@ -1625,11 +1881,57 @@ pub struct Pose<'a> {
     /// water under it (0: read the frame, which is only right when the whole
     /// frame is being drawn, not a damaged part of it).
     pub haze_to: Color,
+    /// B215 r2: the sim's word on sails and signals (`sim::isles::Sail::code`
+    /// and `Sim::boat_code`): -1..1 a sail set with the boom at code x 90
+    /// degrees (positive to starboard), 2 luffing in a tack, 3 furled; 9 no
+    /// sails; 10 a fishing boat at work (green over white), 11 a tug with a
+    /// tow (two masthead lights), 12 restricted in her ability to manoeuvre (a
+    /// dredger at work: red, white, red).
+    pub code: f32,
+    /// B215 r2: the track behind the boat, in the same screen-scaled units as
+    /// the hull's own offsets (tile delta x half a tile width), nearest first:
+    /// the wake follows it round a corner. Empty: a straight wake.
+    pub wake: &'a [(f32, f32)],
 }
 
-/// The tile heading's index, 0..4 (same as `traffic::dir_index`).
+/// Walk back along a wake path (starting at the boat's centre) `dist` units:
+/// the point there and the unit direction of travel.
+fn along_path(path: &[(f32, f32)], dist: f32, fallback: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+    let mut prev = (0.0f32, 0.0f32);
+    let mut left = dist;
+    let mut dir = fallback;
+    for &q in path {
+        let (dx, dy) = (prev.0 - q.0, prev.1 - q.1);
+        let l = (dx * dx + dy * dy).sqrt();
+        if l > 1e-3 {
+            dir = (dx / l, dy / l);
+            if left <= l {
+                return ((prev.0 - dir.0 * left, prev.1 - dir.1 * left), dir);
+            }
+            left -= l;
+        }
+        prev = q;
+    }
+    ((prev.0 - dir.0 * left, prev.1 - dir.1 * left), dir)
+}
+
+/// The heading a kind is drawn at: the nearest of eight, or of the four tile
+/// headings for the big hulls ([`BoatKind::diagonals`]).
+pub fn sprite_heading(kind: BoatKind, dir: (f32, f32)) -> usize {
+    if kind.diagonals() {
+        heading(dir)
+    } else {
+        crate::traffic::dir_index(dir) * 2
+    }
+}
+
+/// The nearest of the eight headings (B215 r2) for a heading vector.
 pub fn heading(dir: (f32, f32)) -> usize {
-    crate::traffic::dir_index(dir)
+    if dir.0 == 0.0 && dir.1 == 0.0 {
+        return 0;
+    }
+    let a = dir.1.atan2(dir.0) / std::f32::consts::FRAC_PI_4;
+    (a.round() as i32).rem_euclid(HEADINGS as i32) as usize
 }
 
 /// How much of the haze a row takes (0 when there is none).
@@ -1674,7 +1976,7 @@ pub(crate) fn blit_hazed(fb: &mut Framebuffer, s: &Sprite, x0: i32, y0: i32, dep
                 }
             }
             let out = if amount > 0.0 { palette::mix(c, bg, amount) } else { c };
-            fb.px_mut()[i] = out;
+            fb.set_at(i, out);
         }
     }
 }
@@ -1683,9 +1985,13 @@ pub(crate) fn blit_hazed(fb: &mut Framebuffer, s: &Sprite, x0: i32, y0: i32, dep
 /// the lamps.
 pub fn draw(fb: &mut Framebuffer, p: &Pose) {
     let k = kit(p.kind);
-    let d = heading(p.dir);
-    let var = &k.variants[p.variant as usize % VARIANTS];
-    let s = if p.night { &var.night[d] } else { &var.day[d] };
+    let d = sprite_heading(p.kind, p.dir);
+    let vi = p.variant as usize % VARIANTS;
+    // B215 r2: a sailing kind the sim trims draws its bare rig and then the
+    // sails as the wind sets them.
+    let sails = !k.sail.is_empty();
+    let var = &k.variants[vi];
+    let s = &var.day[d];
     let (sx, sy) = (p.sx, p.sy);
     // A boat is on the water, and the water fades into the distance haze: so do
     // its wake, its contact ring and its hull.
@@ -1720,8 +2026,16 @@ pub fn draw(fb: &mut Framebuffer, p: &Pose) {
             let along = -half - i as f32 * step;
             let across = 0.8 + i as f32 * 0.5 * power;
             let cov = (0.5 - i as f32 / (n as f32 + 2.0) * 0.45) * (0.6 + 0.4 * shimmer(i + 3));
+            // B215 r2: the wake lies on the water where the hull has been, so
+            // it bends round a corner behind a turning boat.
+            let ((cx, cy), (tx, ty)) = if p.wake.is_empty() {
+                ((hxn * along, hyn * along), (hxn, hyn))
+            } else {
+                along_path(p.wake, -along, (hxn, hyn))
+            };
+            let (qx, qy) = (-ty, tx);
             for side in [-1.0f32, 1.0] {
-                let (x, y) = proj(hxn * along + px_ * across * side, hyn * along + py_ * across * side);
+                let (x, y) = proj(cx + qx * across * side, cy + qy * across * side);
                 // B92: a darker trough under each crest, so the wake still
                 // reads on the pale turquoise shallows of the new water.
                 pb(fb, p.haze, x, y + 1, water, cov * 0.55);
@@ -1730,7 +2044,12 @@ pub fn draw(fb: &mut Framebuffer, p: &Pose) {
                 pb(fb, p.haze, x + 1, y, foam, cov * 0.7);
             }
             if i <= n / 2 {
-                let (x, y) = proj(hxn * (-half - i as f32 * 1.1), hyn * (-half - i as f32 * 1.1));
+                let ((cx, cy), _) = if p.wake.is_empty() {
+                    ((hxn * (-half - i as f32 * 1.1), hyn * (-half - i as f32 * 1.1)), (hxn, hyn))
+                } else {
+                    along_path(p.wake, half + i as f32 * 1.1, (hxn, hyn))
+                };
+                let (x, y) = proj(cx, cy);
                 pb(fb, p.haze, x, y, foam, cov * 0.8);
             }
         }
@@ -1740,27 +2059,54 @@ pub fn draw(fb: &mut Framebuffer, p: &Pose) {
     let bg_under = if p.haze_to != 0 {
         p.haze_to
     } else {
-        fb.px()[sy.clamp(0, fb.h as i32 - 1) as usize * fb.w + sx.clamp(0, fb.w as i32 - 1) as usize]
+        fb.at_or_clear(sy.clamp(0, fb.h as i32 - 1) as usize * fb.w + sx.clamp(0, fb.w as i32 - 1) as usize)
     };
-    match (p.haze, p.depth) {
-        (None, Some((key, depth))) => fb.blit_sprite_depth(s, x0, y0, key, depth),
-        (None, None) => fb.blit_sprite(s, x0, y0),
-        (Some(rows), d) => {
-            let (bx, by) = (sx.clamp(0, fb.w as i32 - 1) as usize, sy.clamp(0, fb.h as i32 - 1) as usize);
-            let bg = bg_under;
-            let _ = (bx, by);
-            blit_hazed(fb, s, x0, y0, d, rows, bg)
+    if p.night {
+        blit_night(fb, s, &var.mat[d], x0, y0, p.depth, p.haze, bg_under);
+    } else {
+        match (p.haze, p.depth) {
+            (None, Some((key, depth))) => fb.blit_sprite_depth(s, x0, y0, key, depth),
+            (None, None) => fb.blit_sprite(s, x0, y0),
+            (Some(rows), d) => blit_hazed(fb, s, x0, y0, d, rows, bg_under),
         }
     }
+    if sails {
+        draw_sails(fb, p, k, vi);
+    }
     if p.night {
-        for &(dx, dy, m) in &k.lamps[p.variant as usize % VARIANTS][d] {
+        // B215 r2: navigation lights that read at phone size: a bright core
+        // and a soft halo per lamp (one per cluster of lamp pixels). Under way
+        // the side lights show (each only where the raycast saw it: red from
+        // ahead to port, green to starboard); made fast or moored, only the
+        // white anchor light.
+        let mut drawn: Vec<(i32, i32, u8)> = Vec::new();
+        for &(dx, dy, m) in &k.lamps[vi][d] {
+            if !p.moving && m != M_LAMP {
+                continue;
+            }
+            let (x, y) = (sx + dx as i32, sy + dy as i32);
+            if drawn.iter().any(|&(ox, oy, om)| om == m && (ox - x).abs() <= 3 && (oy - y).abs() <= 3) {
+                continue;
+            }
+            drawn.push((x, y, m));
             let c = match m {
-                M_PORT => rgb(0xff, 0x40, 0x30),
-                M_STBD => rgb(0x40, 0xff, 0x70),
-                _ => rgb(0xff, 0xf4, 0xc8),
+                M_PORT => rgb(0xff, 0x38, 0x2c),
+                M_STBD => rgb(0x3c, 0xff, 0x6c),
+                _ => rgb(0xff, 0xf6, 0xd8),
             };
-            for (ox, oy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                pb(fb, p.haze, sx + dx as i32 + ox, sy + dy as i32 + oy, c, 0.22);
+            glow(fb, p.haze, x, y, c);
+        }
+        // All-round signal lights at the mast head (Rules 26, 24, 27).
+        let top = sy - s.ay + 1;
+        let sig: &[Color] = match p.code as i32 {
+            10 => &[rgb(0x3c, 0xff, 0x6c), rgb(0xff, 0xf6, 0xd8)],
+            11 => &[rgb(0xff, 0xf6, 0xd8), rgb(0xff, 0xf6, 0xd8)],
+            12 => &[rgb(0xff, 0x38, 0x2c), rgb(0xff, 0xf6, 0xd8), rgb(0xff, 0x38, 0x2c)],
+            _ => &[],
+        };
+        {
+            for (i, &c) in sig.iter().enumerate() {
+                glow(fb, p.haze, sx + 1, top + i as i32 * 4, c);
             }
         }
         if matches!(
@@ -1781,6 +2127,168 @@ pub fn draw(fb: &mut Framebuffer, p: &Pose) {
             }
         }
     }
+}
+
+/// A lamp at night: a 2x2 core and a halo of radius 4 (B215 r2: one pixel
+/// lamps vanished at phone size).
+fn glow(fb: &mut Framebuffer, haze: Option<&[f32]>, x: i32, y: i32, c: Color) {
+    for dy in -4i32..=4 {
+        for dx in -4i32..=4 {
+            let r2 = (dx * dx + dy * dy) as f32;
+            if r2 > 17.0 {
+                continue;
+            }
+            let a = (0.42 * (1.0 - r2.sqrt() / 4.3)).max(0.0);
+            pb(fb, haze, x + dx, y + dy, c, a);
+        }
+    }
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        pb(fb, haze, x + dx, y + dy, palette::mix(c, rgb(0xff, 0xff, 0xff), 0.35), 1.0);
+    }
+}
+
+/// One pixel of a sail: the painter's test against the static layer, the haze.
+fn sail_px(fb: &mut Framebuffer, p: &Pose, x: i32, y: i32, c: Color) {
+    if x < 0 || y < 0 || x >= fb.w as i32 || y >= fb.h as i32 {
+        return;
+    }
+    if let Some((key, plane)) = p.depth {
+        if plane[y as usize * fb.w + x as usize] > key {
+            return;
+        }
+    }
+    let a = haze_at(p.haze, y);
+    if a <= 0.0 {
+        fb.put(x, y, c);
+    } else {
+        // B320: `at` reads a composite band's pixel as the whole frame's.
+        let bg = if p.haze_to != 0 { p.haze_to } else { fb.at(y as usize * fb.w + x as usize) };
+        fb.put(x, y, palette::mix(c, bg, a));
+    }
+}
+
+/// Fill a screen triangle with a colour that fades from `c0` at the first
+/// corner's edge (the luff) to `c1` (the leech).
+fn sail_tri(fb: &mut Framebuffer, p: &Pose, a: (f32, f32), b: (f32, f32), c: (f32, f32), c0: Color, c1: Color) {
+    let y0 = a.1.min(b.1).min(c.1).floor() as i32;
+    let y1 = a.1.max(b.1).max(c.1).ceil() as i32;
+    let x0 = a.0.min(b.0).min(c.0).floor() as i32;
+    let x1 = a.0.max(b.0).max(c.0).ceil() as i32;
+    let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    if area.abs() < 0.5 {
+        // Edge on: a line along the longest side.
+        fb_line(fb, p, a, if (b.0 - a.0).abs() + (b.1 - a.1).abs() > (c.0 - a.0).abs() + (c.1 - a.1).abs() { b } else { c }, c1);
+        return;
+    }
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
+            let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -0.02 || w1 < -0.02 || w2 < -0.02 {
+                continue;
+            }
+            // `c` is the clew: shade towards it.
+            sail_px(fb, p, x, y, palette::mix(c0, c1, w2.clamp(0.0, 1.0)));
+        }
+    }
+}
+
+fn fb_line(fb: &mut Framebuffer, p: &Pose, a: (f32, f32), b: (f32, f32), c: Color) {
+    let n = ((b.0 - a.0).abs().max((b.1 - a.1).abs())).ceil().max(1.0) as i32;
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        sail_px(fb, p, (a.0 + (b.0 - a.0) * t).floor() as i32, (a.1 + (b.1 - a.1) * t).floor() as i32, c);
+    }
+}
+
+/// B215 r2: a sailing boat's mainsail, jib and boom, drawn for this frame's
+/// heading (the exact one, not the sprite's eighth) and trim: set to the wind
+/// on the side away from it, flogging on the centreline in a tack, or furled
+/// along the boom.
+fn draw_sails(fb: &mut Framebuffer, p: &Pose, k: &KindKit, vi: usize) {
+    let Some(g) = rig_geom(p.kind) else { return };
+    let kk = map::iso_consts::tile_k() as f32;
+    let n = (p.dir.0 * p.dir.0 + p.dir.1 * p.dir.1).sqrt().max(1e-4);
+    let (c, s) = (p.dir.0 / n, p.dir.1 / n);
+    let proj = |l: f32, w: f32, z: f32| -> (f32, f32) {
+        let l = l - g.half;
+        let (x, y) = (l * c - w * s, l * s + w * c);
+        (p.sx as f32 + (x - y) * kk + 0.5 * kk, p.sy as f32 + ((x + y) * 0.5 - z) * kk + 0.5 * kk)
+    };
+    let lw = |z: f32| g.lean * (z - g.foot);
+    let sail = k.sail.get(vi).copied().unwrap_or(rgb(0xf4, 0xf0, 0xe6));
+    let night = |c: Color| {
+        if p.night {
+            rgb((palette::r(c) as f32 * 0.52) as u8, (palette::g(c) as f32 * 0.58) as u8, (palette::b(c) as f32 * 0.76) as u8)
+        } else {
+            c
+        }
+    };
+    let spar = night(rgb(0xd0, 0xcc, 0xc0));
+    let boom_root = (g.mast_l - 0.5, 0.0, g.foot + 0.8);
+    let boom_len = g.mast_l - 0.5 - (g.stern_l + 1.0);
+    let boom = |deg: f32| {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        (boom_root.0 - boom_len * cs, boom_len * sn, boom_root.2)
+    };
+    if p.code > 2.5 && p.code < 3.5 {
+        // Furled: the sail lies along the boom in a fat roll.
+        let e = boom(0.0);
+        let a = proj(boom_root.0, 0.0, boom_root.2 + 0.6);
+        let b = proj(e.0, e.1, e.2 + 0.6);
+        fb_line(fb, p, a, b, night(shade(sail, 0.9)));
+        let a = proj(boom_root.0, 0.0, boom_root.2 + 1.2);
+        let b = proj(e.0 + 1.0, e.1, e.2 + 1.0);
+        fb_line(fb, p, a, b, night(sail));
+        fb_line(fb, p, proj(boom_root.0, 0.0, boom_root.2), proj(e.0, e.1, e.2), spar);
+        return;
+    }
+    let deg = if p.code > 3.5 {
+        // No word from the sim (a sheet, an old caller): a reach to port.
+        -25.0
+    } else if p.code > 1.5 {
+        // In stays: the boom swings about the centreline and the cloth flogs.
+        7.0 * (p.age * 7.0).sin()
+    } else {
+        p.code * 90.0
+    };
+    // Which face of the sail the camera sees decides its light: the viewer is
+    // at +x+y and above. The sail's normal (in tile space) is across the boom.
+    let (sn, cs) = deg.to_radians().sin_cos();
+    let nl = (-sn, -cs); // local (l, w) normal of a sail along the boom
+    let nw = (nl.0 * c - nl.1 * s, nl.0 * s + nl.1 * c);
+    let facing = (nw.0 + nw.1).abs() * std::f32::consts::FRAC_1_SQRT_2;
+    // Sailcloth is bright: the lit face near full, the far face a step down
+    // (B215 r2: at 0.8 the white sails read grey at phone size).
+    let lit = night(shade(sail, 0.93 + 0.09 * facing));
+    let leech = night(shade(sail, 0.80 + 0.12 * facing));
+    let edge = night(shade(sail, 0.55));
+    let flog = if p.code > 1.5 && p.code < 2.5 { 0.6 * (p.age * 23.0).sin() } else { 0.0 };
+    // The jib first (it is forward and a little lower), then the main.
+    let head = (g.mast_l, lw(g.top), g.top);
+    let stem = (g.bow_l, 0.0, g.foot);
+    let jh = (stem.0 + (head.0 - stem.0) * 0.78, head.1 * 0.78, stem.2 + (head.2 - stem.2) * 0.78);
+    let jl = (g.bow_l - g.mast_l) * 0.95;
+    let (jsn, jcs) = (deg * 0.8).to_radians().sin_cos();
+    let jclew = (g.bow_l - jl * jcs, jl * jsn + flog, g.foot + 0.8);
+    sail_tri(fb, p, proj(stem.0, stem.1, stem.2 + 0.5), proj(jh.0, jh.1, jh.2), proj(jclew.0, jclew.1, jclew.2), shade(lit, 0.97), leech);
+    let e = boom(deg);
+    let e = (e.0, e.1 + flog, e.2);
+    let tack = proj(boom_root.0, 0.0, boom_root.2 + 0.5);
+    let hd = proj(head.0, head.1, head.2 - 1.0);
+    let clew = proj(e.0, e.1, e.2 + 0.4);
+    // A little roach: the leech bellies out between head and clew.
+    let mid = ((hd.0 + clew.0) * 0.5, (hd.1 + clew.1) * 0.5);
+    let belly = proj(e.0 + (head.0 - e.0) * 0.5 - 0.8 * cs, e.1 * 0.55 + 1.0 * sn.signum() * sn.abs().sqrt(), (e.2 + head.2) * 0.5);
+    sail_tri(fb, p, tack, hd, clew, lit, leech);
+    sail_tri(fb, p, hd, belly, clew, leech, leech);
+    // A darker leech and foot give the sail its edge on bright water.
+    fb_line(fb, p, hd, belly, edge);
+    fb_line(fb, p, belly, clew, edge);
+    let _ = mid;
+    fb_line(fb, p, proj(boom_root.0, 0.0, boom_root.2), proj(e.0, e.1, e.2), spar);
 }
 
 /// A small bob for a boat on the water: 0 or -1 px, slow. Big hulls do not.
@@ -1822,8 +2330,9 @@ mod tests {
             let k = kit(kind);
             assert_eq!(k.variants.len(), VARIANTS);
             for (vi, v) in k.variants.iter().enumerate() {
-                for d in 0..4 {
-                    for (name, s) in [("day", &v.day[d]), ("night", &v.night[d])] {
+                for d in (0..HEADINGS).filter(|d| kind.diagonals() || d % 2 == 0) {
+                    let nt = v.night(d);
+                    for (name, s) in [("day", &v.day[d]), ("night", &nt)] {
                         assert!(opaque(s) > 25, "{kind:?} v{vi} d{d} {name}: only {} pixels", opaque(s));
                         assert!(distinct(s) >= 5, "{kind:?} v{vi} d{d} {name}: flat, {} colours", distinct(s));
                     }
@@ -1872,6 +2381,7 @@ mod tests {
             let _ = kit(kind);
         }
         let mb = bytes() as f32 / 1.0e6;
+        println!("boat kit {mb:.2} MB");
         assert!(mb < 5.0, "the boat kit holds {mb:.1} MB");
     }
 
@@ -1912,6 +2422,8 @@ mod tests {
                 depth: None,
                 haze: Some(&rows),
                 haze_to: 0,
+                code: 9.0,
+                wake: &[],
             };
             draw(&mut fb, &pose);
             // Distance from the water beside the boat: no drawn pixel may stand

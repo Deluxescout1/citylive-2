@@ -31,9 +31,11 @@ pub enum Topic {
     Naming = 2,
     /// A first (cabin, road, shop, office, tower).
     First = 3,
-    /// An era is reached (`n` = era index, `text` = the headcount).
+    /// An era is reached (`n` = era index, `text` = the headcount as people,
+    /// D117's scale).
     Era = 4,
-    /// A population mark (`n` = residents).
+    /// A population mark (`n` = residents, the sim count; the sentence reads
+    /// it at D117's scale).
     Population = 5,
     /// A landmark is finished.
     Landmark = 6,
@@ -67,6 +69,10 @@ pub enum Topic {
     Works = 20,
     /// A council act.
     Civic = 21,
+    /// B124: a crime, a chase, an arrest.
+    Crime = 22,
+    /// B124: a sentence passed by the court.
+    Court = 23,
 }
 
 impl Topic {
@@ -93,6 +99,8 @@ impl Topic {
             19 => Topic::Final,
             20 => Topic::Works,
             21 => Topic::Civic,
+            22 => Topic::Crime,
+            23 => Topic::Court,
             _ => Topic::Note,
         }
     }
@@ -283,6 +291,16 @@ impl Lead {
         }
     }
 
+    /// The words the shape opens with, as a reader hears them: "On day 3," and
+    /// "On day 3, in the afternoon," both open "On day" (B194 r6: the repeat
+    /// check compared shapes, so the two could follow each other).
+    fn opener(self) -> u8 {
+        match self {
+            Lead::DayTime => Lead::OnDay.all(),
+            other => other.all(),
+        }
+    }
+
     /// Does this shape print the day number?
     fn names_day(self) -> bool {
         !matches!(self, Lead::WeekTime | Lead::WeekSome)
@@ -312,7 +330,7 @@ fn lead(time: f64, h: u64, prev: Option<(u8, u32)>) -> (String, (u8, u32)) {
     for k in 0..7u8 {
         let cand = (pick + k) % 7;
         let shape = Lead::from_index(cand);
-        let repeat_word = prev.is_some_and(|(pk, _)| pk == cand);
+        let repeat_word = prev.is_some_and(|(pk, _)| Lead::from_index(pk).opener() == shape.opener());
         let repeat_day = prev.is_some_and(|(_, pd)| pd == d) && shape.names_day();
         if !repeat_word && !repeat_day {
             pick = cand;
@@ -404,20 +422,66 @@ fn era_intro(era: i32, city: &str, pop: &str, h: u64) -> String {
     }
 }
 
-fn count_words(n: i32) -> String {
+pub(crate) fn count_words(n: i32) -> String {
     match n {
-        50 => "fifty".into(),
-        100 => "one hundred".into(),
-        250 => "two hundred and fifty".into(),
-        500 => "five hundred".into(),
         1000 => "a thousand".into(),
         2500 => "twenty-five hundred".into(),
-        5000 => "five thousand".into(),
-        10_000 => "ten thousand".into(),
-        15_000 => "fifteen thousand".into(),
-        20_000 => "twenty thousand".into(),
-        _ => n.to_string(),
+        100_000 => "a hundred thousand".into(),
+        1_000_000 => "a million".into(),
+        1_500_000 => "one and a half million".into(),
+        n if (0..1000).contains(&n) => words_below_thousand(n as u32),
+        n if (1000..1_000_000).contains(&n) && n % 1000 == 0 => {
+            format!("{} thousand", words_below_thousand((n / 1000) as u32))
+        }
+        n if (1000..1_000_000).contains(&n) => format!(
+            "{} thousand {}",
+            words_below_thousand((n / 1000) as u32),
+            words_below_thousand((n % 1000) as u32)
+        ),
+        n if n > 1_000_000 && n % 1_000_000 == 0 => {
+            format!("{} million", words_below_thousand((n / 1_000_000) as u32))
+        }
+        n if n > 1_000_000 => format!(
+            "{} million {}",
+            words_below_thousand((n / 1_000_000) as u32),
+            count_words(n % 1_000_000)
+        ),
+        n => n.to_string(),
     }
+}
+
+/// The words for one to nine hundred and ninety-nine, in the chronicle's
+/// style ("two hundred and fifty", "twenty-five").
+fn words_below_thousand(n: u32) -> String {
+    const ONES: [&str; 20] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let n = n.min(999);
+    let mut out = String::new();
+    let hundreds = n / 100;
+    let rest = n % 100;
+    if hundreds > 0 {
+        out.push_str(ONES[hundreds as usize]);
+        out.push_str(" hundred");
+        if rest > 0 {
+            out.push_str(" and ");
+        }
+    }
+    if rest >= 20 {
+        out.push_str(TENS[(rest / 10) as usize]);
+        if rest % 10 > 0 {
+            out.push('-');
+            out.push_str(ONES[(rest % 10) as usize]);
+        }
+    } else if rest > 0 {
+        out.push_str(ONES[rest as usize]);
+    }
+    out
 }
 
 /// One sentence for one entry.
@@ -427,7 +491,9 @@ fn sentence(e: &Entry, city: &str, h: u64, prev: Option<(u8, u32)>) -> (String, 
     let line = e.text.trim().trim_end_matches(['.', '?']);
     match e.topic {
         Topic::Population => {
-            let w = count_words(e.n);
+            // D117: the mark itself is a sim count (the trigger stays on it);
+            // the census speaks in people.
+            let w = count_words(crate::display_population(e.n.max(0) as u32) as i32);
             let s = pick(
                 &[
                     "the census-taker counted {w} residents in {c}",
@@ -534,6 +600,10 @@ fn ending_paragraph(kind: crate::ending::Ending, city: &str, h: u64) -> String {
             "One evening in {c} the light turned gold and stayed that way. The market closed early and nobody minded.",
             "The doors were left unlocked and the lamps lit, and the town simply let the dusk come.",
         ),
+        E::Nuke => (
+            "For a day and a half the news from far away grew worse, the sirens were tested at noon, and the roads out of {c} filled with cars.",
+            "Then there was one white flash and a tall cloud over the rooftops, and the wind that followed it left only ash and the long silence after.",
+        ),
     };
     let _ = h;
     format!("{} {}", a.replace("{c}", city), b.replace("{c}", city))
@@ -559,6 +629,8 @@ impl Sim {
         let era = self.era();
         let idx = era as i32;
         if idx > self.chronicle.era_max() {
+            // The entry keeps the sim headcount (as saves always have); the
+            // chapter intro scales it when rendered (D117).
             let pop = self.residents().to_string();
             self.chron(Topic::Era, idx, &pop);
         }
@@ -773,7 +845,11 @@ impl Sim {
                     chapter += 1;
                 }
                 era_idx = e.n;
-                pop_text = e.text.clone();
+                // D117: the stored headcount is residents; a chapter reads people.
+                pop_text = match e.text.trim().parse::<u32>() {
+                    Ok(n) => crate::format_people(crate::display_population(n)),
+                    Err(_) => e.text.clone(),
+                };
                 open = true;
                 idx += 1;
                 continue;
@@ -836,7 +912,7 @@ impl Sim {
         out.push_str(&format!(
             "*{} entries, {} residents at the last count, {} days.*\n",
             self.chronicle.entries.len(),
-            self.people.list.iter().filter(|p| p.alive()).count(),
+            crate::format_people(crate::display_population(self.people.list.iter().filter(|p| p.alive()).count() as u32)),
             days.floor() as u32
         ));
         out
@@ -860,9 +936,10 @@ impl Sim {
         }
         let founders = counts.iter().max_by_key(|(n, c)| (**c, std::cmp::Reverse((*n).clone())));
         if let Some((name, c)) = founders {
+            // D117: a named family is individual people, not a statistic: unscaled.
             s.push_str(&format!(
                 "The founding generation counted {} of the {name} family, the largest of the early households. ",
-                number_word(*c)
+                count_words(*c as i32)
             ));
         }
         let oldest = list
@@ -872,15 +949,18 @@ impl Sim {
         if let Some(p) = oldest {
             s.push_str(&format!("The oldest resident is {}, aged {}. ", p.name(), p.age));
         }
-        let born = list.iter().filter(|p| p.born >= 0).count();
-        let dead = list.iter().filter(|p| p.life == Life::Dead).count();
-        let away = list.iter().filter(|p| p.life == Life::Away).count();
+        let h = self.people.history;
+        let born = list.iter().filter(|p| p.born >= 0).count() + h[1] as usize;
+        let dead = list.iter().filter(|p| p.life == Life::Dead).count() + h[2] as usize;
+        let away = list.iter().filter(|p| p.life == Life::Away).count() + h[3] as usize;
+        // D117: the roster is a sample of the people; every total here reads at
+        // the display scale so the four numbers still add up against each other.
         s.push_str(&format!(
             "In all, {} people called {city} home; {} were born here, {} were laid to rest and {} moved away. ",
-            list.len(),
-            born,
-            dead,
-            away
+            crate::format_people(crate::display_population(list.len() as u32 + h[0])),
+            crate::format_people(crate::display_population(born as u32)),
+            crate::format_people(crate::display_population(dead as u32)),
+            crate::format_people(crate::display_population(away as u32))
         ));
         if let Some(m) = self.civics.mayor {
             let name = list.get(m.id as usize).map(|p| p.name()).unwrap_or_else(|| "a resident".into());

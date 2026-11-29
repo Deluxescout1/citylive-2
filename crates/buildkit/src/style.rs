@@ -210,6 +210,8 @@ mod tests {
 
     fn spec(style: BiomeStyle) -> BuildingSpec {
         BuildingSpec {
+            roof_venue: 0,
+            arch: 0,
             // The wash is for the hand-made art (B73c: the kit picks the land's
             // own parts instead), so ask for the cape by name.
             building_type: Some(crate::BuildingType::NewEnglandCape),
@@ -224,6 +226,8 @@ mod tests {
             seed: 7,
             variant: 0,
             biome: style,
+            front: 1,
+            driveway: 0,
         }
     }
 

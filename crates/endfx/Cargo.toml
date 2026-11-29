@@ -10,3 +10,4 @@ publish.workspace = true
 map = { path = "../map" }
 sim = { path = "../sim" }
 render = { path = "../render" }
+world = { path = "../world" }

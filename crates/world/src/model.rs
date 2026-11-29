@@ -56,6 +56,7 @@ pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = if m <= 2 { y + 1 } else { y };
     (y as i32, m as u32, d as u32)
 }
 
@@ -86,6 +87,17 @@ pub fn floor(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_round_trips_every_day_of_a_few_years() {
+        for y in [1999, 2000, 2024, 2026, 2100] {
+            for m in 1..=12 {
+                for d in [1, 15, 28] {
+                    assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m as u32, d as u32));
+                }
+            }
+        }
+    }
 
     #[test]
     fn weekdays_match_known_values() {

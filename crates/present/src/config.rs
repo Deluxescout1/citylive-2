@@ -206,6 +206,9 @@ pub struct Config {
     pub weather_fixed: String,
     /// Public holidays on or off (D11/D60).
     pub holidays: bool,
+    /// B211: whose calendar the city keeps: `""` = the country (and state) of the
+    /// location, else an ISO code such as `"GB-ENG"`, `"DE-BY"`, `"US"`.
+    pub holiday_region: String,
     /// `calm` or `lively` (D53).
     pub density: Density,
     /// Frame cap for the wallpaper (D14: 30 is plenty).
@@ -259,6 +262,7 @@ impl Default for Config {
             weather: WeatherMode::Live,
             weather_fixed: "clear".to_string(),
             holidays: true,
+            holiday_region: String::new(),
             density: Density::Lively,
             fps: 30,
             layer: LayerMode::Bottom,
@@ -343,8 +347,11 @@ flights = true
 
 # Updates (B97): look for a newer Citylive 2 release on GitHub at start and every
 # six hours, download it in the background (checked against the release's
-# SHA256SUMS) and install it the next time the program starts. Only the
-# release list and the download are requested; nothing about you is sent.
+# SHA256SUMS) and install it at the next quiet moment: the wallpaper restarts in
+# a few seconds with your city as it was, and goes back to the old version by
+# itself if the new one fails. Package installs (.deb, .rpm, AUR) are told about
+# a new version instead. Only the release list and the download are requested;
+# nothing about you is sent.
 auto_update = true
 
 # Where the city is (D16). Used for the sky, weather, sun, moon and seasons.
@@ -550,7 +557,7 @@ pub fn plan(old: &Config, new: &Config) -> SettingsPlan {
         lat: new.location.lat,
         lon: new.location.lon,
         new_world_only: new.seed != old.seed && new.seed != 0,
-        calendar_changed: new.dates != old.dates || new.bills_gameday != old.bills_gameday,
+        calendar_changed: new.dates != old.dates || new.bills_gameday != old.bills_gameday || new.holiday_region != old.holiday_region,
         quiet_when_away: new.quiet_when_away,
     }
 }

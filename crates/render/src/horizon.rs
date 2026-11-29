@@ -11,6 +11,15 @@
 //! `render` owns this because both the sky painter (`sky`, which depends on
 //! `render`) and the scene need the same answer for one world.
 
+/// B183: how many rows of the sky band, above the land line, the backdrop's far
+/// plain (the distant ground between the far treeline and the map) takes. The
+/// backdrop paints it and the scene recolours it from the land actually drawn at
+/// the back of the map, so both must agree on where it is.
+pub fn far_ground_h(horizon_y: i32) -> i32 {
+    let kk = crate::worldscale::tile_k();
+    ((horizon_y as f32 * 0.10 * kk) as i32).clamp((10.0 * kk) as i32, (44.0 * kk) as i32)
+}
+
 /// A horizon treatment (D64), plus the three the biome overhaul adds (D66):
 /// dunes on a desert, snowy ridges on a tundra, a jungle canopy on a tropical
 /// world.

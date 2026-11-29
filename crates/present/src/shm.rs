@@ -378,6 +378,47 @@ pub struct ShmWriter {
 
 // The mapping is owned by this struct and only touched from the caller's
 // thread; marking it `Send` lets it live inside the wallpaper state.
+/// A copy smaller than this is done by the caller alone (it is under a millisecond).
+const POOL_COPY_BYTES: usize = 2 << 20;
+
+/// Copy `rects` (inside the head) from the frame into a head's buffer; B269: on the pool in bands of
+/// rows when one is given.
+#[allow(clippy::too_many_arguments)]
+fn copy_rects(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    src: &[u32],
+    fb_w: usize,
+    crop: &crate::slice::HeadCrop,
+    rects: &[render::Rect],
+    pool: Option<&render::par::Pool>,
+) {
+    let copy = |band: &mut [u32], y0: usize, y1: usize| {
+        for r in rects {
+            let (x0, span) = (r.x0 as usize, (r.x1 - r.x0) as usize);
+            for y in (r.y0 as usize).max(y0)..(r.y1 as usize).min(y1) {
+                let s = (crop.y + y) * fb_w + crop.x + x0;
+                let d = (y - y0) * w + x0;
+                band[d..d + span].copy_from_slice(&src[s..s + span]);
+            }
+        }
+    };
+    let n = pool.map_or(1, |p| p.threads()) * 2;
+    let Some(pool) = pool.filter(|p| p.threads() > 1 && h >= n) else {
+        return copy(dst, 0, h);
+    };
+    let rows = h.div_ceil(n);
+    let bands: Vec<_> = dst.chunks_mut(rows * w).map(|b| std::sync::Mutex::new(Some(b))).collect();
+    pool.run(bands.len(), &|i| {
+        if let Some(b) = bands[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let y0 = i * rows;
+            let y1 = y0 + b.len() / w;
+            copy(b, y0, y1);
+        }
+    });
+}
+
 unsafe impl Send for ShmWriter {}
 
 impl ShmWriter {
@@ -505,6 +546,14 @@ impl ShmWriter {
         !self.saved_rects.is_empty()
     }
 
+    /// B176: the buffer as it stands (the last published frame, overlay and
+    /// all). Only for the verify knob and tests: a reader process sees exactly
+    /// these pixels.
+    pub fn buffer(&self) -> &[u32] {
+        let n = self.w as usize * self.h as usize;
+        unsafe { std::slice::from_raw_parts(self.map.add(self.buf_off[0]) as *const u32, n) }
+    }
+
     /// Last frame number published through this writer.
     pub fn seq(&self) -> u64 {
         self.seq
@@ -554,6 +603,23 @@ impl ShmWriter {
     /// composed one.
     pub fn publish_with(
         &mut self,
+        seq: u64,
+        src: &[u32],
+        fb_w: usize,
+        crop: &crate::slice::HeadCrop,
+        rects: &[render::Rect],
+        full: bool,
+        overlay_rects: &[render::Rect],
+        overlay: impl FnOnce(&mut PaintSurface),
+    ) -> usize {
+        self.publish_on(None, seq, src, fb_w, crop, rects, full, overlay_rects, overlay)
+    }
+
+    /// `publish_with`, with a large copy shared out on the draw pool (B269).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_on(
+        &mut self,
+        pool: Option<&render::par::Pool>,
         seq: u64,
         src: &[u32],
         fb_w: usize,
@@ -627,17 +693,8 @@ impl ShmWriter {
             self.saved.clear();
             self.saved_rects.clear();
         }
-        let mut bytes = 0usize;
-        for r in rects.iter() {
-            let (x0, x1) = (r.x0 as usize, r.x1 as usize);
-            let span = x1 - x0;
-            for y in r.y0 as usize..r.y1 as usize {
-                let s = (crop.y + y) * fb_w + crop.x + x0;
-                let d = y * w + x0;
-                dst[d..d + span].copy_from_slice(&src[s..s + span]);
-            }
-            bytes += span * (r.y1 - r.y0) as usize * 4;
-        }
+        let bytes: usize = rects.iter().map(|r| r.area() as usize * 4).sum();
+        copy_rects(dst, w, h, src, fb_w, crop, &rects, pool.filter(|_| bytes >= POOL_COPY_BYTES));
         // The overlay: save the pixels it is about to paint (so the next write
         // can put them back), then paint into them.
         if overlay_active {
@@ -737,7 +794,13 @@ pub struct PaintSurface<'a> {
     h: usize,
 }
 
-impl PaintSurface<'_> {
+impl<'a> PaintSurface<'a> {
+    /// B176: a surface over any head-sized buffer (the verify knob paints the
+    /// overlay over a copy of the frame to know what the buffer must hold).
+    pub fn over(px: &'a mut [u32], w: usize, h: usize) -> Self {
+        Self { px, w, h }
+    }
+
     pub fn width(&self) -> usize {
         self.w
     }
@@ -771,6 +834,26 @@ impl PaintSurface<'_> {
             self.px[i] = render::palette::blend(self.px[i], c, cov);
         }
     }
+
+    /// Fast integer alpha-blend (`a` in 0..=255), preserving destination alpha.
+    #[inline]
+    pub fn put_alpha(&mut self, x: i32, y: i32, c: render::Color, a: u8) {
+        if a == 0 {
+            return;
+        }
+        if let Some(i) = self.index(x, y) {
+            let d = self.px[i];
+            if a == 255 {
+                self.px[i] = (c & 0x00FF_FFFF) | (d & 0xFF00_0000);
+                return;
+            }
+            let sa = a as u32 + (a >> 7) as u32;
+            let ia = 256 - sa;
+            let rb = (((d & 0x00FF_00FF) * ia + (c & 0x00FF_00FF) * sa) >> 8) & 0x00FF_00FF;
+            let g = (((d & 0x0000_FF00) * ia + (c & 0x0000_FF00) * sa) >> 8) & 0x0000_FF00;
+            self.px[i] = (d & 0xFF00_0000) | rb | g;
+        }
+    }
 }
 
 impl weather_fx::Surface for PaintSurface<'_> {
@@ -785,6 +868,10 @@ impl weather_fx::Surface for PaintSurface<'_> {
     #[inline]
     fn put_blended(&mut self, x: i32, y: i32, c: render::Color, cov: f32) {
         PaintSurface::put_blended(self, x, y, c, cov);
+    }
+    #[inline]
+    fn put_alpha(&mut self, x: i32, y: i32, c: render::Color, a: u8) {
+        PaintSurface::put_alpha(self, x, y, c, a);
     }
 }
 
@@ -824,6 +911,10 @@ pub struct FrameReader {
     /// nothing is racing and climb when one is).
     pub rejected: u64,
     pub frame: Frame,
+    /// B245: what the last successful poll changed in `frame.px`, in head
+    /// pixels; `None` = the whole head (a full copy). The X11/GNOME readers
+    /// send only these rectangles to the screen.
+    last_damage: Option<Vec<Rect>>,
 }
 
 unsafe impl Send for FrameReader {}
@@ -870,6 +961,7 @@ impl FrameReader {
             copied_px: 0,
             filled: false,
             frame: Frame::default(),
+            last_damage: None,
         };
         // Validate now so a bad file is an error at open, not a panic later.
         r.validate()?;
@@ -1029,6 +1121,7 @@ impl FrameReader {
             self.damage_rows(published, h)
         };
         self.copied_px = 0;
+        let mut damage_out: Option<Vec<Rect>> = None;
         unsafe {
             let src = std::slice::from_raw_parts(self.map.add(hdr.buf_off[published]) as *const u32, w * h);
             match rows {
@@ -1047,6 +1140,12 @@ impl FrameReader {
                         }
                         self.frame.px[y0 * w..y1 * w].copy_from_slice(&src[y0 * w..y1 * w]);
                         copied += y1 - y0;
+                        damage_out
+                            .get_or_insert_with(Vec::new)
+                            .push(Rect::new(0, y0 as i32, w as i32, y1 as i32));
+                    }
+                    if damage_out.is_none() {
+                        damage_out = Some(Vec::new());
                     }
                     self.copied_rows = copied;
                     self.copied_px = copied * w;
@@ -1063,6 +1162,7 @@ impl FrameReader {
                         self.copied_px += (x1 - x0) * (r.y1 - r.y0) as usize;
                     }
                     self.copied_rows = rows;
+                    damage_out = Some(list);
                 }
             }
         }
@@ -1081,7 +1181,19 @@ impl FrameReader {
         self.frame.fps = hdr.fps;
         self.frame.seq = seq;
         self.seq = seq;
+        self.last_damage = damage_out;
         true
+    }
+
+    /// B245: the rectangles the last successful `poll` changed (head pixels);
+    /// `None` = the whole head.
+    pub fn last_damage(&self) -> Option<&[Rect]> {
+        self.last_damage.as_deref()
+    }
+
+    /// The frame file this reader maps.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// The rows the writer says it changed in buffer `i` (B61). An unusable
@@ -2069,6 +2181,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// B269: the pooled copy writes what the serial one writes.
+    #[test]
+    fn a_pooled_copy_is_the_serial_one() {
+        let (fw, fh) = (900usize, 700usize);
+        let src: Vec<u32> = (0..fw * fh).map(|i| (i as u32).wrapping_mul(2_654_435_761)).collect();
+        let c = crate::slice::HeadCrop { x: 100, y: 37, w: 640, h: 611 };
+        let pool = render::par::Pool::new(4);
+        for rects in [
+            vec![Rect::new(0, 0, 640, 611)],
+            vec![Rect::new(3, 5, 600, 400), Rect::new(0, 399, 640, 401), Rect::new(17, 600, 18, 611)],
+        ] {
+            let (mut a, mut b) = (vec![7u32; 640 * 611], vec![7u32; 640 * 611]);
+            copy_rects(&mut a, 640, 611, &src, fw, &c, &rects, None);
+            copy_rects(&mut b, 640, 611, &src, fw, &c, &rects, Some(&pool));
+            assert!(a == b && a.iter().any(|&p| p != 7));
         }
     }
 }

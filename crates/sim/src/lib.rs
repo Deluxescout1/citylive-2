@@ -11,9 +11,18 @@
 //! per [`DECISION_PERIOD`] of sim time; construction is a set of timed events.
 
 pub mod civics;
+pub mod police;
+pub mod winopen;
+pub mod econ;
+pub mod city_stats;
 pub mod audit;
 pub mod parking;
 pub mod streetlife;
+pub mod littlelives;
+#[cfg(test)]
+mod littlelives_tests;
+#[cfg(test)]
+mod b252_tests;
 pub mod week;
 pub mod ending;
 mod ending_fx;
@@ -23,12 +32,28 @@ pub mod life;
 #[cfg(test)]
 mod life_tests;
 #[cfg(test)]
+mod demog_tests;
+#[cfg(test)]
 mod ending_tests;
 #[cfg(test)]
 mod week_tests;
 #[cfg(test)]
+mod theme_tests;
+mod routines_tests;
+pub mod works;
+#[cfg(test)]
 mod chronicle_tests;
 pub mod people;
+pub mod parklife;
+pub mod jobs;
+pub mod dayplan;
+pub mod trips;
+pub mod commute;
+#[cfg(test)]
+mod jobs_tests;
+#[cfg(test)]
+mod econ_tests;
+pub mod sidewalks;
 pub mod winlights;
 pub mod roads;
 pub mod settlers;
@@ -38,16 +63,55 @@ pub mod chronicle;
 pub mod timelapse;
 pub mod save;
 pub mod ageing;
+#[cfg(test)]
+mod city_stats_tests;
+pub mod arch;
 pub mod rail;
+pub mod fleet;
+pub mod demand;
+pub mod network;
+#[cfg(test)]
+mod network_tests;
+#[cfg(test)]
+mod fleet_tests;
+pub mod bends;
+pub mod riders;
 pub mod isles;
+pub mod waterrules;
+pub mod waterworks;
+#[cfg(test)]
+mod waterworks_tests;
 pub mod carculture;
 pub mod tech;
 pub mod traffic;
+pub mod closures;
+pub mod collide;
+pub mod glide;
+pub mod physics;
+pub mod avoid;
+pub mod emergency;
+pub mod junction;
+mod jam;
 pub mod transit;
+pub mod flights;
+pub mod airmotion;
+mod airways;
+pub mod wmm;
+pub mod airfield;
+pub mod airops;
 mod blocks;
 mod farms;
 pub mod reach;
+pub mod rooftops;
+pub mod nature;
+pub mod wildfire;
+pub mod firespread;
+#[cfg(test)]
+mod nature_tests;
+pub mod themesites;
+pub mod themelives;
 mod forever;
+pub mod skyline;
 
 use blocks::Blocks;
 use traffic::Traffic;
@@ -70,6 +134,35 @@ pub const DECISION_PERIOD: f64 = 3600.0;
 pub const PLOT_LANE_REACH: i32 = 9;
 /// Sim seconds a house takes, staked to finished (D37: 10-30 min at month pace).
 pub const HOUSE_SECONDS: f64 = 1200.0;
+
+/// D117: how many people one sim resident stands for.
+///
+/// The sim keeps counting residents ([`Sim::residents`], [`Sim::population`])
+/// and every growth, era, landmark, civics and tech threshold stays on those
+/// counts. What a person reads is the count times this: a town of 4 700
+/// residents reads as 470 000 people. One constant, so every place that shows
+/// people to the owner agrees, and one place to change the scale.
+pub const PEOPLE_PER_RESIDENT: u32 = 100;
+
+/// D117: a sim resident (or population) count as the number of people a
+/// reader is shown. Use this wherever a population is printed; never write
+/// `* 100` by hand.
+pub fn display_population(n: u32) -> u64 {
+    n as u64 * PEOPLE_PER_RESIDENT as u64
+}
+
+/// A people count as a reader sees it, with thousands separators ("78,400").
+pub fn format_people(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pace {
@@ -135,6 +228,17 @@ impl Era {
             Era::Town => 2,
             Era::City => 3,
             Era::Metropolis => 4,
+        }
+    }
+
+    /// The inverse of [`Era::index`] (B188: a saved train's build era).
+    pub fn from_index(i: u8) -> Era {
+        match i {
+            0 => Era::Settlement,
+            1 => Era::Village,
+            2 => Era::Town,
+            3 => Era::City,
+            _ => Era::Metropolis,
         }
     }
 
@@ -222,6 +326,7 @@ fn next_name(k: LotKind) -> &'static str {
         LotKind::CarWash => "car wash",
         LotKind::Dealership => "dealership",
         LotKind::Motel => "motel",
+        LotKind::ThemeSite => "set piece",
     }
 }
 
@@ -276,6 +381,13 @@ pub enum LotKind {
     Dealership,
     /// A roadside motel: rooms and the cars outside them (B59).
     Motel,
+    /// B243 round 2 (D212): ground a themed world reserves for a set piece (the
+    /// kingdom's keep, market square, great tree, mills, ruins, stone ring and
+    /// town wall; the megacity's plazas). `style` holds the piece
+    /// (`map::theme::PropKind::code`), `storeys` its growth stage (0 village,
+    /// 1 town, 2 city). Being a lot, nothing else is ever built on it; it holds
+    /// nobody and is never torn down.
+    ThemeSite,
 }
 
 impl LotKind {
@@ -304,6 +416,7 @@ impl LotKind {
                 | LotKind::CarWash
                 | LotKind::Dealership
                 | LotKind::Motel
+                | LotKind::ThemeSite
         )
     }
 
@@ -343,6 +456,7 @@ impl LotKind {
             // A kiosk block under the canopy: one storey reads best.
             LotKind::ChargingHub => 0,
             LotKind::Dealership | LotKind::Motel => 1,
+            LotKind::ThemeSite => 0,
         }
     }
 
@@ -371,6 +485,7 @@ impl LotKind {
             LotKind::CarWash => 3,
             LotKind::Dealership => 7,
             LotKind::Motel => 12,
+            LotKind::ThemeSite => 0,
         }
     }
 }
@@ -442,6 +557,7 @@ pub(crate) fn lot_kind_code(k: LotKind) -> u8 {
         LotKind::CarWash => 34,
         LotKind::Dealership => 35,
         LotKind::Motel => 36,
+        LotKind::ThemeSite => 51,
     }
 }
 
@@ -483,7 +599,8 @@ impl Lot {
             | LotKind::Landmark(_)
             | LotKind::CarPark
             | LotKind::CarParkDeck
-            | LotKind::ChargingHub => return 0,
+            | LotKind::ChargingHub
+            | LotKind::ThemeSite => return 0,
             LotKind::LogCabin => return 4,
             LotKind::GasStation => 2,
             LotKind::DriveThrough => 3,
@@ -506,6 +623,28 @@ impl Lot {
     pub fn covers(&self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+}
+
+/// B153a: the weather the wallpaper tells the sim (see [`Sim::set_sky`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkyNote {
+    /// Hail is falling (WMO 96/99).
+    pub hail: bool,
+    /// Glaze ice lying, 0..1.
+    pub glaze: f32,
+    /// 0 none, ~0.7 a blizzard, 1 a whiteout.
+    pub blizzard: f32,
+    /// Gale 0..1 from the gusts (40 km/h → 0, 100 km/h → 1).
+    pub gale: f32,
+    /// Heat 0..1 (30 °C → 0, 40 °C → 1).
+    pub heat: f32,
+    /// Bitter cold 0..1 (-5 °C → 0, -20 °C → 1).
+    pub cold: f32,
+    /// A thunderstorm.
+    pub storm: bool,
+    /// D140: the standing pack in cm, so people wade (slow, fewer trips) in
+    /// what they can see on the ground.
+    pub snow_cm: f32,
 }
 
 /// A ploughed field on the outskirts.
@@ -569,6 +708,12 @@ struct Firsts {
     /// Which landmarks have finished, one bit per [`landmarks::LandmarkKind`],
     /// in its `ALL` order — the feed tells each landmark once.
     landmarks_done: u32,
+    /// B195: the first roof garden, bar, pool deck or court has opened.
+    first_roof: bool,
+    /// B195: the last sim day the weekend's roofs were told (parties, the
+    /// sunbathers, the rain sending them in), one bit per kind. Not saved:
+    /// a reload in that very hour may tell it again.
+    roof_told: (i64, u8),
 }
 
 pub struct Sim {
@@ -607,6 +752,28 @@ pub struct Sim {
     acc: f64,
     step_index: u64,
     next_decision: f64,
+    /// B106 item 9 (D100): seconds added to the motion clock
+    /// ([`Sim::motion_time`]) to get the clock the day's routines follow (the
+    /// real local clock; 0 = the sim's own). Not saved.
+    pub clock_offset: f64,
+    /// B241 (D192): how far the growth clock (`time`) has run ahead of the
+    /// motion clock, in sim seconds. Growth runs at the pace scale; people,
+    /// vehicles, timetables and the day's routines run on
+    /// `time - motion_lag`, which advances at real speed (times `speed` and
+    /// the timelapse). Always 0 at the month pace (scale 1), so the month pace
+    /// is exactly the old single clock. Saved (v25).
+    pub motion_lag: f64,
+    /// B176 (D168): each pigeon flock's flush, eased over time (lot seed ->
+    /// eased scare, flight direction, smooth time it was last seen). The view
+    /// is otherwise a pure function of the clock, so without this a flock
+    /// teleported up to three tiles whenever the nearest walker stopped or set
+    /// off. Not saved: a flock that has not been seen for a moment just settles.
+    pub(crate) pigeon_ease: std::sync::Mutex<Vec<(u64, f32, (f32, f32), f64)>>,
+    /// B179: an advance that waits for the town to make room (B49: turbines,
+    /// poles, the farm) is planned again at this sim time, or sooner when the
+    /// town changes (`resume_streetworks`). Planning one is a whole-map search
+    /// (~40 us) and it ran every planning step. Not saved: a load looks at once.
+    pub(crate) tech_wait_until: f64,
     changes: BTreeSet<(i32, i32)>,
     /// Lane tiles waiting to be upgraded, with the sim time each one is due:
     /// the paving spreads along the street instead of switching at once.
@@ -630,6 +797,8 @@ pub struct Sim {
     pub traffic: Traffic,
     /// Cars parked in bays, the highway and its interchange (B59).
     pub cars: carculture::Cars,
+    /// B120: residents' commuting cars (derived; never saved).
+    pub commute: commute::Commute,
     /// Rail, trams, boats and planes (B31).
     pub rail: rail::Rail,
     /// Residents and their daily life (B43/D65).
@@ -637,11 +806,18 @@ pub struct Sim {
     /// The world's land (D66): temperate for now, set by the generation
     /// when the land roll arrives (B46 on lane/biome).
     pub biome: map::Biome,
+    /// B243 (D196): the world's theme (`None` = the realistic world). Rolled
+    /// once for a new world, saved (v26); an older save loads as `None`. Only
+    /// what the world wears changes; the growth sim is the same.
+    pub theme: map::Theme,
     /// The city's name (D68), chosen by the founders when the camp is struck;
     /// the settings app can override it for display.
     pub city_name: String,
     /// The story feed (D65): a bounded ring the tray reads newest first.
     pub story: story::Story,
+    /// B147/D127: the live newsroom — the city's dispatches, their priorities
+    /// and the pacing queue the tray's "city now" section shows.
+    pub newsroom: story::Newsroom,
     /// B51: the world's written history (typed entries, bounded, saved v16).
     pub chronicle: chronicle::Chronicle,
     /// One-shot story lines (the naming, the first cabin, the first street)
@@ -654,8 +830,16 @@ pub struct Sim {
     /// so a storm is announced once, not every tick (B48a).
     wx_kind: u8,
     wx_at: f64,
+    /// B207 r3: the winter play told for this snowfall (bit 0 the snowmen,
+    /// bit 1 the sledging), cleared when the snow is gone; and when a strike
+    /// on the tallest roof was last told (not saved: a reload may tell again).
+    play_told: u8,
+    strike_told_at: f64,
     /// Which holidays the feed has told already (one bit per [`Self::HOLIDAYS`]).
     holidays_told: u8,
+    /// D140: the standing snow pack in cm (saved, v22): a reload keeps its
+    /// winter, and the people wade in what is on the ground.
+    pub snow_cm: f32,
     /// Why `try_lot` refused (diagnostics).
     lot_reason: [u32; 8],
     /// B66: the map's land regions, to keep plots off land the streets cannot
@@ -679,11 +863,68 @@ pub struct Sim {
     pub ending: ending::State,
     /// B52: the economy, the government, the pollution and the incidents.
     pub civics: civics::Civics,
+    /// B124: the police department's book (crimes live now, counts, court).
+    pub police: police::Police,
+    /// B121: the businesses' books, the districts' fortunes and the city budget.
+    pub econ: econ::Econ,
+    /// Wall time of the last `econ_day`, microseconds (not saved).
+    pub econ_last_us: u64,
+    /// B128: the cumulative counters' bases for the "today" figures (saved v25).
+    pub(crate) stats_base: crate::city_stats::StatsBase,
+    /// B128: the last 30 sim days of vitals for the trend charts (saved v25).
+    pub(crate) stats_history: Vec<crate::city_stats::DaySample>,
     /// B77/D84: the real calendar date the city is living in, for the school
     /// terms (`week::school_holiday`). Not city state — the viewer's clock —
     /// so it is not saved.
     pub calendar: Option<(i32, u8, u8)>,
+    /// B230 (D185/D191): the world's architecture — the founders' style set,
+    /// a later set for newer districts and the parent cities. Saved (v25);
+    /// an older save is `WorldArch::LEGACY`, the pre-B230 look.
+    pub arch: map::arch::WorldArch,
+    /// B211: what the real calendar says about today in the city's country: the real
+    /// day of the week, a public holiday, school out, shops shut. `None` keeps the
+    /// sim's own week (tests, the spike). Not city state, not saved.
+    pub day_rules: Option<DayRules>,
+    /// B251/D207: living nature — rewilding plots and the woods' own life
+    /// (saved v33).
+    pub(crate) nature: nature::Nature,
 }
+
+/// B211: the real calendar's verdict on today, set by the presenter from
+/// `world::pubhol` and `world::school`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DayRules {
+    /// The real day of the week, 0 = Sunday.
+    pub weekday: u8,
+    /// A public holiday in the city's country and region.
+    pub public_holiday: bool,
+    /// The ordinary shops are shut today by law (Sunday or a public holiday, in a
+    /// country with such a rule).
+    pub shops_shut: bool,
+    /// School is out for a term holiday (weekends and public holidays aside).
+    pub school_off: bool,
+}
+
+impl DayRules {
+    /// The weekday the town lives today: a public holiday is a Sunday where the
+    /// shops are shut, a Saturday (shops open, no commute, no school) where they
+    /// are not; any other day is itself.
+    pub fn effective_weekday(&self) -> u8 {
+        if self.public_holiday && (1..=5).contains(&self.weekday) {
+            if self.shops_shut { 0 } else { 6 }
+        } else {
+            self.weekday
+        }
+    }
+}
+
+/// B138 round 7: the bank a pad may stand under at its rim (round 6 had 1). Picked by lot counts and the frames, see H138; T82 draws a
+/// graded bank cleanly to this depth (a level is 12 px), so a plot under it is a
+/// hillside house, not a half-buried one. Deeper than this is a cut a building
+/// would sit in.
+pub const PIT_ALLOW: i32 = 8;
+/// Each tile further out may stand this many levels higher still.
+pub const PIT_STEP: i32 = 1;
 
 impl Sim {
     /// Tell the sim which frame the viewer is showing (B31b): the camera origin
@@ -694,6 +935,8 @@ impl Sim {
             return;
         }
         self.viewport = (ox, oy, fb_w, fb_h);
+        // B98: the picture decides which track ends need a tunnel portal.
+        self.rail.portals_ready = false;
         // The marina and the port are the two things sited *by* the frame: if
         // the viewer's camera is not the guessed one, put them where they can
         // actually be seen (B31b item 3).
@@ -743,7 +986,7 @@ impl Sim {
             return false;
         }
         let (_, oy, _, _) = self.viewport;
-        let sy = oy + (x + y) * map::iso_consts::HALF_H;
+        let sy = oy + (x + y) * map::iso_consts::half_h();
         sy < self.horizon_px + self.back_belt_px
     }
 
@@ -754,7 +997,7 @@ impl Sim {
             return false;
         }
         let (_, oy, _, _) = self.viewport;
-        oy + (x + y) * map::iso_consts::HALF_H < self.horizon_px + margin
+        oy + (x + y) * map::iso_consts::half_h() < self.horizon_px + margin
     }
 
     /// B99: how many storeys can stand on a plot whose back corner is `(x, y)`
@@ -766,7 +1009,7 @@ impl Sim {
             return u8::MAX;
         }
         let (_, oy, _, _) = self.viewport;
-        let sy = oy + (x + y) * map::iso_consts::HALF_H;
+        let sy = oy + (x + y) * map::iso_consts::half_h();
         let room = sy - self.horizon_px - 12;
         (room / 10).clamp(1, 250) as u8
     }
@@ -789,7 +1032,7 @@ impl Sim {
         let top = self.horizon_px + margin;
         let (_, oy, _, _) = self.viewport;
         tiles.iter().all(|&(x, y)| {
-            let sy = oy + (x + y) * map::iso_consts::HALF_H;
+            let sy = oy + (x + y) * map::iso_consts::half_h();
             sy >= top
         })
     }
@@ -800,14 +1043,33 @@ impl Sim {
         if !self.rail.planned {
             return;
         }
+        // B262: a river blocked by an older save's works heals on load.
+        self.heal_waterworks();
+        // B247 (H203 #20): a port or a marina that is still in the picture
+        // stays where it is. The frame is not in the save, so every load is a
+        // "new" frame: the port was sited afresh among the lots built since,
+        // and `clear_port_plots` pulled down five of them (a park, terraces,
+        // a car wash) and their people at every restart (islands seed 3333:
+        // 223 lots saved, 218 back). Only what has left the frame moves.
+        let in_pic = |s: &Self, z: crate::rail::Zone| {
+            let (cx, cy) = (z.x + z.w / 2, z.y + z.h / 2);
+            s.in_frame(cx, cy, s.map.at(cx, cy).min_level() as i32 * 6, 56)
+        };
+        let keep_port = self.rail.port.is_some_and(|z| in_pic(self, z));
+        let keep_marina = self.rail.marina.is_some_and(|z| in_pic(self, z));
+        if !keep_marina {
+            self.rail.marina = None;
+            if self.map.ocean.is_some() {
+                self.rail.marina = self.marina_zone(4);
+            }
+        }
+        if keep_port {
+            return;
+        }
         self.rail.containers.clear();
         self.rail.port = None;
         // B61d: a freshly declared frame re-opens the search immediately.
         self.rail.port_tried = 0.0;
-        self.rail.marina = None;
-        if self.map.ocean.is_some() {
-            self.rail.marina = self.marina_zone(4);
-        }
         if self.era() >= Era::City {
             self.rail.port = self.waterfront_zone(District::Industrial, 6, true);
             if let Some(p) = self.rail.port {
@@ -833,8 +1095,8 @@ impl Sim {
     /// margins keep a waterfront clear of the frame's edge.
     pub fn in_frame(&self, x: i32, y: i32, z: i32, margin: i32) -> bool {
         let (ox, oy, w, h) = self.viewport;
-        let sx = ox + (x - y) * map::iso_consts::HALF_W;
-        let sy = oy + (x + y) * map::iso_consts::HALF_H - z;
+        let sx = ox + (x - y) * map::iso_consts::half_w();
+        let sy = oy + (x + y) * map::iso_consts::half_h() - z;
         sx >= margin && sx <= w - margin && sy >= margin && sy <= h - margin
     }
 
@@ -857,10 +1119,45 @@ impl Sim {
         focus: (f32, f32),
         biome: Option<map::Biome>,
     ) -> Self {
+        // B223 (D185): `CITYLIVE_WORLDGEN=2` builds every new world from a rolled
+        // recipe (the landform generator). Off by default until the look stage
+        // lands, so the product and every seed-pinned test keep the old land.
+        if worldgen2() {
+            let recipe = map::WorldRecipe::roll(seed, biome);
+            return Self::with_focus_recipe(seed, pace, w, h, focus, recipe);
+        }
         // B61: a frame too small to hold a world is clamped up to the smallest
         // one that can be generated, instead of aborting in the generator.
         let (w, h) = (w.max(map::MIN_SIDE), h.max(map::MIN_SIDE));
         let map = map::generate_with(seed, w, h, biome).expect("a map at its minimum size");
+        Self::founded_on(seed, pace, w, h, focus, map, biome)
+    }
+
+    /// B223: a fresh world built from a recipe (its land, landform, water and
+    /// features). A legacy recipe gives exactly the world `with_focus_in` does.
+    pub fn with_focus_recipe(
+        seed: u64,
+        pace: Pace,
+        w: i32,
+        h: i32,
+        focus: (f32, f32),
+        recipe: map::WorldRecipe,
+    ) -> Self {
+        let (w, h) = (w.max(map::MIN_SIDE), h.max(map::MIN_SIDE));
+        let land = recipe.land;
+        let map = map::try_generate_recipe(seed, w, h, &recipe, true).expect("a map at its minimum size");
+        Self::founded_on(seed, pace, w, h, focus, map, Some(land))
+    }
+
+    fn founded_on(
+        seed: u64,
+        pace: Pace,
+        w: i32,
+        h: i32,
+        focus: (f32, f32),
+        map: map::TileMap,
+        biome: Option<map::Biome>,
+    ) -> Self {
         // The land may have been overridden (`--biome`): the name and the
         // founders' naming follow the *actual* land the world holds.
         let (biome, city_name) = if let Some(b) = biome {
@@ -874,9 +1171,20 @@ impl Sim {
         sim.changes.clear();
         sim.biome = biome;
         sim.city_name = city_name;
+        sim.arch = map::arch::WorldArch::pick(seed, biome);
         sim.ending = ending::State::plan(seed, &sim.map);
         sim.focus = focus;
         sim.found();
+        // B243: about one new world in seven is themed (its own hash stream,
+        // so nothing above moves).
+        // Round 2 (D212): a megacity wants a plain or a coast, so the roll
+        // is told whether the sea is in the frame.
+        let coast = sim.map.tiles.iter().any(|t| t.is_water())
+            && (0..sim.map.h).step_by(2).any(|y| {
+                (0..sim.map.w).step_by(2).any(|x| sim.map.water_kind(x, y) == map::WaterKind::Sea)
+            });
+        let theme = map::Theme::roll_on(seed, biome, coast);
+        sim.set_theme(theme);
         // B80 (D84): the farms the town will grow into (laid at the first step,
         // when the frame they must fill is known).
         sim.countryside_pending = true;
@@ -884,7 +1192,12 @@ impl Sim {
     }
 
     pub fn new(seed: u64, pace: Pace, w: i32, h: i32) -> Self {
-        let map = generate(seed, w, h);
+        Self::new_on(seed, pace, w, h, generate(seed, w, h))
+    }
+
+    /// `Sim::new` on a map the caller made (B302 r2: a test pins its world to
+    /// the pre-B302 ground with `WorldRecipe::legacy`).
+    pub(crate) fn new_on(seed: u64, pace: Pace, w: i32, h: i32, map: map::TileMap) -> Self {
         let biome = map.biome;
         let city_name = story::city_name(seed, biome);
         let ending = ending::State::plan(seed, &map);
@@ -907,6 +1220,10 @@ impl Sim {
             acc: 0.0,
             step_index: 0,
             next_decision: DECISION_PERIOD,
+            clock_offset: 0.0,
+            motion_lag: 0.0,
+            pigeon_ease: std::sync::Mutex::new(Vec::new()),
+            tech_wait_until: 0.0,
             changes: BTreeSet::new(),
             wear: Vec::new(),
             wear_keys: Vec::new(),
@@ -920,18 +1237,24 @@ impl Sim {
             blocks: Blocks::default(),
             traffic: Traffic::default(),
             cars: carculture::Cars::default(),
+            commute: commute::Commute::default(),
             rail: rail::Rail::default(),
             people: people::People::default(),
             biome,
+            theme: map::Theme::None,
             city_name,
             story: story::Story::default(),
+            newsroom: story::Newsroom::default(),
             chronicle: chronicle::Chronicle::default(),
             firsts: Firsts::default(),
             pop_milestone: 0,
             family_story_at: 0.0,
             wx_kind: 0,
             wx_at: 0.0,
+            play_told: 0,
+            strike_told_at: f64::NEG_INFINITY,
             holidays_told: 0,
+            snow_cm: 0.0,
             lot_reason: [0; 8],
             reach: reach::Reach::default(),
             aimed_at_river: false,
@@ -943,9 +1266,19 @@ impl Sim {
             back_belt_px: 0,
             ending,
             civics: civics::Civics::default(),
+            police: police::Police::new(),
+            econ: econ::Econ::default(),
+            econ_last_us: 0,
+            stats_base: crate::city_stats::StatsBase::default(),
+            stats_history: Vec::new(),
             calendar: None,
+            arch: map::arch::WorldArch::pick(seed, biome),
+            day_rules: None,
+            nature: nature::Nature::default(),
         };
         sim.found();
+        // B147: the newsroom's pacing is in real seconds.
+        sim.newsroom.set_scale(pace.scale());
         sim
     }
 
@@ -966,13 +1299,122 @@ impl Sim {
     /// wallpaper starts a saved city at whatever time it was saved, and a rush
     /// hour is what makes the traffic measurable).
     pub fn set_clock_hour(&mut self, hour: f64) {
-        let day = (self.time / 86400.0).floor();
-        self.time = day * 86400.0 + hour.clamp(0.0, 23.99) * 3600.0;
+        // B241: the hour is the motion clock's (the clock the day follows);
+        // the growth clock moves by the same amount, as it always did.
+        let m = self.motion_time();
+        let day = (m / 86400.0).floor();
+        self.time += day * 86400.0 + hour.clamp(0.0, 23.99) * 3600.0 - m;
         // A pinned clock is exactly that instant: the smooth clock (D71) must
         // not carry a leftover fraction from the last planning step, or a test
         // that pins 17:30 would draw 17:30:09.
         self.acc = 0.0;
         self.next_decision = self.time + 60.0;
+    }
+
+    /// B106 item 9 (D100): make the city's time of day the real local clock
+    /// (`local_hour`, 0..24). Growth still runs at the pace; only who is out,
+    /// the traffic, the lights and the sea follow the real hour. The offset is
+    /// the nearest alignment, so the calendar day changes at the real midnight
+    /// give or take half a day.
+    ///
+    /// B176 (D168): the offset is taken against the **smooth** clock, because
+    /// that is the clock everything drawn is posed off (`people_view` uses
+    /// `smooth_time() + clock_offset`). Against the planning-step clock the drawn
+    /// hour ran up to a whole planning step (20 s) ahead of the real one and
+    /// snapped back at every step, so every walker on the street jumped back by
+    /// 20 s of walking every 20 s.
+    pub fn set_real_clock(&mut self, local_hour: f64) {
+        let tod = self.motion_smooth().rem_euclid(86400.0);
+        let want = local_hour.rem_euclid(24.0) * 3600.0;
+        self.clock_offset = (want - tod + 43200.0).rem_euclid(86400.0) - 43200.0;
+    }
+
+    /// B280 (T191): follow the real local clock (`local_hour`, 0..24, with its fractions of a second) without ever
+    /// stepping the hour the people are posed off. Call it before the `advance_with_real(real_dt, sim_dt)` of the same
+    /// turn: the hour then moves by `real_dt` (the same smoothed time the cars and trains move by, whatever the
+    /// growth speed), and what it is off by is worked off at [`Self::CLOCK_SLEW`] of real time. Within
+    /// [`Self::CLOCK_SLACK`] nothing is worked off (the paced motion trails the wall clock by up to 0.1 s on purpose); past
+    /// [`Self::CLOCK_SNAP`] (a start, a sleep, a clock change) it is set at once.
+    ///
+    /// `set_real_clock` pins the hour outright. Fed a clock of whole seconds thirty times a second it held every
+    /// resident still for a second and then moved them all a second's walk in one frame.
+    pub fn follow_real_clock(&mut self, local_hour: f64, real_dt: f64, sim_dt: f64) {
+        let tod = self.motion_smooth() + self.clock_offset;
+        let want = local_hour * 3600.0;
+        // The shorter way round the day (not across its date, as `set_real_clock`).
+        let err = (want - tod + 43200.0).rem_euclid(86400.0) - 43200.0;
+        if !err.is_finite() || !real_dt.is_finite() || !sim_dt.is_finite() {
+            return;
+        }
+        if err.abs() > Self::CLOCK_SNAP {
+            return self.set_real_clock(local_hour);
+        }
+        let slew = if err.abs() > Self::CLOCK_SLACK { err.signum() * (real_dt.max(0.0) * Self::CLOCK_SLEW).min(err.abs() - Self::CLOCK_SLACK) } else { 0.0 };
+        self.clock_offset += real_dt.max(0.0) - sim_dt.max(0.0) + slew;
+    }
+
+    /// See [`Self::follow_real_clock`], seconds.
+    pub const CLOCK_SNAP: f64 = 5.0;
+    pub const CLOCK_SLACK: f64 = 0.25;
+    pub const CLOCK_SLEW: f64 = 0.05;
+
+    /// Back to the sim's own clock.
+    /// B211: Monday to Friday and not a public holiday (the town's working day).
+    pub fn is_workday(&self) -> bool {
+        let w = self.weekday();
+        w > 0.0 && w < 6.0
+    }
+
+    /// B211: tell the town what the real calendar says about today.
+    pub fn set_day_rules(&mut self, rules: Option<DayRules>) {
+        self.day_rules = rules;
+    }
+
+    pub fn set_real_clock_off(&mut self) {
+        self.clock_offset = 0.0;
+    }
+
+    /// B273: the clock the signals and the crossings' turns run on: the smooth
+    /// motion clock. `motion_time` stands still between planning steps and then
+    /// jumps 20 s, longer than a whole green: every light on the wallpaper read
+    /// red for good, because each handover's green was skipped whole.
+    pub(crate) fn live_clock(&self) -> f64 {
+        self.motion_smooth()
+    }
+
+    /// Is it the walkers' turn at the crossing `tile` (eight seconds in every
+    /// twenty, each crossing at its own offset)?
+    pub(crate) fn walkers_turn(&self, tile: (i32, i32)) -> bool {
+        let off = ((tile.0 * 7 + tile.1 * 13).rem_euclid(20)) as f64;
+        (self.live_clock() + off).rem_euclid(20.0) >= 12.0
+    }
+
+    /// The clock the day's routines follow, in seconds (B241: the motion
+    /// clock, so a routine day lasts a real day at every pace).
+    pub fn clock(&self) -> f64 {
+        self.motion_time() + self.clock_offset
+    }
+
+    /// B241 (D192): the motion clock at the last planning step, in sim
+    /// seconds: what people, vehicles, signals and timetables run on. It
+    /// advances at real speed (times `speed`/timelapse) whatever the pace;
+    /// the growth clock (`time`) advances at the pace scale. Equal to `time`
+    /// at the month pace.
+    pub fn motion_time(&self) -> f64 {
+        self.time - self.motion_lag
+    }
+
+    /// B241: the motion clock as the renderer sees it (the last planning step
+    /// plus the motion accumulated since). Everything drawn moving is posed
+    /// off this; equal to [`Sim::smooth_time`] at the month pace.
+    pub fn motion_smooth(&self) -> f64 {
+        self.time - self.motion_lag + self.acc / self.pace.scale()
+    }
+
+    /// The hour of the city's day, 0..24 (the real local hour when D100's
+    /// clock is on).
+    pub fn hod(&self) -> f64 {
+        (self.clock() / 3600.0).rem_euclid(24.0)
     }
 
     pub fn era(&self) -> Era {
@@ -1003,6 +1445,9 @@ impl Sim {
     /// People who live in the city: finished homes only (an office block is
     /// jobs, not residents — B26b: counting workplaces as population made the
     /// eras jump a whole step in a day).
+    ///
+    /// D117: this is a **sim count**. What a reader is shown is
+    /// [`display_population`] of it.
     pub fn residents(&self) -> u32 {
         self.lots
             .iter()
@@ -1029,12 +1474,18 @@ impl Sim {
 
     /// Change the growth pace of a running city (B37: the settings file).
     pub fn set_pace(&mut self, pace: Pace) {
+        // B241: the growth seconds still pending are read at the new scale
+        // from now on; keep the motion clock where it is.
+        self.motion_lag += self.acc / pace.scale() - self.acc / self.pace.scale();
         self.pace = pace;
+        // B147: the newsroom paces its dispatches in real seconds, so it has to
+        // know how fast the city's clock runs.
+        self.newsroom.set_scale(pace.scale());
     }
 
     /// B72: is the city in its weekend? (The people's own days follow this.)
     pub fn is_weekend(&self) -> bool {
-        let wd = ((self.time / 86400.0) + 3.0).rem_euclid(7.0);
+        let wd = ((self.motion_time() / 86400.0) + 3.0).rem_euclid(7.0);
         wd < 1.0 || wd >= 6.0
     }
 
@@ -1060,6 +1511,10 @@ impl Sim {
             x.len() * (std::mem::size_of::<K>() + 40)
         }
         let mut out: Vec<(&'static str, usize)> = vec![
+            (
+                "sim: nature",
+                map_of(&self.nature.cells) + self.nature.cover_len() + self.nature.fire.mem_bytes(),
+            ),
             (
                 "sim: map + planning",
                 v(&self.map.tiles)
@@ -1157,39 +1612,88 @@ impl Sim {
 
     /// Advance by real seconds (scaled by the pace), in fixed planning steps.
     pub fn advance(&mut self, real_seconds: f64) {
+        self.advance_with_real(real_seconds, real_seconds);
+    }
+
+    /// Advance the real-time world-life clock by raw `real_seconds` and the
+    /// simulation clock by `sim_real_seconds * pace.scale()` in fixed planning steps.
+    /// Fast-forwards (`run_to`) and catch-ups pass `0.0` for `real_seconds` so
+    /// pace, speed multipliers and catch-up never shorten a world's real lifespan.
+    pub fn advance_with_real(&mut self, real_seconds: f64, sim_real_seconds: f64) {
         self.maybe_seed_countryside();
         // A NaN/inf/negative interval (a bad `speed` in the config, a clock
         // step) would poison `acc`: NaN stalls the sim for good, inf never
         // leaves the loop below.
-        if !real_seconds.is_finite() || real_seconds <= 0.0 {
+        let real_add = if real_seconds.is_finite() && real_seconds > 0.0 {
+            real_seconds
+        } else {
+            0.0
+        };
+        let sim_add = if sim_real_seconds.is_finite() && sim_real_seconds > 0.0 {
+            sim_real_seconds * self.pace.scale()
+        } else {
+            0.0
+        };
+        if real_add == 0.0 && sim_add == 0.0 {
             return;
         }
-        self.acc += real_seconds * self.pace.scale();
+        self.acc += sim_add;
+        if sim_add == 0.0 {
+            self.ending.real_secs += real_add;
+            self.ending_step();
+            return;
+        }
+        let total_sim = self.acc.max(1e-12);
+        let mut real_rem = real_add;
         loop {
             let step = self.next_step();
             if self.acc < step {
                 break;
             }
             self.acc -= step;
+            // B241 (D192): a growth step of `step` is `step / scale` of motion;
+            // the rest is growth running ahead (exactly 0 at the month pace).
+            self.motion_lag += step - step / self.pace.scale();
+            if real_rem > 0.0 {
+                let take = (real_add * (step / total_sim)).min(real_rem);
+                self.ending.real_secs += take;
+                real_rem -= take;
+            }
             self.step(step);
+        }
+        if real_rem > 0.0 {
+            self.ending.real_secs += real_rem;
+        }
+        // B120: a new day brings new plans.
+        if !self.people.list.is_empty()
+            && (self.people.plans_day != self.plan_day()
+                || self.people.plans.len() != self.people.list.len())
+        {
+            self.settle_plans();
         }
     }
 
     /// The sim clock as the renderer sees it: the last planning step plus the
     /// time accumulated since (B40 — settler legs interpolate off this, so a
     /// walker moves every frame instead of jumping a planning step at a time).
+    ///
+    /// B241 (D192): this is the **growth** clock (it runs at the pace scale).
+    /// People, vehicles and anything else that moves are posed off
+    /// [`Sim::motion_smooth`].
     pub fn smooth_time(&self) -> f64 {
         self.time + self.acc
     }
 
-    /// Catch up to `t` sim seconds. Identical to running live to `t`.
-    /// Catch up to `t` sim seconds. Defined as one long `advance`, so a long
-    /// catch-up and many small advances take exactly the same steps (B40: the
-    /// settlement tick changes size mid-run, and two steppers that disagree
-    /// about where the change lands drift apart).
+    /// Real elapsed seconds since founding (updated continuously from raw real time).
+    pub fn smooth_ending_time(&self) -> f64 {
+        self.ending.real_secs
+    }
+
+    /// Fast-forward sim time to `t` sim seconds without advancing the real-time
+    /// world-life clock (`ending.real_secs`).
     pub fn run_to(&mut self, t: f64) {
         if t > self.time {
-            self.advance((t - self.time) / self.pace.scale());
+            self.advance_with_real(0.0, (t - self.time) / self.pace.scale().max(1e-9));
         }
     }
 
@@ -1214,6 +1718,8 @@ impl Sim {
         self.last_dt = dt;
         self.time += dt;
         self.step_index += 1;
+        // B147: release the dispatches the pacing queue has been holding.
+        self.newsroom.pump(self.time);
         self.walk_step();
         self.settlers_step();
         self.settlers_story();
@@ -1222,14 +1728,23 @@ impl Sim {
         // the lots and a compare against what they wore last hour.
         if self.time + 1e-9 >= self.next_decision {
             self.ageing_step();
+            self.rooftop_story();
+            self.theme_story();
+            self.giant_story();
         }
         self.streetworks_step();
         self.tech_step();
+        // B188: the depot's hourly look at the fleet.
+        self.depot_step();
         self.civics_step();
         self.apply_upgrades();
         self.ending_step();
+        // B251: land the city let go of, and the woods' hourly life.
+        self.nature_step();
         if self.time + 1e-9 >= self.next_decision {
             self.next_decision += DECISION_PERIOD;
+            self.heal_footprints();
+            self.lay_door_footbridges();
             let t0 = std::time::Instant::now();
             self.decide();
             let us = t0.elapsed().as_micros() as u64;
@@ -1436,9 +1951,26 @@ impl Sim {
 
     /// How busy the village is at this hour, 0..1: mornings and evenings are
     /// the rush, the small hours are quiet, Sunday morning belongs to church.
+    /// The day it reads is the city's own — B241: the motion clock, the clock
+    /// the people are drawn on.
     fn activity(&self) -> f64 {
-        let hod = (self.time / 3600.0).rem_euclid(24.0);
-        let weekday = ((self.time / 86400.0) + 3.0).rem_euclid(7.0) < 1.0; // Sunday
+        self.activity_at(self.hod(), ((self.motion_time() / 86400.0) + 3.0).rem_euclid(7.0) < 1.0)
+    }
+
+    /// B241 (D192): the same curve on the **growth** clock — the hour and the
+    /// weekday the growth calendar is at. The desire paths a town paves are
+    /// growth (wear accumulates per growth day and the planner paves it), so
+    /// they keep the growth day's rhythm they always had: at the day pace the
+    /// wear must not read a real hour and hand back a different town.
+    fn growth_activity(&self) -> f64 {
+        self.activity_at(
+            (self.time / 3600.0).rem_euclid(24.0),
+            ((self.time / 86400.0) + 3.0).rem_euclid(7.0) < 1.0, // Sunday
+        )
+    }
+
+    fn activity_at(&self, hod: f64, sunday: bool) -> f64 {
+        let weekday = sunday;
         let base: f64 = if (7.0..=9.0).contains(&hod) {
             1.0
         } else if (12.0..=13.0).contains(&hod) {
@@ -1514,6 +2046,10 @@ impl Sim {
     /// and a slow fade on everything else. No walker is simulated individually
     /// during catch-up — the trips are the cached routes scaled by the hour, so
     /// a hundred days of catch-up cost the same per step as one minute.
+    ///
+    /// B241 (D192): the wear is **growth** (it is what the planner paves), so
+    /// the hour it is scaled by is the growth calendar's
+    /// ([`Sim::growth_activity`]), not the real day the walkers are drawn on.
     fn walk_step(&mut self) {
         if self.routes.is_empty() {
             return;
@@ -1522,7 +2058,7 @@ impl Sim {
         if self.step_index % 3 != 0 {
             return;
         }
-        let act = self.activity() as f32;
+        let act = self.growth_activity() as f32;
         if act < 0.05 {
             return;
         }
@@ -1760,11 +2296,15 @@ impl Sim {
         use people::JobKind;
         let mut homes = Vec::new();
         let mut jobs = Vec::new();
-        for l in self.lots.iter().filter(|l| l.finished()) {
+        let mut job_at: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+        for (li, l) in self.lots.iter().enumerate().filter(|(_, l)| l.finished()) {
             let beds = match l.kind {
                 LotKind::House | LotKind::LogCabin => 4,
                 LotKind::Townhouse => 2 * l.storeys.max(1) as u32,
                 LotKind::Apartment => 3 * l.storeys.max(1) as u32,
+                // B155: the upper floors of a downtown tower are flats (a tower
+                // that replaces an apartment block keeps people living there).
+                LotKind::Tower => l.storeys.max(2) as u32,
                 _ => 0,
             };
             if beds > 0 {
@@ -1775,19 +2315,32 @@ impl Sim {
                     capacity: beds,
                 });
             }
-            let kind = match l.kind {
-                LotKind::Office | LotKind::Tower => JobKind::Office,
-                LotKind::Industry => JobKind::Factory,
-                LotKind::Shop | LotKind::Store => JobKind::Shop,
-                LotKind::Landmark(crate::landmarks::LandmarkKind::School) => JobKind::School,
-                LotKind::Landmark(_) => JobKind::Office,
-                _ => continue,
-            };
+            let Some(kind) = jobs::kind_of_lot(l.kind) else { continue };
+            // B121: a business that has closed employs nobody; one that has
+            // expanded has more seats.
+            let Some(capacity) = self.econ_job_capacity(l, jobs::capacity_of(l, kind)) else { continue };
+            // B194 r6: a job is a door (`Person::job`), so two businesses whose
+            // doors meet on the same tile (a factory each side of a one-tile
+            // street) are one employer: the same trade adds its seats to the
+            // first, another trade cannot hire there (it would share the
+            // first's staff count and overfill both).
+            let door = people::door_tile(l);
+            if let Some(&i) = job_at.get(&door) {
+                let j: &mut people::JobSlot = &mut jobs[i];
+                if j.kind == kind {
+                    j.capacity += capacity;
+                }
+                continue;
+            }
+            job_at.insert(door, jobs.len());
             jobs.push(people::JobSlot {
                 x: l.x,
                 y: l.y,
-                door: people::door_tile(l),
+                door,
                 kind,
+                lot: li as u32,
+                capacity,
+                wage_band: jobs::wage_band_of(l, kind),
             });
         }
         // B80: a few farm jobs, not one per field of a countryside of farms.
@@ -1797,9 +2350,109 @@ impl Sim {
                 y: f.y,
                 door: (f.x, f.y),
                 kind: JobKind::Farm,
+                lot: u32::MAX,
+                capacity: 6,
+                wage_band: 0,
             });
         }
+        // B172 (D163): the city's own works: building crews, woodcutters,
+        // gardeners and street crews, so nobody who wants work idles.
+        let taken: BTreeSet<(i32, i32)> = jobs.iter().map(|j| j.door).collect();
+        jobs.extend(
+            works::city_works(&self.map, &self.lots, self.people.living(), self.motor_traffic())
+                .into_iter()
+                .filter(|j| !taken.contains(&j.door)),
+        );
         (homes, jobs)
+    }
+
+    /// B120: make everybody's plan for the clock's day anew (a load, tests).
+    pub fn refresh_plans(&mut self) {
+        self.plans_for_the_day(None);
+    }
+
+    /// B281: the hourly sync and the turn of the day: the plans of today that
+    /// are under way stand (see `People::make_plans`).
+    pub(crate) fn settle_plans(&mut self) {
+        self.plans_for_the_day(Some(self.hod() as f32));
+    }
+
+    fn plans_for_the_day(&mut self, settled: Option<f32>) {
+        let world = people::World {
+            map: &self.map,
+            lots: &self.lots,
+            fields: &self.fields,
+            seed: self.seed,
+            motor: self.motor_traffic(),
+        };
+        let day = self.plan_day();
+        let weekday = (day + 3).rem_euclid(7) as u32;
+        // B252: the venue list of the last sync (the one the routes and the
+        // nearest-three table were made against).
+        let venues = self.people.venues_for(&world);
+        let school_open = self.school_in_session();
+        self.people.make_plans(&world, &venues, day, weekday, school_open, settled);
+    }
+
+    /// B120: rebuild what the people layer derives (trip routes, who drives,
+    /// today's plans) without touching the roster: a load calls it, so a
+    /// reloaded city draws the same commute as the one that was saved.
+    pub fn rebuild_people_derived(&mut self) {
+        if self.people.list.is_empty() {
+            return;
+        }
+        let (_, jobs) = self.people_slots();
+        {
+            let world = people::World {
+                map: &self.map,
+                lots: &self.lots,
+                fields: &self.fields,
+                seed: self.seed,
+                motor: self.motor_traffic(),
+            };
+            let venues = self.people.plan_venues(&world);
+            self.people.plan_trip_routes(&world, &venues);
+        }
+        self.set_car_mode(&jobs);
+        self.refresh_plans();
+    }
+
+    /// The clock's day (the day the plans are for).
+    pub fn plan_day(&self) -> i64 {
+        ((self.motion_time() + self.clock_offset) / 86400.0).floor() as i64
+    }
+
+    /// B120: the labour count: employed, unemployed and staff per trade.
+    pub fn job_stats(&self) -> jobs::JobStats {
+        let (_, jobs) = self.people_slots();
+        self.people.job_stats(&jobs)
+    }
+
+    /// B120: the employers of the finished city (D118).
+    pub fn employers(&self) -> Vec<people::Employer> {
+        self.people_slots().1
+    }
+
+    /// B155: drop the dead and the departed from the roster and move every
+    /// resident id that is held elsewhere (the mayor, cars, commutes) with it.
+    pub fn compact_people(&mut self) {
+        let keep: Vec<u32> = self.civics.mayor.map(|m| m.id).into_iter().collect();
+            let map = self.people.compact(&keep);
+            // Everything else that holds a resident's id follows the move.
+            let re = |i: Option<u32>| i.and_then(|i| map.get(i as usize).copied()).filter(|&n| n != u32::MAX);
+            for v in self.traffic.vehicles.iter_mut() {
+                v.person = re(v.person);
+                if let Some(sl) = v.slot.as_mut() {
+                    sl.person = re(sl.person);
+                }
+            }
+            for pk in self.cars.parked.iter_mut() {
+                pk.slot.person = re(pk.slot.person);
+            }
+            self.commute.remap(&map);
+            if let Some(m) = self.civics.mayor.as_mut() {
+                m.id = map.get(m.id as usize).copied().filter(|&i| i != u32::MAX).unwrap_or(0);
+            }
     }
 
     /// Keep the resident list in step with the city (D65). Runs on the hourly
@@ -1808,28 +2461,47 @@ impl Sim {
     /// rest of the sim already uses.
     pub fn sync_people(&mut self) {
         let (homes, jobs) = self.people_slots();
-        let target = self.residents();
+        // B155: the beds the city offers, towers' flats included.
+        let target = homes.iter().map(|h| h.capacity).sum::<u32>().max(self.residents());
         self.people.econ_slump = self.in_slump();
+        // B155: the roster keeps the dead and the departed so ids stay put, but
+        // not forever: past a margin they are dropped (an old save whose
+        // roster filled up heals here on its first hour).
+        if self.people.list.len() > self.people.living() + (self.people.living() / 2).max(600) {
+            self.compact_people();
+        }
         let world = people::World {
             map: &self.map,
             lots: &self.lots,
             fields: &self.fields,
             seed: self.seed,
+            motor: false,
         };
         let day = (self.time / 86400.0).floor() as i64;
         let arrivals = self.people.sync(&world, target, &homes, &jobs, day);
         // B48: a day's worth of lives (births, weddings, funerals, moves), the
         // trucks for the households that arrived, and the lines whose scene
         // has begun. All planning-step work; nothing here runs per frame.
-        self.people.life_pass(&world, &homes, self.time);
+        //
+        // B241 (D192): the roster pass stays on the growth clock (a life year
+        // is growth), but every **scene** it schedules is drawn by the
+        // motion clock (`scene_figures` is handed the viewer's time), so a
+        // scene's instant — and the feed line that goes with it — is motion
+        // seconds: a truck at a door at nine o'clock of the real day, at every
+        // pace. With the two clocks the same (month pace) this is the old
+        // single clock exactly.
+        let motion = self.motion_time();
+        self.people.life_pass(&world, &homes, self.time, motion);
         let tell = !arrivals.is_empty() && self.time - self.family_story_at >= 6.0 * 3600.0;
-        self.people.moves_in(&world, &arrivals, self.time, tell);
+        self.people.moves_in(&world, &arrivals, motion, tell);
         if tell {
             self.family_story_at = self.time;
         }
-        for line in self.people.due_lines(self.time) {
+        for line in self.people.due_lines(motion) {
             self.push_life(line);
         }
+        self.set_car_mode(&jobs);
+        self.settle_plans();
     }
 
     /// The materials at every construction site (B43): a plank stack, a brick
@@ -1874,29 +2546,426 @@ impl Sim {
     /// The same, into a caller-owned vector (D71: the wallpaper calls this 30
     /// times a second, and it must not allocate each time).
     pub fn people_view_into(&self, out: &mut Vec<people::Figure>) {
+        // B260: every "is this spot under a building / in a pond, where is its
+        // door" this frame asks reads the lots on and round its tile, not all
+        // of them (25-30 ms of the 33 ms frame on the desktop save).
+        let w = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        people::LotGrid::begin(&w);
+        self.people_view_frame(out);
+        people::LotGrid::end();
+    }
+
+    /// B261: `people_view_raw_into` with the frame's lot grid in force. The avoid plan rebuilds the
+    /// whole city's people twice a second through this; without the grid each of them scanned every
+    /// lot (15-25 ms on the desktop save, a `traffic` spike every half second). The people are the
+    /// same (`b260_tests`, `b261_tests`); `CITYLIVE_B261_OFF=lotgrid` runs the scan again.
+    pub(crate) fn people_view_raw_gridded(&self, out: &mut Vec<people::Figure>) {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("CITYLIVE_B261_OFF").is_ok_and(|v| v.split(',').any(|n| n == "lotgrid"))) {
+            return self.people_view_raw_into(out);
+        }
+        let w = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        people::LotGrid::begin(&w);
+        self.people_view_raw_into(out);
+        people::LotGrid::end();
+    }
+
+    fn people_view_frame(&self, out: &mut Vec<people::Figure>) {
+        self.people_view_raw_into(out);
+        // B98/D94: with cars about, nobody walks the carriageway.
+        if self.motor_traffic() {
+            self.keep_to_pavement(out);
+            // Whoever waits inside for a car to pass (phase 255) is not on the
+            // street, so is not in the view.
+            out.retain(|f| f.gait.door.map_or(true, |d| d.phase != 255));
+        }
+        self.indoors_filter(out);
+        self.make_room(out);
+        // B124: the crime scenes, after the kerb courtesy (an officer stands
+        // in the road at the cruiser's door on purpose).
+        self.police_figures_into(out);
+    }
+
+    /// B202/D182: the last word on walls. A body whose feet are inside a
+    /// building's footprint is indoors, whatever layer put it there (a door
+    /// that a later block grew across, a ring of visitors cut by the walls): it
+    /// is not drawn standing in the brickwork. A body in its own doorway, on a
+    /// building site or up a scaffold is where it should be.
+    pub(crate) fn indoors_filter(&self, out: &mut Vec<people::Figure>) {
+        let w = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        out.retain(|f| self.not_indoors(&w, f));
+    }
+
+    /// One figure's answer for [`Sim::indoors_filter`].
+    pub(crate) fn not_indoors(&self, w: &people::World, f: &people::Figure) -> bool {
+        // A walker is on its way somewhere: hiding it mid-step would be a
+        // pop. One whose way grazes a plot is the route's business (the
+        // audit counts it).
+        if f.open || f.lift > 0 || f.gait.door.is_some() || matches!(f.pose, people::Pose::Walk | people::Pose::Run) {
+            return true;
+        }
+        // Pavements and lanes are never under a building: only the
+        // figures on open ground need the plots looked at.
+        let (tx, ty) = (f.x.floor() as i32, f.y.floor() as i32);
+        if !self.map.in_bounds(tx, ty) || matches!(self.map.at(tx, ty).kind, map::Kind::Sidewalk) || self.map.at(tx, ty).kind.is_lane() {
+            return true;
+        }
+        people::clear_ground(w, f.x, f.y)
+    }
+
+    /// The people as the model draws them, before the courtesy at the kerb
+    /// (`keep_to_pavement`) is applied.
+    pub(crate) fn people_view_raw_into(&self, out: &mut Vec<people::Figure>) {
         out.clear();
-        let t = self.smooth_time();
-        let hour = (t / 3600.0).rem_euclid(24.0);
+        // B241 (D192): posed off the motion clock, so a walker covers real
+        // distance per real second at every pace.
+        let t = self.motion_smooth();
+        let hour = ((t + self.clock_offset) / 3600.0).rem_euclid(24.0);
         let world = people::World {
             map: &self.map,
             lots: &self.lots,
             fields: &self.fields,
             seed: self.seed,
+            motor: self.motor_traffic(),
         };
-        self.people.view_into(&world, hour, t, self.weekday(), out);
+        self.people.view_planned_into(&world, hour, t, self.weekday(), out);
+        // B120b: the drivers' last walk, bay to door.
+        let n_before = out.len();
+        self.bay_walkers(hour, out);
+        self.people.view_counts.real.fetch_add((out.len() - n_before) as u32, std::sync::atomic::Ordering::Relaxed);
         // B77/D84: the week's own actors — bins at the kerb on bin day, the
         // Saturday market, the school run, the Sunday morning, the small hours.
         self.weekly_figures(hour, t, out);
+        // B195/D177: the residents up on their roofs.
+        self.rooftop_figures_into(hour, t, out);
+        // B81/D84: the little lives — street life by the daily curve, dog walkers,
+        // chats, kids, couriers, gardeners, pigeons, foxes.
+        self.little_lives_into(hour, t, out);
         // B58: the passengers the transport puts on the street — the platform,
         // the shelters, the subway entrances.
         self.waiting_figures(hour, out);
         // B50: in the last days the people react to what is coming.
         self.ending_adjust_figures(out);
+        // B153a: hail, a whiteout or a gale keeps most people indoors.
+        self.people.shelter_filter(out);
+        // B252 stage B: in a neighbourhood or central park everything that
+        // stands (each tree, bench, fence) is keyed to its own tile, so a
+        // visitor is drawn at their own depth: the small-plot rule (`open`:
+        // beat the whole lot's front key, B43) put everyone in a 60 m park in
+        // front of every tree in it.
+        let big: Vec<(f32, f32, f32, f32)> = self
+            .lots
+            .iter()
+            .filter(|l| l.kind == LotKind::Park && map::parks::park_size(l.w, l.h) != map::parks::ParkSize::Pocket)
+            .map(|l| (l.x as f32, l.y as f32, (l.x + l.w) as f32, (l.y + l.h) as f32))
+            .collect();
+        if !big.is_empty() {
+            for f in out.iter_mut().filter(|f| f.open) {
+                if big.iter().any(|&(x0, y0, x1, y1)| f.x >= x0 && f.y >= y0 && f.x < x1 && f.y < y1) {
+                    f.open = false;
+                }
+            }
+        }
+    }
+
+    /// B252 (D209): one resident's figure at the clock (None when indoors or
+    /// driving), for following a person through the day.
+    pub fn resident_figure(&self, id: usize) -> Option<people::Figure> {
+        let t = self.smooth_time();
+        let hour = ((t + self.clock_offset) / 3600.0).rem_euclid(24.0);
+        let world = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        self.people.resident_figure(&world, id, hour, t, self.weekday())
+    }
+
+    /// B252: one resident's day, as text (see `People::day_report`).
+    pub fn resident_day(&self, id: usize) -> Vec<String> {
+        let world = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        self.people.day_report(&world, id)
+    }
+
+    /// B252: today's plan of one resident (trip list), for the follow tool.
+    pub fn resident_plan(&self, id: usize) -> Option<dayplan::DayPlan> {
+        self.people.plans.get(id).copied()
+    }
+
+    /// B252: the tile of the place a resident is at (home, work, a venue).
+    pub fn resident_place(&self, id: usize) -> Option<(i32, i32)> {
+        let t = self.smooth_time();
+        let hour = ((t + self.clock_offset) / 3600.0).rem_euclid(24.0);
+        let world = people::World { map: &self.map, lots: &self.lots, fields: &self.fields, seed: self.seed, motor: self.motor_traffic() };
+        self.people.place_tile(&world, id, hour as f32)
+    }
+
+    /// B252: is this resident a car commuter?
+    pub fn resident_drives(&self, id: usize) -> bool {
+        self.people.car_mode.get(id).copied().unwrap_or(false)
+    }
+
+    /// B202: every tile a train may stand on (the line, its twin, sidings and
+    /// the yard): what the wildlife keeps off.
+    pub fn train_ground_tiles(&self) -> Vec<(i32, i32)> {
+        let r = &self.rail;
+        let mut v: Vec<(i32, i32)> = r.line.iter().chain(&r.twin).chain(&r.sidings).copied().collect();
+        if let Some(y) = r.yard {
+            for ty in y.y..y.y + y.h {
+                for tx in y.x..y.x + y.w {
+                    v.push((tx, ty));
+                }
+            }
+        }
+        v
+    }
+
+    /// Are there motor cars (not only carts)? From then on people keep to the
+    /// pavement and cross at crossings (B98/D94).
+    pub fn motor_traffic(&self) -> bool {
+        self.tech.vehicle_era() >= 1
+    }
+
+    /// B98: the last word on where a figure may be. A person on a carriageway
+    /// outside a crossing is stepped to the kerb; at a crossing, a walker waits
+    /// at the kerb while a moving car is close. No allocation.
+    pub(crate) fn keep_to_pavement(&self, out: &mut [people::Figure]) {
+        let map = &self.map;
+        // The vehicles that are standing or crawling (position, speed, how long
+        // they have stood, body), once: the kerb-band rules below only ask about
+        // those, and asking a vehicle for its pose per figure is not cheap.
+        let slow: Vec<(f32, f32, f32, f32, collide::Aabb)> = self
+            .traffic
+            .vehicles
+            .iter()
+            .filter(|v| !v.wreck && v.vel <= 0.3)
+            .map(|v| {
+                let (p, _) = v.pose();
+                (p.0, p.1, v.vel, v.held, v.footprint())
+            })
+            .collect();
+        // B202: nobody is on the rails while a train is near (a level crossing,
+        // a pavement the line crosses): a walker there steps back clear of the
+        // train's body, to the side it came from (or the nearer one).
+        let rails: std::collections::HashSet<(i32, i32)> = if self.rail.movers.iter().any(|m| m.kind == rail::MoverKind::Train) {
+            self.rail.line.iter().chain(&self.rail.twin).chain(&self.rail.sidings).copied().collect()
+        } else {
+            Default::default()
+        };
+        if !rails.is_empty() {
+            // A train's body reaches 0.3 of a tile either side of its rails.
+            const CLEAR: f32 = 0.3 + physics::PERSON_HALF + 0.03;
+            for f in out.iter_mut() {
+                let ti = (f.x.floor() as i32, f.y.floor() as i32);
+                if f.gait.door.is_some() || !rails.contains(&ti) {
+                    continue;
+                }
+                let along_x = rails.contains(&(ti.0 - 1, ti.1)) || rails.contains(&(ti.0 + 1, ti.1));
+                let along_y = rails.contains(&(ti.0, ti.1 - 1)) || rails.contains(&(ti.0, ti.1 + 1));
+                if along_x == along_y {
+                    continue; // a junction or a lone tile: no clear across
+                }
+                let (cx, cy) = (ti.0 as f32 + 0.5, ti.1 as f32 + 0.5);
+                let ac = if along_x { f.y - cy } else { f.x - cx };
+                if ac.abs() >= CLEAR || !self.train_close(f.x, f.y, 3.0) {
+                    continue;
+                }
+                // The side it came from: behind its heading when it walks
+                // across the line, else the side it is on.
+                let side = match (f.dir & 3, along_x) {
+                    (1, true) | (0, false) => -1.0,
+                    (3, true) | (2, false) => 1.0,
+                    _ => if ac >= 0.0 { 1.0 } else { -1.0 },
+                };
+                if along_x {
+                    f.y = cy + side * CLEAR;
+                } else {
+                    f.x = cx + side * CLEAR;
+                }
+                f.pose = people::Pose::Stand;
+            }
+        }
+        for f in out.iter_mut() {
+            // B195: somebody up on a roof is not on the street.
+            if f.lift >= people::ROOF_LIFT {
+                continue;
+            }
+            // B158b: a body stepping through a doorway is at its own door, not
+            // on a lane: the kerb courtesy must not push it off the step.
+            if let Some(d) = f.gait.door.as_mut() {
+                // ... but a car driving past the door (a paved forecourt, a
+                // drive) is waited for: whoever is in the frame stays inside
+                // (phase 255 is not drawn) until it has gone by.
+                let p = collide::Aabb::around(f.x, f.y, 0.12, 0.12);
+                // (B281: whoever is still within the frame; one who is out on the
+                // step already was taken off it and put back.)
+                if d.phase > 127 && self.traffic.vehicles.iter().any(|v| !v.wreck && v.vel > 0.05 && v.footprint().overlaps(&p)) {
+                    d.phase = 255;
+                }
+                continue;
+            }
+            let (tx, ty) = (f.x.floor(), f.y.floor());
+            let ti = (tx as i32, ty as i32);
+            if !map.in_bounds(ti.0, ti.1) {
+                continue;
+            }
+            if !map.at(ti.0, ti.1).kind.is_lane() {
+                // A pavement corner beside the road: the cars' turning body
+                // sweeps it. Step back from the kerb while a car is about, so
+                // a corner is not clipped (B98: the zebra mouth).
+                let side = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                    .iter()
+                    .position(|&(dx, dy)| map.in_bounds(ti.0 + dx, ti.1 + dy) && map.at(ti.0 + dx, ti.1 + dy).kind.is_lane());
+                if let Some(s) = side {
+                    let (u, v) = (f.x - tx as f32, f.y - ty as f32);
+                    let near = match s {
+                        0 => v < 0.3,
+                        1 => u > 0.7,
+                        2 => v > 0.7,
+                        _ => u < 0.3,
+                    };
+                    if near && f.pose == people::Pose::Walk && self.car_close(f.x, f.y, 1.6) {
+                        let (nu, nv) = match s {
+                            0 => (u, 0.32),
+                            1 => (0.32, v),
+                            2 => (u, 0.68),
+                            _ => (0.68, v),
+                        };
+                        f.x = tx as f32 + nu;
+                        f.y = ty as f32 + nv;
+                        f.pose = people::Pose::Stand;
+                    }
+                }
+                continue;
+            }
+            if !sidewalks::on_carriageway(map, f.x, f.y) {
+                // The kerb band of a crossing: a walker there is about to step
+                // out, and a queue that has the crossing in its turn is waited
+                // for like anybody at the kerb.
+                if f.pose == people::Pose::Walk
+                    && !slow.is_empty()
+                    && self.cars_have_the_crossing(&slow, ti, f.x, f.y)
+                    && sidewalks::is_crossing(map, ti.0, ti.1)
+                {
+                    f.pose = people::Pose::Stand;
+                } else if f.pose == people::Pose::Walk
+                    && slow.iter().any(|v| {
+                        v.2 < 0.25 && f.x + 0.2 > v.4.x0 && f.x - 0.2 < v.4.x1 && f.y + 0.2 > v.4.y0 && f.y - 0.2 < v.4.y1
+                    })
+                {
+                    // A standing body that reaches the kerb band (the tail of a
+                    // car stopped in a junction mouth): wait, do not walk into it.
+                    f.pose = people::Pose::Stand;
+                }
+                continue;
+            }
+            let crossing = sidewalks::is_crossing(map, tx as i32, ty as i32);
+            if f.pose != people::Pose::Walk || !crossing {
+                let (x, y) = sidewalks::to_kerb(map, f.x, f.y);
+                f.x = x;
+                f.y = y;
+                // B94d: held at the kerb is standing, not walking on the spot:
+                // a figure that was left walking, facing the road, was a person
+                // about to step out for ever, and a car waited for them for
+                // minutes (it, and everybody behind it).
+                f.pose = people::Pose::Stand;
+                continue;
+            }
+            if self.car_close(f.x, f.y, 2.2) || self.cars_have_the_crossing(&slow, ti, f.x, f.y) {
+                let (x, y) = sidewalks::to_kerb(map, f.x, f.y);
+                f.x = x;
+                f.y = y;
+                f.pose = people::Pose::Stand;
+            }
+        }
+    }
+
+    /// B94d: a crossing is shared in turns, or a crowd on the zebra holds a
+    /// street for ever (at the desktop size a rush-hour bus waited four minutes
+    /// for a stream of commuters). Twelve seconds in every twenty (each
+    /// crossing at its own offset) belong to the traffic: while there is a
+    /// queue waiting at it (a vehicle that has stopped within five tiles), the
+    /// walkers who have not yet stepped out wait at the kerb.
+    fn cars_have_the_crossing(&self, slow: &[(f32, f32, f32, f32, collide::Aabb)], tile: (i32, i32), x: f32, y: f32) -> bool {
+        // B241: the twenty-second turn is a live rule between walkers and the
+        // traffic (which steps on real time), so it is the motion clock's.
+        let their_turn = self.walkers_turn(tile);
+        slow.iter().any(|v| {
+            // Out of turn too, once somebody has waited a quarter of a minute.
+            if their_turn && v.3 < 15.0 {
+                return false;
+            }
+            let (dx, dy) = (v.0 - x, v.1 - y);
+            dx * dx + dy * dy < 25.0
+        })
+    }
+
+    /// Is any car close enough that a walker at this point has to keep to the
+    /// kerb? A fast car holds the wide band: the walker waits for it to pass.
+    /// A slow or standing car pins the walker only where the walker's own
+    /// ground would touch its ground (+0.1 margin): a standing queue is a wall
+    /// the walker's box may not enter (the checker counts a walker inside a
+    /// standing vehicle as a brush), but a walker may keep the kerb and pass a
+    /// queue at the far side of the road.
+    /// B202: is any unit of a train within `r` tiles of this point?
+    fn train_close(&self, x: f32, y: f32, r: f32) -> bool {
+        self.rail.movers.iter().filter(|m| m.kind == rail::MoverKind::Train).any(|m| {
+            (0..(m.cars as usize + 1).min(9)).any(|u| {
+                let (p, _) = m.boat_pose_at((m.travelled - u as f32 * rail::UNIT_BACK).max(0.0), 0.0);
+                (p.0 - x).powi(2) + (p.1 - y).powi(2) < r * r
+            })
+        })
+    }
+
+    pub(crate) fn car_close(&self, x: f32, y: f32, r: f32) -> bool {
+        // B202: a tram or a train is waited for like a car (every unit of it:
+        // a walker does not step out between two carriages).
+        // Only a walker on the tracks themselves waits for them.
+        let t = (x.floor() as i32, y.floor() as i32);
+        let on_track = self.rail.tram_line.contains(&t) || self.rail.line.contains(&t);
+        let rail = on_track && self.rail.movers.iter().any(|m| {
+            let (units, pitch) = match m.kind {
+                rail::MoverKind::Tram => (m.cars as usize + 1, 0.62),
+                rail::MoverKind::Train => (m.cars as usize + 1, rail::UNIT_BACK),
+                _ => return false,
+            };
+            (0..units.min(9)).any(|u| {
+                let t = (m.travelled - u as f32 * pitch).max(0.0);
+                let (p, _) = if m.kind == rail::MoverKind::Tram { m.tram_pose_at(t) } else { m.boat_pose_at(t, 0.0) };
+                let (dx, dy) = (p.0 - x, p.1 - y);
+                dx * dx + dy * dy < r * r
+            })
+        });
+        rail || self.traffic.vehicles.iter().any(|v| {
+            let (p, _) = v.pose();
+            let (dx, dy) = (p.0 - x, p.1 - y);
+            if dx * dx + dy * dy < r * r {
+                return true;
+            }
+            if v.vel >= 0.25 {
+                return false;
+            }
+            let b = v.footprint();
+            x + 0.2 > b.x0 && x - 0.2 < b.x1 && y + 0.2 > b.y0 && y - 0.2 < b.y1
+        })
+    }
+
+    /// B98: the crossing tiles with a person on the carriageway right now, for
+    /// the traffic side to yield to (call at most once per traffic step).
+    pub fn crossing_tiles_in_use(&self) -> Vec<(i32, i32)> {
+        let mut v: Vec<(i32, i32)> = self
+            .people_view()
+            .iter()
+            .filter(|f| f.pose == people::Pose::Walk && sidewalks::on_carriageway(&self.map, f.x, f.y))
+            .map(|f| (f.x.floor() as i32, f.y.floor() as i32))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// Day of the week, 0 = Sunday, matching `activity()`'s church rule.
     pub fn weekday(&self) -> f64 {
-        ((self.time / 86400.0) + 3.0).floor().rem_euclid(7.0)
+        if let Some(r) = &self.day_rules {
+            return f64::from(r.effective_weekday());
+        }
+        ((self.motion_time() / 86400.0) + 3.0).floor().rem_euclid(7.0)
     }
 
     /// The residents (name, age, home, job) for a story feed or a hover card.
@@ -1911,6 +2980,53 @@ impl Sim {
     pub const MILESTONES: [u32; 10] = [
         50, 100, 250, 500, 1000, 2500, 5000, 10000, 15000, 20000,
     ];
+
+    /// B243: give the world a theme (the roll, a test, or `--theme`). A themed
+    /// world takes a name of its theme and tells its founding line; going back
+    /// to `None` restores the land's own name. The growth sim is untouched.
+    pub fn set_theme(&mut self, theme: map::Theme) {
+        if theme == self.theme {
+            return;
+        }
+        self.theme = theme;
+        match theme.city_name(self.seed) {
+            Some(n) => {
+                self.city_name = n;
+                let line = theme.kit().founding;
+                if !line.is_empty() {
+                    self.story.push_kept(self.time, line);
+                }
+            }
+            None => self.city_name = story::city_name(self.seed, self.biome),
+        }
+    }
+
+    /// B243: a themed world's own news, about one line a week at 11:00 on
+    /// the days its seed picks. Stateless (a function of the day), so a reload
+    /// or a catch-up tells the same days.
+    fn theme_story(&mut self) {
+        let events = self.theme.kit().events;
+        if events.is_empty() {
+            return;
+        }
+        let hour = (self.time / 3600.0).floor() as i64;
+        if hour.rem_euclid(24) != 11 {
+            return;
+        }
+        let day = hour.div_euclid(24);
+        if day < 2 {
+            return;
+        }
+        let h = (self.seed ^ 0x7468_656d_6500_0243)
+            .wrapping_add(day as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h = h ^ (h >> 29);
+        if h % 7 != 0 {
+            return;
+        }
+        let line = events[((h >> 8) % events.len() as u64) as usize];
+        self.push_story(line);
+    }
 
     /// One line for the feed, at the current sim time (D65). Bounded by the
     /// ring.
@@ -1934,8 +3050,22 @@ impl Sim {
     /// comes, not on every tick. The caller (the wallpaper) passes the
     /// snapshot's `temp` (°F) and whether it storms or snows.
     pub fn note_weather(&mut self, temp_f: f32, storm: bool, snowing: bool) {
-        let kind: u8 = if storm {
+        self.note_weather_ex(temp_f, storm, snowing, &SkyNote::default());
+    }
+
+    /// B153a: the same, with the rarer extremes: hail, an ice storm, a gale, a
+    /// blizzard. Each is told once, on the change in.
+    pub fn note_weather_ex(&mut self, temp_f: f32, storm: bool, snowing: bool, n: &SkyNote) {
+        let kind: u8 = if n.blizzard > 0.5 {
+            8
+        } else if n.hail {
+            5
+        } else if n.glaze > 0.3 {
+            6
+        } else if storm {
             1
+        } else if n.gale > 0.62 {
+            7
         } else if snowing {
             2
         } else if temp_f <= 20.0 {
@@ -1958,11 +3088,75 @@ impl Sim {
             1 => "a storm rolls over the town: the lights flicker and the crews hold on",
             2 => "the first snow settles on the roofs and the streets are white by morning",
             3 => "a cold snap grips the town: the fires are lit and the walks are short",
+            5 => "hail hammers the town: stones bounce off the roofs and everyone runs for a doorway",
+            6 => "freezing rain glazes the town: every wire, branch and pavement is wrapped in ice and the gritters are out",
+            7 => "a gale tears through the town: the trees bend double and anything loose is on the wing",
+            8 => "a blizzard closes the town in: the streets vanish into white and only the ploughs are out",
             _ => "a heat wave closes in: the streets empty out and the fountains run at full",
         };
         self.wx_kind = kind;
         self.wx_at = self.time;
         self.push_story_t(chronicle::Topic::Weather, kind as i32, line);
+        // B147: the extreme is also a dispatch, with the crews that answer it.
+        self.bulletin_weather(kind);
+    }
+
+    /// B207 r3: the winter play the wallpaper draws, as feed lines: the
+    /// snowmen in the gardens (`snowmen` standing, one of them at
+    /// `snowman_at`) and the children sledging on a slope (a run's top at
+    /// `sledging_at`). Each is told once a snowfall; the snow going clears it.
+    pub fn note_snow_play(&mut self, snowmen: usize, snowman_at: Option<(i32, i32)>, sledging_at: Option<(i32, i32)>) {
+        if self.snow_cm < 1.0 && snowmen == 0 && sledging_at.is_none() {
+            self.play_told = 0;
+            return;
+        }
+        let day = chronicle::day_number(self.time) as i32;
+        if snowmen >= 2 && self.play_told & 1 == 0 {
+            if let Some((x, y)) = snowman_at {
+                let street = self.street_at(x, y);
+                let h = map::rng::hash2(x, y ^ day, self.seed ^ 0x207_51);
+                let line = story::story_pick3(
+                    h,
+                    &format!("snowmen are up in the front gardens on {street}, carrot noses and all"),
+                    &format!("the morning after the snow: {snowmen} snowmen stand guard along {street}"),
+                    &format!("the children of {street} have been busy: snowmen in every other garden"),
+                );
+                self.play_told |= 1;
+                self.push_story_t(chronicle::Topic::Weather, 20, line);
+            }
+        }
+        if let Some((x, y)) = sledging_at {
+            if self.play_told & 2 == 0 {
+                let street = self.street_at(x, y);
+                let h = map::rng::hash2(x ^ day, y, self.seed ^ 0x207_52);
+                let line = story::story_pick3(
+                    h,
+                    &format!("children are sledging down the slope above {street}"),
+                    &format!("the hill by {street} is a sledge run today: red toboggans and a long walk back up"),
+                    &format!("no school traffic, just sledges: the slope behind {street} is full of children"),
+                );
+                self.play_told |= 2;
+                self.push_story_t(chronicle::Topic::Weather, 21, line);
+            }
+        }
+    }
+
+    /// B207 r3: a ground stroke hit the tallest roof in town (at tile
+    /// `at`): a feed line, at most once in three hours.
+    pub fn note_lightning_strike(&mut self, at: (i32, i32)) {
+        if self.time - self.strike_told_at < 3.0 * 3600.0 {
+            return;
+        }
+        self.strike_told_at = self.time;
+        let street = self.street_at(at.0, at.1);
+        let h = map::rng::hash2(at.0, at.1, self.seed ^ 0x207_53 ^ (self.time as u64));
+        let line = story::story_pick3(
+            h,
+            &format!("lightning strikes the tallest tower on {street}; the conductor takes it and the lights flicker"),
+            &format!("a bolt hits the top of the tower on {street}: one white flash, then the thunder rolls over the town"),
+            &format!("the tower on {street} takes a direct strike; nobody hurt, and half the street saw it"),
+        );
+        self.push_story_t(chronicle::Topic::Weather, 22, line);
     }
 
     /// The holidays the feed dresses the town for (B48a), in the stable order
@@ -1983,12 +3177,82 @@ impl Sim {
     /// told to the sim rather than saved in it.
     pub fn set_wet(&mut self, wet: bool) {
         self.people.wet = wet;
+        // B94: and a wet road is a longer stop: drivers lapse more.
+        self.traffic.wet = wet;
+    }
+
+    /// B94: how thick the fog is (0..1): a driver sees less and lapses more.
+    pub fn set_fog(&mut self, fog: f32) {
+        self.traffic.fog = fog.clamp(0.0, 1.0);
     }
 
     /// B76: how much snow is lying (0..1). Above a fifth the winter service
     /// comes out: ploughs and gritters, as trucks, on the main roads.
     pub fn set_snow(&mut self, cover: f32) {
         self.traffic.snow = cover.clamp(0.0, 1.0);
+    }
+
+    /// D140: the standing pack in cm, kept in the sim (saved) so a reload
+    /// keeps its winter and the people wade in what is on the ground.
+    pub fn set_snow_depth(&mut self, cm: f32) {
+        self.snow_cm = cm.clamp(0.0, 500.0);
+    }
+
+    /// D140: the standing pack in cm (saved).
+    pub fn snow_depth(&self) -> f32 {
+        self.snow_cm
+    }
+
+    /// B153a: the rarer weather, told by the wallpaper (never saved): hail,
+    /// glaze ice, gale, blizzard, heat and cold decide who is out, whether the
+    /// market opens, whether anyone carries an umbrella and whether the
+    /// gritters come out.
+    pub fn set_sky(&mut self, n: &SkyNote) {
+        // B251 stage 3: heat and thunderstorms dry and light the wild.
+        self.fire_sky(n.heat, n.storm);
+        let mut shelter = 0.0f32;
+        if n.hail {
+            shelter = shelter.max(0.88);
+        }
+        if n.blizzard > 0.0 {
+            shelter = shelter.max(if n.blizzard >= 1.0 { 0.85 } else { 0.62 });
+        }
+        if n.gale > 0.82 {
+            shelter = shelter.max(0.60);
+        } else if n.gale > 0.37 {
+            shelter = shelter.max(0.28);
+        }
+        shelter = shelter.max(0.40 * n.glaze);
+        if n.storm {
+            // B207: a thunderstorm sends people indoors: most of the town
+            // stays in, and those still out hurry (below).
+            shelter = shelter.max(0.55);
+        }
+        if n.heat > 0.5 {
+            shelter = shelter.max(0.35 * n.heat);
+        }
+        if n.cold > 0.6 {
+            shelter = shelter.max(0.40 * n.cold);
+        }
+        // D140: over their knees nobody is out walking for pleasure.
+        if n.snow_cm > 35.0 {
+            shelter = shelter.max(((n.snow_cm - 35.0) / 55.0).clamp(0.0, 0.55));
+        }
+        self.people.shelter = shelter.clamp(0.0, 0.92);
+        self.people.no_umbrellas = n.hail || n.gale > 0.37 || n.blizzard > 0.0;
+        // B153a round 2: glaze underfoot and a deep pack both slow the street,
+        // and a gale turns the umbrellas that are still up.
+        self.people.careful = (n.glaze.max(n.snow_cm / 45.0) * (1.0 - 0.5 * n.heat)).clamp(0.0, 0.9);
+        // B207: in a thunderstorm the street hurries (a third faster), unless
+        // the ground is too treacherous for it.
+        self.people.hurry = if n.storm { (0.35 * (1.0 - self.people.careful)).max(0.0) } else { 0.0 };
+        self.people.heat = n.heat;
+        self.people.umbrellas_out = n.gale > 0.55 && !n.hail;
+        self.people.snow_cm = n.snow_cm;
+        // Gritters work glaze ice as they work snow.
+        self.traffic.glaze = n.glaze.clamp(0.0, 1.0);
+        self.traffic.snow = self.traffic.snow.max(0.55 * n.glaze);
+        self.traffic.alarm = n.hail;
     }
 
     /// Tell the feed a holiday has come (B48a: "holidays"): each one is told
@@ -2013,6 +3277,9 @@ impl Sim {
             _ => "easter: the eggs are dyed and the first crocus comes up through the cold",
         };
         self.push_story_t(chronicle::Topic::Holiday, i as i32, line);
+        // B147: a holiday is the town's own festival, so the square gets a
+        // dispatch (atmosphere: it is news, but it is not an emergency).
+        self.bulletin_holiday(i);
     }
 
     /// The name the city answers to (D68): the founders' name, or the
@@ -2034,9 +3301,13 @@ impl Sim {
         let city = self.display_name(override_name);
         // B50: the world's age, and during a warning a hint of what is coming.
         let (age, len) = self.world_age();
+        // D117: this is the ×100 census (`display_population`), the same figure
+        // and the same "N people · <place>" wording the stats page (T21, B128)
+        // shows in its header, so a reader comparing the two sees one number
+        // (B147 round 2 checked it: 13 322 residents read as 1 332 200 people).
         let mut line = format!(
             "{} people · {} · day {} of about {}",
-            self.population(),
+            format_people(display_population(self.population())),
             self.era().name(),
             age.floor() as i64 + 1,
             len.round() as i64
@@ -2056,10 +3327,25 @@ impl Sim {
         } else {
             self.story.latest(8).into_iter().map(|l| story::tray_line(&l)).collect()
         };
+        // B147: the live dispatches (the tray's "city now" section).
+        let bulletins = if just_watch {
+            Vec::new()
+        } else {
+            self.newsroom
+                .latest(story::TRAY_NEWEST)
+                .into_iter()
+                .map(|b| story::TrayItem {
+                    text: story::bulletin_line(b),
+                    at: b.at,
+                    urgent: b.urgency == story::Urgency::Urgent,
+                })
+                .collect()
+        };
         story::TrayStatus {
             city,
             line,
             feed,
+            bulletins,
             gameday: String::new(),
             civic,
         }
@@ -2086,7 +3372,13 @@ impl Sim {
         if !self.firsts.arrived && arrived {
             self.firsts.arrived = true;
             let party = self.settlers.party.len() as i32;
-            self.push_story_t(chronicle::Topic::Founding, party, "the settlers have walked in from the hills and cut a clearing");
+            if self.map.recipe.is_legacy() {
+                self.push_story_t(chronicle::Topic::Founding, party, "the settlers have walked in from the hills and cut a clearing");
+            } else {
+                // B223 (D185): the first entry says where the city was founded.
+                let line = format!("{} The settlers have walked in and cut a clearing.", self.map.recipe.describe());
+                self.push_story_t(chronicle::Topic::Founding, party, line);
+            }
         }
         if !self.firsts.first_cabin && cabins > 0 {
             self.firsts.first_cabin = true;
@@ -2143,6 +3435,7 @@ impl Sim {
             }
         }
         self.firsts.landmarks_done = mask;
+        self.firsts.first_roof = self.lots.iter().any(|l| rooftops::venue_of(l).is_some_and(|v| v.social()));
         // The next milestone is the first one the city has not crossed yet.
         let pop = self.residents();
         self.pop_milestone = Self::MILESTONES
@@ -2184,6 +3477,19 @@ impl Sim {
         }
     }
 
+    /// B195: the roofs' told-day bits (the struct is private to this file).
+    pub(crate) fn firsts_roof_told(&self) -> (i64, u8) {
+        self.firsts.roof_told
+    }
+
+    pub(crate) fn refresh_first_roof(&mut self) {
+        self.firsts.first_roof = self.lots.iter().any(|l| rooftops::venue_of(l).is_some_and(|v| v.social()));
+    }
+
+    pub(crate) fn set_roof_told(&mut self, day: i64, bits: u8) {
+        self.firsts.roof_told = (day, bits);
+    }
+
     /// The first of each kind the feed tells about, as it comes up (B48a:
     /// "first shop/school/office/skyscraper, new landmark").
     fn first_finishes(&mut self, i: usize) {
@@ -2207,12 +3513,32 @@ impl Sim {
             LotKind::Landmark(k) => self.landmark_finished(k),
             _ => {}
         }
+        // B195: the first roof people go up to for pleasure.
+        if !self.firsts.first_roof {
+            if let Some(v) = rooftops::venue_of(&self.lots[i]).filter(|v| v.social()) {
+                self.firsts.first_roof = true;
+                self.push_story_t(chronicle::Topic::First, 0, rooftops::first_line(v));
+            }
+        }
     }
 
     /// A landmark is finished (B48a: "new landmark"): the feed tells each
     /// landmark once, with a line or two for the ones the town notices.
     fn landmark_finished(&mut self, k: landmarks::LandmarkKind) {
         let bit = 1u32 << k.index();
+        // B123 stage 2: the metropolis's central fire station, after the town's.
+        if k == landmarks::LandmarkKind::FireStation
+            && self.firsts.landmarks_done & bit != 0
+            && self.has_metro_fire_station()
+            && !self.chronicle.entries.iter().any(|e| e.text.contains("central fire station"))
+        {
+            self.push_story_t(
+                chronicle::Topic::Landmark,
+                k.index() as i32,
+                "the new central fire station opens its glass bays; the engines leave the old station, which is converted and closes its doors",
+            );
+            return;
+        }
         if self.firsts.landmarks_done & bit != 0 {
             return;
         }
@@ -2351,17 +3677,19 @@ impl Sim {
         let pop = self.residents();
         while self.pop_milestone < Self::MILESTONES.len() && pop >= Self::MILESTONES[self.pop_milestone] {
             let m = Self::MILESTONES[self.pop_milestone];
+            // D117: the gate above is the sim count; the line the owner reads is
+            // the people at the display scale (m × PEOPLE_PER_RESIDENT).
             let line = match m {
-                50 => "fifty people live here: it is a settlement of record",
-                100 => "a hundred people live here: the village is on the county map",
-                250 => "a quarter of a thousand call this place home",
-                500 => "five hundred people live here: the post office no longer has to ride",
-                1000 => "the first thousand people live here: the town is a town",
-                2500 => "twenty-five hundred people live here: the trains are full by evening",
-                5000 => "five thousand people live here: the city is a city",
-                10_000 => "ten thousand people live here: the crowds fill the avenues",
-                15_000 => "fifteen thousand people live here: the signature tower is no longer enough",
-                20_000 => "twenty thousand people live here",
+                50 => "five thousand people live here: it is a settlement of record",
+                100 => "ten thousand people live here: the village is on the county map",
+                250 => "twenty-five thousand call this place home",
+                500 => "fifty thousand people live here: the post office no longer has to ride",
+                1000 => "the first hundred thousand people live here: the town is a town",
+                2500 => "a quarter of a million people live here: the trains are full by evening",
+                5000 => "half a million people live here: the city is a city",
+                10_000 => "a million people live here: the crowds fill the avenues",
+                15_000 => "one and a half million people live here: the signature tower is no longer enough",
+                20_000 => "two million people live here",
                 _ => unreachable!(),
             };
             self.push_story_t(chronicle::Topic::Population, m as i32, line);
@@ -2399,6 +3727,13 @@ impl Sim {
         // round it, so the town grows around it. A second one once the city
         // passes five thousand residents. Any era: a town that skipped its
         // village years still buries its dead.
+        // B243 round 2: a themed world's set-piece ground (the keep, the
+        // market, the plazas, the country pieces, the town wall), reserved
+        // by the sim so the town grows round it.
+        if self.theme.is_themed() && self.theme_sites_step() {
+            return;
+        }
+
         let cemeteries = self.lots.iter().filter(|l| l.kind == LotKind::Cemetery).count();
         let want = if self.residents() >= 5000 { 2 } else { 1 };
         if hour % 4 == 0
@@ -2407,6 +3742,10 @@ impl Sim {
             && self.place_civic_edge(LotKind::Cemetery)
         {
             return;
+        }
+
+        if hour % 3 == 0 && self.era() >= Era::Town {
+            self.join_avenues();
         }
 
         if self.era() >= Era::Town {
@@ -2421,7 +3760,7 @@ impl Sim {
             for _ in 0..n {
                 if self.fill_cell() {
                     built += 1;
-                } else if self.cell_filled() && self.open_cell() {
+                } else if self.cell_filled() && self.may_spread() && self.open_cell() {
                     built += 1;
                 } else if self.cramped_land() && self.grow_along_existing() {
                     // B99c: a land of lakes, marsh and islands never finds the
@@ -2458,6 +3797,9 @@ impl Sim {
                 self.revert_unused_streets();
                 self.reclaim();
             }
+            // D177/B194: crews reshape a city built before the height plan,
+            // one building every few hours.
+            self.reshape();
             return;
         }
 
@@ -2747,6 +4089,49 @@ impl Sim {
     /// Lay a graded lane: one level per tile at most, flat across, with
     /// retaining walls or embankments wherever it cuts into or fills against the
     /// ground beside it (D34). Every tile is recorded as a change.
+    /// B309 r3: a building whose front door opens onto a stream gets a
+    /// footbridge on its doorstep. A lot beside a one-tile stream may face the
+    /// street across it (swamp-11-long: a townhouse at (79,43) faces the road
+    /// across a three-tile pond, classed `Pond`); its door tile was bare water,
+    /// the residents' walks began and ended in it (A* never prices its own two
+    /// ends) and the gate counted them standing in the stream. The deck is one
+    /// tile at the lot's level, the same bridge a street lays over a river or a
+    /// stream; a door onto a lake or the sea is left alone (no deck spans those).
+    /// Returns the decks laid.
+    pub(crate) fn lay_door_footbridges(&mut self) -> usize {
+        let mut decks = Vec::new();
+        for l in self.lots.iter().filter(|l| l.finished() && crate::physics::builds_on_plot(l.kind)) {
+            let (x, y) = people::door_tile(l);
+            if !self.map.in_bounds(x, y) {
+                continue;
+            }
+            let t = self.map.at(x, y);
+            if !t.is_water() || t.aux & map::AUX_BRIDGE != 0 {
+                continue;
+            }
+            // Only where the deck joins a street (a door onto open water with
+            // no street beyond is a door nobody uses: a lone deck would be a
+            // piece of road joined to nothing).
+            let street = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                let (nx, ny) = (x + dx, y + dy);
+                self.map.in_bounds(nx, ny) && !l.covers(nx, ny) && self.map.at(nx, ny).kind.is_lane()
+            });
+            if street && matches!(self.map.water_kind(x, y), map::WaterKind::None | map::WaterKind::River | map::WaterKind::Pond) {
+                decks.push((x, y, l.level));
+            }
+        }
+        for &(x, y, level) in &decks {
+            let mut t = self.map.at(x, y);
+            t.kind = Kind::Bridge;
+            t.aux |= map::AUX_BRIDGE;
+            t.corner = [level.max(1); 4];
+            t.prop = map::Prop::None;
+            self.write(x, y, t);
+            self.remark_around(x, y);
+        }
+        decks.len()
+    }
+
     fn lay_lane(&mut self, path: &[(i32, i32)], kind: Kind) {
         // B42f: a street that would run into the countryside belt under the
         // land line is not laid at all: half a street ending at an invisible
@@ -2764,14 +4149,41 @@ impl Sim {
         if path.iter().any(|&(x, y)| self.on_rail_ground(x, y)) {
             return;
         }
+        // B252 stage B: nor across a neighbourhood or central park. The grid
+        // never lays its lines through one; a connector or a lane looking for
+        // the network goes round, as it does round the railway.
+        if path.iter().any(|&(x, y)| {
+            self.lots.iter().any(|l| {
+                l.kind == LotKind::Park && l.covers(x, y) && map::parks::park_size(l.w, l.h) != map::parks::ParkSize::Pocket
+            })
+        }) {
+            if std::env::var("B252_PARK_DEBUG").is_ok() {
+                eprintln!("B252 a lane refused across a park at {:?}", path.first());
+            }
+            return;
+        }
+        // B243 round 2: nor through a themed world's keep, market or plaza (a
+        // wall is the exception: a lane through it is a gate).
+        if self.theme.is_themed() && path.iter().any(|&(x, y)| self.on_theme_site(x, y)) {
+            return;
+        }
         // A lane never leaves a building standing on it (B41b). The planner's
         // own rule is "a plot on a street is cleared"; a lane laid *after* the
         // lot was staked used to leave the two overlapping until the next
         // decision, which `the_village_has_space_between_houses` caught. Clear
         // here, so the invariant holds at every instant (and never drop the
         // lane: that split the network).
-        self.lots
-            .retain(|l| !path.iter().any(|&(x, y)| l.covers(x, y)));
+        let mut cleared_lots = Vec::new();
+        self.lots.retain(|l| {
+            let hit = path.iter().any(|&(x, y)| l.covers(x, y));
+            if hit {
+                cleared_lots.push((l.x, l.y, l.w, l.h));
+            }
+            !hit
+        });
+        for (lx, ly, lw, lh) in cleared_lots {
+            self.retire_roof_fittings(lx, ly, lw, lh);
+        }
         // A street that joins another one takes the **joined** street's level at
         // that end and ramps to the ground from there, so no junction ever steps
         // more than one (D34/B26b: a connector met a village lane six levels up).
@@ -2894,6 +4306,93 @@ impl Sim {
         self.write(x, y, t);
     }
 
+    /// B138: how far, in levels, the ground on the camera's side of a pad
+    /// stands above what may stand there.
+    ///
+    /// The isometric camera looks across the `+x` and `+y` sides of a pad
+    /// (those two are the faces it can see), and a bank over them is painted
+    /// *after* the building behind it: it hides the ground floor — the
+    /// half-buried houses of the review. One level of step is a kerb (12 px at
+    /// 1x, a level is 12 px and a tile row 16), so it never covers more than a
+    /// footing; from there a slope may rise one level per tile and still fall
+    /// away on screen faster than it climbs. Anything steeper is a cut a
+    /// building would sit in, and no pad can rescue it.
+    ///
+    /// Returns the worst excess over that allowance: `> 0` means the plot is a
+    /// pit and must not be built in.
+    fn bank_over_pad(&self, x: i32, y: i32, w: i32, h: i32, level: u8) -> i32 {
+        self.bank_excess(x, y, w, h, level, PIT_ALLOW)
+    }
+
+    /// `bank_over_pad` with the rim allowance given, so a report can ask how deep
+    /// a standing lot's pit is against a stricter allowance than the rule's.
+    pub fn bank_excess(&self, x: i32, y: i32, w: i32, h: i32, level: u8, pit_allow: i32) -> i32 {
+        // How far in front of the pad the check looks. Two tiles of one-level
+        // slope are 48 px of rise against 96 px of projection: hidden ground
+        // cannot reach the walls by then, and a cliff is caught on the rim.
+        const NEAR: i32 = 2;
+        let rise = |tx: i32, ty: i32| -> i32 {
+            if !self.map.in_bounds(tx, ty) {
+                return 0;
+            }
+            let t = self.map.at(tx, ty);
+            let top = t.corner.iter().copied().max().unwrap_or(0) as i32;
+            top - level as i32
+        };
+        let mut worst = 0;
+        for i in 0..=NEAR {
+            // A tile `i` out may stand `allow + i` levels up: the rim is a kerb
+            // and each tile further out has a tile row more screen to rise in.
+            let allow = pit_allow + i * PIT_STEP;
+            for k in 0..h {
+                worst = worst.max(rise(x + w + i, y + k) - allow);
+            }
+            for k in 0..w {
+                worst = worst.max(rise(x + k, y + h + i) - allow);
+            }
+            for j in 0..=NEAR {
+                worst = worst.max(rise(x + w + i, y + h + j) - allow - j);
+            }
+        }
+        worst
+    }
+
+    /// B138: does a rock landform stand between this plot and the camera?
+    ///
+    /// A massif is drawn as its own sprite, one slice per painter diagonal, so
+    /// one in *front* of a plot (a larger `x + y`) is painted over whatever is
+    /// behind it, however tall — no pad and no lift can rescue a house tucked
+    /// against its flank. The footprint itself is never built on (it is marked
+    /// rock); this keeps the ring of ground just behind it open too.
+    fn behind_a_massif(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        // Screen px at the 64 px tile: a step in x or y is 32 px across and 16
+        // down (the tile is 64 x 32), a level is 12 px.
+        let (cx, cy) = (x as f32 + w as f32 * 0.5, y as f32 + h as f32 * 0.5);
+        let here = cx + cy;
+        // The plot's own half width on screen: only a plot whose body is under
+        // the silhouette counts, not one the flank's edge just touches.
+        let half = (w + h) as f32 * 16.0 * 0.5;
+        self.map.landforms.iter().any(|m| {
+            if m.cx + m.cy <= here + 1.0 {
+                return false;
+            }
+            // Where the plot's ground stands against the foot's centre, on screen:
+            // `up` px above it, `across` px to the side.
+            let (ddx, ddy) = (cx - m.cx, cy - m.cy);
+            let up = -(ddx + ddy) * 16.0;
+            let across = (ddx - ddy).abs() * 32.0;
+            // The flank is a cone over the foot's ellipse (45 r wide, 22.6 r
+            // tall); the sprite's height is the summit's (see `Site::spec`, with
+            // the lowest form's cap so only what is surely covered counts).
+            let height = (m.peak * 12.0 * 1.3).clamp(90.0, 230.0).min(m.radius * 19.0);
+            let reach = height + m.radius * 22.6;
+            if up <= 0.0 || up >= reach {
+                return false;
+            }
+            across + half < m.radius * 45.0 * (1.0 - up / reach)
+        })
+    }
+
     /// Flatten a lot to one level (a graded pad) and record it.
     fn grade_lot(&mut self, x: i32, y: i32, w: i32, h: i32, level: u8) {
         for ty in y..y + h {
@@ -2970,6 +4469,120 @@ impl Sim {
         }
     }
 
+    /// B202/D182: may a building go up on this plot without walling up a
+    /// door? Its own door must open on free ground, and every building whose
+    /// door it would cover must have another side to put its door on. A lot
+    /// that is not a building (a park, a car park) is open ground and blocks
+    /// nothing.
+    pub(crate) fn blocks_a_door(&self, x: i32, y: i32, w: i32, h: i32, kind: LotKind, front: u8) -> bool {
+        if !physics::builds_on_plot(kind) {
+            return false;
+        }
+        let me = Lot { x, y, w, h, level: 0, kind, storeys: 0, style: 0, seed: 0, front, stage: Stage::Staked, stage_end: 0.0, started: 0.0 };
+        let mine = people::door_tile(&me);
+        let walled = |t: (i32, i32)| me.covers(t.0, t.1) || self.lots.iter().any(|o| physics::builds_on_plot(o.kind) && o.covers(t.0, t.1));
+        if walled(mine) && self.free_front(&me, &walled).is_none() {
+            return true;
+        }
+        self.lots.iter().filter(|l| physics::builds_on_plot(l.kind)).any(|l| {
+            let d = people::door_tile(l);
+            me.covers(d.0, d.1) && self.free_front(l, &walled).is_none()
+        })
+    }
+
+    /// B202: the side a building's door can open on: its own front if the step
+    /// there is not walled, else the first other side whose step is a lane or a
+    /// pavement, else any side whose step is open ground.
+    fn free_front(&self, l: &Lot, walled: &dyn Fn((i32, i32)) -> bool) -> Option<u8> {
+        let step = |f: u8| people::door_tile(&Lot { front: f, ..l.clone() });
+        let open = |f: u8| {
+            let t = step(f);
+            self.map.in_bounds(t.0, t.1) && !walled(t) && !self.map.at(t.0, t.1).is_water()
+        };
+        if open(l.front) {
+            return Some(l.front);
+        }
+        let worked = |f: u8| {
+            let t = step(f);
+            let k = self.map.at(t.0, t.1).kind;
+            k.is_lane() || k == map::Kind::Sidewalk
+        };
+        (0..4u8).filter(|&f| f != l.front).find(|&f| open(f) && worked(f)).or_else(|| (0..4u8).find(|&f| open(f)))
+    }
+
+    /// B202: every building whose door opens into another building turns its
+    /// door to a free side, if it has one (a city saved before the door rule).
+    /// Returns how many turned.
+    pub fn refront_all_doors(&mut self) -> usize {
+        let built: Vec<Lot> = self.lots.iter().filter(|l| physics::builds_on_plot(l.kind)).cloned().collect();
+        let walled = |t: (i32, i32)| built.iter().any(|o| o.covers(t.0, t.1));
+        let mut n = 0;
+        for i in 0..self.lots.len() {
+            let l = &self.lots[i];
+            // (B256: a theme's set piece has no door: a load turned a castle's
+            // wall pieces where they stand next to each other.)
+            if !physics::builds_on_plot(l.kind) || l.kind == LotKind::ThemeSite || !walled(people::door_tile(l)) {
+                continue;
+            }
+            if let Some(f) = self.free_front(l, &walled) {
+                if f != l.front {
+                    let old = people::door_tile(l);
+                    self.lots[i].front = f;
+                    let new = people::door_tile(&self.lots[i]);
+                    self.remap_door(old, new);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// B202: the residents and the staff of a building whose door turned now
+    /// come and go by the new door (home and work are kept as door tiles).
+    fn remap_door(&mut self, old: (i32, i32), new: (i32, i32)) {
+        for p in self.people.list.iter_mut() {
+            if p.home == Some(old) {
+                p.home = Some(new);
+            }
+            if p.job == Some(old) {
+                p.job = Some(new);
+            }
+        }
+    }
+
+    /// B202: after a building went up, every older building whose door it
+    /// covered turns its door to a free side (`blocks_a_door` made sure one
+    /// exists).
+    pub(crate) fn refront_covered_doors(&mut self) {
+        let Some(new) = self.lots.last().cloned() else { return };
+        if !physics::builds_on_plot(new.kind) {
+            return;
+        }
+        let n = self.lots.len() - 1;
+        let built: Vec<Lot> = self.lots.iter().filter(|l| physics::builds_on_plot(l.kind)).cloned().collect();
+        let walled = |t: (i32, i32)| built.iter().any(|o| o.covers(t.0, t.1));
+        for i in 0..=n {
+            let l = &self.lots[i];
+            if !physics::builds_on_plot(l.kind) || l.kind == LotKind::ThemeSite {
+                continue;
+            }
+            let d = people::door_tile(l);
+            // The older buildings the new one covers, and the new one itself
+            // when its frontage door would open into a wall.
+            if !(new.covers(d.0, d.1) || (i == n && walled(d))) {
+                continue;
+            }
+            if let Some(f) = self.free_front(l, &walled) {
+                if f != l.front {
+                    let old = people::door_tile(l);
+                    self.lots[i].front = f;
+                    let new = people::door_tile(&self.lots[i]);
+                    self.remap_door(old, new);
+                }
+            }
+        }
+    }
+
     fn try_lot(&mut self, x: i32, y: i32, kind: LotKind, rng: &mut Rng) -> bool {
         let (w, h) = match kind {
             // B26b: a plot is a plot — 2x2 (or a narrow 2x1) with a garden, so
@@ -2991,10 +4604,19 @@ impl Sim {
             self.lot_reason[0] += 1;
             return false;
         }
+        // B252 stage B: a planned park's ground is kept for the park.
+        if self.pending_park_rects().iter().any(|k| x <= k.2 && x + w - 1 >= k.0 && y <= k.3 && y + h - 1 >= k.1) {
+            self.lot_reason[4] += 1;
+            return false;
+        }
         // B58/D73: nothing is built on the airfield's ground — a house on a
         // runway is the kind of absurdity D73 exists to stop.
         if (0..h).any(|dy| (0..w).any(|dx| self.on_airfield(x + dx, y + dy))) {
             self.lot_reason[7 % 8] += 1;
+            return false;
+        }
+        // B251: a derelict site a tool is watching go wild.
+        if self.nature_held(x, y, w, h) {
             return false;
         }
         if kind != LotKind::Cemetery && self.near_cemetery(x, y, w, h) {
@@ -3018,6 +4640,16 @@ impl Sim {
             for tx in x..x + w {
                 let t = self.map.at(tx, ty);
                 if t.kind.is_water() || t.kind.is_lane() || t.kind == Kind::Sidewalk {
+                    self.lot_reason[1] += 1;
+                    return false;
+                }
+                // B247: nor on the railway's own ground (B58d, as
+                // `place_planned`): a depot road or a loading siding laid on
+                // grass took a terrace an hour later, `heal_footprints` cleared
+                // it, and the next was built in its place (islands seed 3333:
+                // ten times on one plot in ten days); a save made in between
+                // reloaded with those lots and their people gone (H203 #20).
+                if self.on_rail_ground(tx, ty) {
                     self.lot_reason[1] += 1;
                     return false;
                 }
@@ -3105,6 +4737,19 @@ impl Sim {
             self.lot_reason[6] += 1;
             return false;
         };
+        // B138: no building in a pit. The ground across the two faces the
+        // camera sees must not stand more than a kerb above this pad, or the
+        // hillside in front of it paints over the house it hides. A landmark is
+        // sited deliberately (the cathedral on its rise) and keeps its plot.
+        if !matches!(kind, LotKind::Landmark(_)) && self.bank_over_pad(x, y, w, h, level) > 0 {
+            self.lot_reason[2] += 1;
+            return false;
+        }
+        // B138: nothing in the lee of a rock landform (see `behind_a_massif`).
+        if !matches!(kind, LotKind::Landmark(_)) && self.behind_a_massif(x, y, w, h) {
+            self.lot_reason[2] += 1;
+            return false;
+        }
         // B66: no plot on land the streets cannot reach. An islet across the
         // water, or a sandbar twenty tiles from the nearest lane, gets no lots:
         // the villagers who live there can never be routed (islands seed 3).
@@ -3126,10 +4771,19 @@ impl Sim {
             self.lot_reason[7] += 1;
             return false;
         }
+        // B202: no wall across a neighbour's door, and no door into a wall.
+        if self.blocks_a_door(x, y, w, h, kind, front_dir) {
+            self.lot_reason[1] += 1;
+            return false;
+        }
         self.grade_lot(x, y, w, h, level);
         self.stats.dev_built += 1;
-        let storeys = (kind.base_storeys().max(1) + rng.usize(2) as u8)
+        let mut storeys = (kind.base_storeys().max(1) + rng.usize(2) as u8)
             .min(self.headroom_storeys(x, y).max(kind.base_storeys().min(2)));
+        // B252 stage C: low in front of a big park.
+        if self.in_front_of_big_park(x, y) {
+            storeys = storeys.min(crate::blocks::FRONT_OF_PARK_STOREYS);
+        }
         let style = self.district_at(x, y).style();
         self.lots.push(Lot {
             x,
@@ -3146,6 +4800,7 @@ impl Sim {
             stage_end: self.time + HOUSE_SECONDS / 6.0,
             started: self.time,
         });
+        self.refront_covered_doors();
         let i = self.lots.len() - 1;
         self.events.push(Event {
             time: self.time,
@@ -3372,7 +5027,10 @@ impl Sim {
         };
         let mut rng = self.rng(0x700);
         let noise = rng.next_u64();
-        let Some(path) = grid::route(&self.map, from, to, true, noise, &BTreeSet::new()) else {
+        // B243 round 2: the approach never runs through a themed world's
+        // keep, market or plaza (a wall it may cross: a gate).
+        let sites = self.theme_site_tiles();
+        let Some(path) = grid::route(&self.map, from, to, true, noise, &sites) else {
             return false;
         };
         // A deck may only cross a river: if the route wanders over a sea or a
@@ -3407,8 +5065,12 @@ impl Sim {
             .iter()
             .flat_map(|&(x, y)| [(x, y), (x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)])
             .collect();
-        self.lots
-            .retain(|l| !(l.y..l.y + l.h).any(|ty| (l.x..l.x + l.w).any(|tx| near.contains(&(tx, ty)))));
+        // B243 round 2: a themed world's keep, market or plaza beside the
+        // approach stays (the route itself goes round it).
+        self.lots.retain(|l| {
+            (l.kind == LotKind::ThemeSite && !l.is_wall())
+                || !(l.y..l.y + l.h).any(|ty| (l.x..l.x + l.w).any(|tx| near.contains(&(tx, ty))))
+        });
         if crossed == 0 {
             // The route found a way round: no bridge this time.
             return false;
@@ -3445,6 +5107,7 @@ impl Sim {
                         || t.kind.is_rocky()
                         || t.max_level() > 7
                         || self.lots.iter().any(|l| l.covers(tx, ty))
+                        || self.on_airfield(tx, ty)
                     {
                         ok = false;
                     }
@@ -3652,6 +5315,10 @@ impl Sim {
     /// street inside the built-up area is paved, nearest the core first, a few
     /// tiles per decision so it stays a visible job (D33).
     fn pave_works(&mut self) -> bool {
+        // B121: road works wait while the treasury is in deficit.
+        if self.defers_services() {
+            return false;
+        }
         if self.era() < Era::Town {
             return self.upgrade_some();
         }
@@ -3749,6 +5416,15 @@ impl Sim {
         self.map.set(x, y, tile);
         self.overrides.insert((x, y), tile);
         self.changes.insert((x, y));
+        let old_paved = matches!(old.kind, map::Kind::Paved | map::Kind::Road | map::Kind::Bridge);
+        let new_paved = matches!(tile.kind, map::Kind::Paved | map::Kind::Road | map::Kind::Bridge);
+        if (old.kind.is_lane() && !tile.kind.is_lane())
+            || (old_paved && !new_paved)
+            || tile.is_water()
+            || matches!(tile.kind, map::Kind::Rock | map::Kind::Scree)
+        {
+            self.prune_tile_furniture(x, y);
+        }
     }
 
     /// Tiles changed since the last call (the renderer dirties only these).
@@ -3797,6 +5473,23 @@ impl Sim {
             mix(f.x as u64);
             mix(f.y as u64);
         }
+        // B251: nature's cells are part of what the land is.
+        for (&(x, y), c) in &self.nature.cells {
+            // Only cells that are still nature's (what a save carries).
+            if !nature::live_cell(&self.map, x, y, c) {
+                continue;
+            }
+            mix(x as u64 | (y as u64) << 32);
+            mix(c.since.to_bits() ^ (c.life as u64) << 3 ^ (c.species.id() as u64) << 8);
+        }
+        // B251 stage 3: what is burning, and who is out on the line.
+        for (&(x, y), b) in &self.nature.fire.burning {
+            mix(x as u64 | (y as u64) << 32);
+            mix(b.since.to_bits() ^ (b.fuel as u64) << 1 ^ b.crown as u64);
+        }
+        for u in &self.nature.fire.units {
+            mix(u.t0.to_bits() ^ (u.kind as u64) << 2 ^ (u.act as u64) << 5);
+        }
         // B43: the residents are part of what the city *is*.
         for p in &self.people.list {
             mix(p.first as u64 | (p.last as u64) << 8 | (p.age as u64) << 16);
@@ -3842,10 +5535,13 @@ impl Sim {
                 mix(x as u64 | (y as u64) << 20);
             }
         }
-        for &(x, y) in &self.tech.towers {
+        // B194: a save writes the towers and turbines sorted, so the hash must
+        // mix them sorted too, or a reload of a town that staked them in
+        // another order changes the world's hash.
+        for &(x, y) in &self.tech.towers.iter().copied().collect::<BTreeSet<_>>() {
             mix(x as u64 | (y as u64) << 20 | 1 << 44);
         }
-        for &(x, y) in &self.tech.turbines {
+        for &(x, y) in &self.tech.turbines.iter().copied().collect::<BTreeSet<_>>() {
             mix(x as u64 | (y as u64) << 20 | 2 << 44);
         }
         for (&(x, y), &s) in &self.tech.solar {
@@ -3860,6 +5556,19 @@ impl Sim {
         let c = &self.civics;
         mix(c.mood.to_bits() as u64 | (c.vacancy.to_bits() as u64) << 32);
         mix(c.smog.to_bits() as u64 | (c.cleanups as u64) << 32);
+        {
+            let e = &self.econ;
+            mix(e.treasury as u64 ^ (e.defer as u64) << 56);
+            mix(e.prices.rent.to_bits() as u64 | (e.prices.wage.to_bits() as u64) << 32);
+            mix(e.prices.goods.to_bits() as u64 | (e.prices.fare.to_bits() as u64) << 32);
+            for b in &e.biz {
+                mix(b.x as u32 as u64 | (b.y as u32 as u64) << 32 ^ (b.front as u64) << 63);
+                mix(b.health.to_bits() as u64 | (b.closed as u64) << 32 | (b.grown as u64) << 33 | (b.loss_days as u64) << 40);
+            }
+            for h in &e.hoods {
+                mix(h.prosper.to_bits() as u64 | (h.income.to_bits() as u64) << 32);
+            }
+        }
         for co in &c.companies {
             mix(co.a as u64 | (co.b as u64) << 8 | (co.kind as u64) << 16 | (co.floors as u64) << 24 | (co.closed as u64) << 32);
             mix(co.hq.0 as u32 as u64 | (co.hq.1 as u32 as u64) << 32);
@@ -3946,8 +5655,11 @@ mod tests {
         // B40: the settlement ticks at 2 s and the city at 20 s, and `advance`
         // carries the remainder between calls, so the two runs are compared at
         // the same *instant* (b's), not at the same nominal day.
+        // B251: nature and wildfires run on the real life clock, which a
+        // catch-up never moves (time away must not shorten a world's life), so
+        // b holds the real clock still too: D45 is about the sim clock.
         while b.time < 5.0 * 86400.0 {
-            b.advance(600.0);
+            b.advance_with_real(0.0, 600.0);
         }
         a.run_to(b.time);
         assert_eq!(a.hash(), b.hash());
@@ -4019,6 +5731,38 @@ mod tests {
             for p in b.log_piles() {
                 assert!(!b.map.at(p.x, p.y).kind.is_lane(), "a pile on a street");
             }
+        }
+    }
+
+    /// B106 item 11 (D104): the tent camp is seen for a morning (three hours
+    /// at month pace) with the wagon, a cook and settlers resting at the fire,
+    /// while the settlement itself (struck, cabins, planner) is untouched.
+    #[test]
+    fn the_camp_is_seen_for_a_morning() {
+        for seed in 1..=3u64 {
+            let mut a = sim(seed);
+            while !a.settlers.arrived {
+                a.run_to(a.time + 20.0);
+                assert!(a.time < 3600.0, "seed {seed}: the party never arrived");
+            }
+            let t0 = a.settlers.arrived_at;
+            let h = 3600.0;
+            for at in [0.5, 1.5, 2.5] {
+                a.run_to(t0 + at * h);
+                // The picture, not the sim: the ghost holds the camp.
+                let held = a.settlers.camp.is_some() || a.settlers.ghost.is_some();
+                assert!(held, "seed {seed}: no camp to show {at} h in");
+            }
+            // The drawn figures: the wagon, the cook and the resting settlers,
+            // wherever the fire's ground has not been taken (as before, a cabin
+            // may be staked on it).
+            let kinds: Vec<u8> = a.settlers_at(t0 + 1.5 * h).iter().map(|m| m.2).collect();
+            if a.camp().map(|c| c.fire_ok).unwrap_or(false) {
+                assert!(kinds.contains(&4) || kinds.contains(&1), "seed {seed}: an empty camp");
+            }
+            a.run_to(t0 + 3.2 * h);
+            assert!(a.camp().is_none(), "seed {seed}: the camp is still drawn 3.2 h in");
+            assert!(a.settlers_at(a.smooth_time()).is_empty());
         }
     }
 
@@ -4272,6 +6016,64 @@ mod tests {
         }
     }
 
+    /// B105 item 2 (D34/D102): a house on a hill stands on a level pad, and the
+    /// step down from that pad is a **retaining wall or a graded embankment**,
+    /// never bare ground the house looks sunk into. The pad itself is
+    /// `grade_lot`; this checks the rim, tile edge by tile edge, on the ground
+    /// the lots actually own.
+    #[test]
+    fn a_pad_at_a_step_has_its_wall_all_round() {
+        for seed in [1u64, 7, 11] {
+            let mut a = sim(seed);
+            a.run_to(40.0 * 86400.0);
+            let (w, h) = (a.map.w, a.map.h);
+            let covered: Vec<bool> = {
+                let mut v = vec![false; (w * h) as usize];
+                for l in &a.lots {
+                    for ty in l.y..l.y + l.h {
+                        for tx in l.x..l.x + l.w {
+                            if tx >= 0 && ty >= 0 && tx < w && ty < h {
+                                v[(ty * w + tx) as usize] = true;
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            let mut checked = 0;
+            for l in &a.lots {
+                for ty in l.y..l.y + l.h {
+                    for tx in l.x..l.x + l.w {
+                        for (edge, d) in [(0usize, (1i32, 0i32)), (1, (0, 1)), (2, (-1, 0)), (3, (0, -1))] {
+                            let (nx, ny) = (tx + d.0, ty + d.1);
+                            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                                continue;
+                            }
+                            if covered[(ny * w + nx) as usize] {
+                                continue; // the next tile of the same lot
+                            }
+                            let t = a.map.at(tx, ty);
+                            let n = a.map.at(nx, ny);
+                            if n.min_level() == t.min_level() {
+                                continue;
+                            }
+                            checked += 1;
+                            assert!(
+                                map::edge_works(t.aux, edge) > 0,
+                                "seed {seed}: lot at {},{} edge {edge} steps from level {} to {} with no wall or embankment",
+                                l.x,
+                                l.y,
+                                t.min_level(),
+                                n.min_level()
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(checked > 0, "seed {seed}: no lot sits at a step at all");
+        }
+    }
+
     #[test]
     fn houses_stand_on_graded_pads() {
         let mut a = sim(1);
@@ -4349,9 +6151,9 @@ mod tests {
                     s.found_again();
                     let (x, y) = s.founding;
                     let sx = vp.origin.0 as f32
-                        + (x as f32 + 0.5 - y as f32 - 0.5) * map::iso_consts::HALF_W as f32;
+                        + (x as f32 + 0.5 - y as f32 - 0.5) * map::iso_consts::half_w() as f32;
                     let sy = vp.origin.1 as f32
-                        + (x as f32 + 0.5 + y as f32 + 0.5) * map::iso_consts::HALF_H as f32;
+                        + (x as f32 + 0.5 + y as f32 + 0.5) * map::iso_consts::half_h() as f32;
                     let dx = (sx - w as f32 * 0.5).abs() / w as f32;
                     let dy = (sy - h as f32 * 0.5).abs() / h as f32;
                     let band = if biome == map::Biome::Temperate { 0.10 } else { 0.22 };
@@ -4462,17 +6264,68 @@ mod tests {
                 }
             }
             if let Some(r) = road_level {
-                // The pad is levelled to the street when it is staked, but a lane
-                // can be regraded later (a bridge approach, B21's coastal ramps),
-                // so one level of step is allowed — a kerb, not a raised slab.
+                // The pad is levelled to the street when it is staked, but the
+                // lanes are not fixed after that: one can be regraded (a bridge
+                // approach, B21's coastal ramps) or a new street laid at the
+                // foot of the rise the lot stands on. Two levels of later drift
+                // are allowed for that — the pad itself was staked level with
+                // the lane it fronted (B138 kept the ordering, not the slack).
                 assert!(
-                    l.level as i32 - r as i32 <= 1,
+                    l.level as i32 - r as i32 <= 2,
                     "lot at {},{} is {} above its road",
                     l.x,
                     l.y,
                     l.level as i32 - r as i32
                 );
             }
+        }
+    }
+
+    /// B138: no lot stands in a pit. The camera looks across a pad's +x and +y
+    /// sides, and the ground there is painted over whatever stands behind it:
+    /// a bank more than a kerb above the pad hides the ground floor — the
+    /// half-buried houses the owner saw. A lane may be regraded after a lot is
+    /// staked (a bridge approach), so one more level of drift is allowed.
+    #[test]
+    fn no_lot_stands_in_a_pit() {
+        let vp = map::world_for_viewport(1920, 1080);
+        let focus = map::screen_to_tile(&vp, 960.0, 540.0);
+        for (seed, biome) in [
+            (1u64, map::Biome::Temperate),
+            (7, map::Biome::Alpine),
+            (4, map::Biome::Highlands),
+        ] {
+            let mut a = Sim::with_focus_in(seed, Pace::Month, vp.w, vp.h, focus, Some(biome));
+            a.run_to(20.0 * 86400.0);
+            for l in &a.lots {
+                // Landmarks are sited deliberately (the cathedral on its rise).
+                if matches!(l.kind, LotKind::Landmark(_)) {
+                    continue;
+                }
+                let worst = a.bank_over_pad(l.x, l.y, l.w, l.h, l.level);
+                assert!(
+                    worst <= 1,
+                    "seed {seed} {}: the {:?} at {},{} sits {} levels in a pit",
+                    biome.name(),
+                    l.kind,
+                    l.x,
+                    l.y,
+                    worst
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_lot_counts() {
+        let vp = map::world_for_viewport(1920, 1080);
+        for (seed, biome) in [(1u64, map::Biome::Temperate), (3, map::Biome::Islands), (7, map::Biome::Alpine), (4, map::Biome::Highlands), (9, map::Biome::Desert)] {
+            let mut s = Sim::with_focus_in(seed, Pace::Month, vp.w, vp.h, (vp.w as f32 * 0.5, vp.h as f32 * 0.5), Some(biome));
+            s.run_to(60.0 * 86400.0);
+            let a = s.lots.len();
+            s.run_to(120.0 * 86400.0);
+            eprintln!("PROBE {seed} {} d60={a} d120={}", biome.name(), s.lots.len());
         }
     }
 
@@ -4561,6 +6414,7 @@ mod tests {
                     | LotKind::ChargingHub
                     | LotKind::DriveThrough
                     | LotKind::CarWash
+                    | LotKind::ThemeSite
                     | LotKind::Dealership
                     | LotKind::Motel
             ) {
@@ -4700,9 +6554,10 @@ mod tests {
             let rate = ok as f32 / tried as f32;
             assert!(
                 rate >= 0.98,
-                "day {day}: only {:.1} % of trips routed ({ok}/{tried}, why {:?})",
+                "day {day}: only {:.1} % of trips routed ({ok}/{tried}, why {:?}, skipped {:?})",
                 rate * 100.0,
-                a.traffic.why
+                a.traffic.why,
+                a.traffic.skipped
             );
         }
     }
@@ -4743,6 +6598,9 @@ mod tests {
         // sits just after the founding point, at byte 41).
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        // B223: the v26 recipe block sits right after the land byte, so it has
+        // to go before that byte does.
+        crate::save::drop_recipe_block(&mut bytes);
         bytes.remove(41);
         std::fs::write(&path, &bytes).unwrap();
         let b = Sim::load(&path).unwrap();
@@ -4823,3 +6681,72 @@ mod tests {
         assert!(dt.as_secs_f64() < 2.0, "catch-up took {:.2?}", dt);
     }
 }
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod police_tests;
+#[cfg(test)]
+mod jn_tests;
+#[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
+mod b260_tests;
+#[cfg(test)]
+mod realtime_tests;
+#[cfg(test)]
+mod jn_tests2;
+#[cfg(test)]
+mod jn_tests3;
+#[cfg(test)]
+mod b247_probe;
+#[cfg(test)]
+mod b273_probe;
+#[cfg(test)]
+mod b273_events;
+#[cfg(test)]
+mod b273_tests;
+#[cfg(test)]
+mod netdiag;
+#[cfg(test)]
+mod netdiag2;
+#[cfg(test)]
+mod newsroom_tests;
+
+#[cfg(test)]
+mod recipe_tests;
+
+/// B223: is the recipe generator switched on for new worlds (`CITYLIVE_WORLDGEN=2`)?
+pub fn worldgen2() -> bool {
+    matches!(std::env::var("CITYLIVE_WORLDGEN").as_deref(), Ok("2"))
+}
+
+/// B223: the land the next world will stand on (the ending's morph shows it
+/// before the rebirth builds it): a fresh recipe for the new seed when the
+/// recipe generator is on, the old generator otherwise.
+pub(crate) fn next_world_map(seed: u64, w: i32, h: i32, biome: map::Biome) -> Option<map::TileMap> {
+    next_world_map_in(seed, w, h, biome, worldgen2())
+}
+
+/// [`next_world_map`] with the generator chosen by the caller, so a test can
+/// take either branch without setting a process-wide environment variable.
+pub(crate) fn next_world_map_in(
+    seed: u64,
+    w: i32,
+    h: i32,
+    biome: map::Biome,
+    from_recipe: bool,
+) -> Option<map::TileMap> {
+    if from_recipe {
+        let recipe = map::WorldRecipe::roll(seed, Some(biome));
+        map::try_generate_recipe(seed, w, h, &recipe, true).ok()
+    } else {
+        map::generate_with(seed, w, h, Some(biome)).ok()
+    }
+}
+
+#[cfg(test)]
+mod emergency_tests;
+#[cfg(test)]
+mod walkfix_tests;
+#[cfg(test)]
+mod fire_tests;

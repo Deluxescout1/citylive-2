@@ -140,8 +140,15 @@ ask() { # ask "question" -> 0 for yes
     case "$ans" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
 }
 
+is_x11() {
+    [ "${XDG_SESSION_TYPE:-}" = x11 ] && return 0
+    # A Wayland session with XWayland also sets DISPLAY: never call it X11.
+    [ "${XDG_SESSION_TYPE:-}" = wayland ] && return 1
+    [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && return 0
+    return 1
+}
 is_kde() { case ":${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}:" in *KDE*|*plasma*|*Plasma*) return 0 ;; esac; return 1; }
-is_gnome() { case ":${XDG_CURRENT_DESKTOP:-}:" in *GNOME*|*Unity*|*ubuntu*|*Ubuntu*) return 0 ;; esac; return 1; }
+is_gnome() { case ":${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}:" in *GNOME*|*gnome*|*Unity*|*ubuntu*|*Ubuntu*) return 0 ;; esac; return 1; }
 
 # put SRC DEST MODE: copy beside the destination, then rename over it, so a running
 # program is replaced atomically and a half-copied file is never seen.
@@ -154,9 +161,13 @@ put() {
 
 pick_presenter() {
     [ -n "$PRESENTER" ] && { echo "$PRESENTER"; return; }
+    # Plasma and GNOME have their own wallpaper hooks that work on Wayland and X11 alike
+    # (the plugin / extension draws inside the shell, under its icons); every other X11
+    # desktop (XFCE, Cinnamon, MATE, i3...) gets the X11 desktop window, and every other
+    # Wayland compositor (Sway, Hyprland, COSMIC...) the layer-shell background.
     if is_kde && [ -f "$HERE/plasma/frames/build-install.sh" ]; then echo plasma
     elif is_gnome && [ -x "$HERE/bin/citylive-iso-gnome" ]; then echo gnome
-    elif [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && [ -x "$HERE/bin/citylive-iso-x11" ]; then echo x11
+    elif is_x11 && [ -x "$HERE/bin/citylive-iso-x11" ]; then echo x11
     else echo wayland
     fi
 }
@@ -165,7 +176,9 @@ write_unit() { # write_unit PRESENTER
     case "$1" in
         plasma) EXEC="$DATA/bin/citylive-iso --export-shm %t/citylive-iso/shm" ;;
         wayland) EXEC="$DATA/bin/citylive-iso" ;;
-        gnome) EXEC="$DATA/bin/citylive-iso-gnome" ;;
+        # The session type can change at every login (GNOME on Wayland or on Xorg):
+        # citylive-2-session picks the GNOME or X11 presenter each time it starts.
+        gnome) EXEC="$DATA/bin/citylive-2-session" ;;
         x11) EXEC="$DATA/bin/citylive-iso-x11" ;;
         *) die "unknown presenter '$1' (plasma, wayland, gnome or x11)" ;;
     esac
@@ -195,14 +208,15 @@ EOF
 
 plasma_module() {
     # Build and install org.citylive.frames, then let the program select the wallpaper plugin.
-    have cmake && have g++ || {
-        warn "the Plasma module needs cmake and g++ plus the Qt 6 development packages:"
-        warn "  Debian/Ubuntu: sudo apt install cmake g++ qt6-base-dev qt6-base-private-dev qt6-declarative-dev"
-        warn "  Fedora:        sudo dnf install cmake gcc-c++ qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel"
-        warn "  Arch:          sudo pacman -S --needed cmake gcc qt6-base qt6-declarative"
+    if ! have cmake || ! have g++ || { ! have make && ! have ninja; }; then
+        warn "the Plasma module needs cmake, make, g++ plus the Qt 6 development packages:"
+        warn "  Debian/Ubuntu: sudo apt install cmake make g++ qt6-base-dev qt6-base-private-dev qt6-declarative-dev"
+        warn "  Fedora:        sudo dnf install cmake make gcc-c++ qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel"
+        warn "  openSUSE:      sudo zypper install cmake make gcc-c++ qt6-base-devel qt6-base-private-devel qt6-declarative-devel"
+        warn "  Arch:          sudo pacman -S --needed cmake make gcc qt6-base qt6-declarative"
         warn "then run:  sh $DATA/install.sh --install-plasma"
         return 1
-    }
+    fi
     say "Building the Plasma module (a minute or two)..."
     BUILD_DIR="${TMPDIR:-/tmp}/citylive-2-frames-build.$$" \
         sh "$HERE/plasma/frames/build-install.sh" > "${TMPDIR:-/tmp}/citylive-2-plasma-build.log" 2>&1 \
@@ -268,10 +282,43 @@ EOF
 have update-desktop-database && update-desktop-database "$APPDIR" 2>/dev/null || true
 
 if [ "$UPDATE" = 1 ]; then
-    # The self-updater: refresh the Plasma module only if its source changed.
-    if [ -f "$DATA/plasma-frames.sum" ]; then
+    # The self-updater (B239: "sets itself back up"). Anything it cannot do by
+    # itself goes to $DATA/update-notices (one "key<TAB>text" line each), which
+    # the program shows once on the settings page and as a notification.
+    NOTICES="$DATA/update-notices"
+    notice() { printf '%s\t%s\n' "$1" "$2" >> "$NOTICES"; }
+    # 1. The systemd unit: rewritten for this version (same presenter) when one is installed.
+    if [ -f "$UNITDIR/$UNIT" ] && [ -f "$DATA/presenter" ]; then
+        write_unit "$(cat "$DATA/presenter")" && have systemctl && systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    # 2. The Plasma module: rebuilt only if its source changed (its ABI with the program).
+    if [ -f "$DATA/plasma-frames.sum" ] && [ -f "$HERE/plasma/frames/cityframe.cpp" ]; then
         NEW=$(cat "$HERE/plasma/frames/cityframe.cpp" "$HERE/plasma/frames/cityframe.h" "$HERE/plasma/frames/CMakeLists.txt" | sha256sum | cut -c1-16)
-        [ "$NEW" = "$(cat "$DATA/plasma-frames.sum")" ] || plasma_module || true
+        if [ "$NEW" != "$(cat "$DATA/plasma-frames.sum")" ]; then
+            if have cmake && have g++; then
+                if plasma_module; then
+                    notice plasma "The Plasma wallpaper module was rebuilt for this version; it is used after the desktop shell restarts (log out and in, or: systemctl --user restart plasma-plasmashell)."
+                else
+                    notice plasma "The Plasma wallpaper module did not rebuild for this version (log: ${TMPDIR:-/tmp}/citylive-2-plasma-build.log). Run: sh $DATA/install.sh --install-plasma"
+                fi
+            else
+                notice plasma "The Plasma wallpaper module must be rebuilt for this version but cmake/g++ are missing. Install cmake, g++ and the Qt 6 development packages, then run: sh $DATA/install.sh --install-plasma"
+            fi
+        fi
+    fi
+    # 3. The GNOME extension: reinstalled when it is installed and changed.
+    EXT="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/citylive-iso@citylive.org"
+    SRC_EXT="$HERE/gnome-extension/citylive-iso@citylive.org"
+    if [ -d "$EXT" ] && [ -d "$SRC_EXT" ] && ! diff -r "$SRC_EXT" "$EXT" >/dev/null 2>&1; then
+        rm -rf "$EXT.new.$$"
+        cp -R "$SRC_EXT" "$EXT.new.$$" && rm -rf "$EXT" && mv "$EXT.new.$$" "$EXT"
+        if have gnome-extensions && gnome-extensions disable citylive-iso@citylive.org 2>/dev/null \
+            && gnome-extensions enable citylive-iso@citylive.org 2>/dev/null \
+            && [ "${XDG_SESSION_TYPE:-}" = x11 ]; then
+            : # X11 GNOME reloads an extension on disable/enable
+        else
+            notice gnome "The GNOME extension was updated; log out and back in to load the new version (the wallpaper keeps running meanwhile)."
+        fi
     fi
     if [ "$NO_RESTART" = 0 ] && have systemctl && systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
         systemctl --user restart "$UNIT" || true
@@ -297,15 +344,77 @@ if [ "$P" = gnome ] && [ -d "$HERE/gnome-extension/citylive-iso@citylive.org" ];
     EXT="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/citylive-iso@citylive.org"
     mkdir -p "$(dirname "$EXT")"
     rm -rf "$EXT"
-    cp -R "$HERE/gnome-extension/citylive-iso@citylive.org" "$EXT"
-    have gnome-extensions && gnome-extensions enable citylive-iso@citylive.org 2>/dev/null || \
+    # GNOME 42-44 (Ubuntu 22.04, Debian 12) only load the pre-ES-module form (B238).
+    EXT_SRC="$HERE/gnome-extension/citylive-iso@citylive.org"
+    SHELL_MAJOR=$(gnome-shell --version 2>/dev/null | sed -n 's/^GNOME Shell \([0-9]*\).*/\1/p')
+    if [ -n "$SHELL_MAJOR" ] && [ "$SHELL_MAJOR" -lt 45 ] && [ -d "$HERE/gnome-extension/legacy/citylive-iso@citylive.org" ]; then
+        EXT_SRC="$HERE/gnome-extension/legacy/citylive-iso@citylive.org"
+    fi
+    cp -R "$EXT_SRC" "$EXT"
+    if have gnome-extensions && gnome-extensions enable citylive-iso@citylive.org 2>/dev/null; then
+        :
+    else
+        # Pre-enable in GSettings so it activates automatically at next login.
+        if have gsettings; then
+            gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true
+            CUR=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "[]")
+            case "$CUR" in
+                *citylive-iso@citylive.org*) ;;
+                "@as []"|"[]")
+                    gsettings set org.gnome.shell enabled-extensions "['citylive-iso@citylive.org']" 2>/dev/null || true
+                    ;;
+                *)
+                    NEW=$(printf '%s' "$CUR" | sed "s/\]$/, 'citylive-iso@citylive.org']/")
+                    gsettings set org.gnome.shell enabled-extensions "$NEW" 2>/dev/null || true
+                    ;;
+            esac
+        fi
         say "Enable the GNOME extension 'CityLive Iso Wallpaper' after logging out and in again."
+    fi
+fi
+
+# Write an XDG autostart fallback for desktops (XFCE, Cinnamon, Hyprland, non-systemd)
+# that do not activate systemd's graphical-session.target.
+AUTOSTARTDIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+if [ "$NO_SERVICE" = 0 ]; then
+mkdir -p "$AUTOSTARTDIR"
+cat > "$DATA/bin/citylive-2-autostart" <<'EOF'
+#!/bin/sh
+DATA=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+P=$(cat "$DATA/presenter" 2>/dev/null || echo wayland)
+case "$P" in
+    plasma)  CMD="$DATA/bin/citylive-iso --export-shm ${XDG_RUNTIME_DIR:-/tmp}/citylive-iso/shm" ;;
+    gnome)   CMD="$DATA/bin/citylive-2-session" ;;
+    x11)     CMD="$DATA/bin/citylive-iso-x11" ;;
+    *)       CMD="$DATA/bin/citylive-iso" ;;
+esac
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    # The service is the source of truth: a user who disabled it keeps it off.
+    systemctl --user is-enabled --quiet citylive-2.service || exit 0
+    systemctl --user is-active --quiet citylive-2.service && exit 0
+    systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
+    exec systemctl --user start citylive-2.service
+fi
+exec $CMD
+EOF
+chmod 755 "$DATA/bin/citylive-2-autostart"
+cat > "$AUTOSTARTDIR/citylive-2.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Citylive 2
+Comment=Start Citylive 2 live wallpaper
+Exec=$DATA/bin/citylive-2-autostart
+Icon=$ICON
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
 fi
 
 if [ "$NO_SERVICE" = 1 ]; then
     say "Service skipped (--no-service). Run it with: $DATA/bin/citylive-iso"
 elif have systemctl; then
     write_unit "$P"
+    systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
     systemctl --user daemon-reload
     systemctl --user enable "$UNIT" >/dev/null 2>&1 || warn "could not enable the service"
     if [ "$NO_RESTART" = 0 ]; then
@@ -313,7 +422,23 @@ elif have systemctl; then
             || warn "the service is enabled but did not start (no graphical session?). It starts at your next login."
     fi
 else
-    warn "no systemctl: start it yourself with $DATA/bin/citylive-iso"
+    warn "no systemctl: autostart desktop entry written; start now with $DATA/bin/citylive-2-autostart"
+fi
+
+# The settings window (winit) needs libxkbcommon-x11 on X11; minimal XFCE installs
+# (Debian 12, Arch) do not have it, and the window would not open (B238).
+have_lib() {
+    for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /lib64; do
+        [ -e "$d/$1" ] && return 0
+    done
+    { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q "$1"
+}
+if [ -n "${DISPLAY:-}" ] && ! have_lib libxkbcommon-x11.so.0; then
+    warn "the settings window needs libxkbcommon-x11 on X11. Install it with:"
+    warn "  Debian/Ubuntu/Mint: sudo apt install libxkbcommon-x11-0"
+    warn "  Fedora:             sudo dnf install libxkbcommon-x11"
+    warn "  openSUSE:           sudo zypper install libxkbcommon-x11-0"
+    warn "  Arch:               sudo pacman -S libxkbcommon-x11"
 fi
 
 case ":$PATH:" in *":$BIN:"*) ;; *) say "Note: $BIN is not in your PATH." ;; esac

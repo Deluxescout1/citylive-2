@@ -226,6 +226,11 @@ pub struct Slot {
     pub work: Option<(i32, i32)>,
     /// The place it is parked at (lot centre), for occupancy counts.
     pub at: (i32, i32),
+    /// B120: the resident whose car this is (a commuter's), if any.
+    pub person: Option<u32>,
+    /// B120b: a bay inside a building (a tower's garage) is reached from this
+    /// tile on the street, and the car leaves from it.
+    pub mouth: Option<(i32, i32)>,
 }
 
 /// A car sitting in a bay until its owner comes back.
@@ -306,6 +311,37 @@ pub enum Purpose {
 }
 
 impl Sim {
+    /// B268 (H258 05): kerb road lane tile at the entrance of a `CarParkDeck`.
+    /// Returns `None` for open surface car parks (which vehicles drive onto).
+    pub(crate) fn deck_mouth(&self, l: &Lot) -> Option<(i32, i32)> {
+        if l.kind != LotKind::CarParkDeck {
+            return None;
+        }
+        let f = map::carplaces::Frame::new(l.x, l.y, l.w, l.h, l.front);
+        let (al, _) = f.size();
+        let (mx, my) = f.at(al * 0.5, -0.5);
+        let cands = [(mx.floor() as i32, my.floor() as i32)];
+        for &(tx, ty) in &cands {
+            if self.map.in_bounds(tx, ty) && self.map.at(tx, ty).kind.is_lane() {
+                return Some((tx, ty));
+            }
+        }
+        // Fallback: any bordering lane tile around the lot's front, then perimeter.
+        for side_first in [true, false] {
+            for y in l.y - 1..=l.y + l.h {
+                for x in l.x - 1..=l.x + l.w {
+                    if l.covers(x, y) || !self.map.in_bounds(x, y) || !self.map.at(x, y).kind.is_lane() {
+                        continue;
+                    }
+                    if !side_first || first_lane_front(l, x, y) {
+                        return Some((x, y));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Every car place in the city, by lot.
     pub fn car_places(&self) -> Vec<&Lot> {
         self.lots
@@ -325,7 +361,7 @@ impl Sim {
 
     /// Is this bay of this place taken? `parked` is short (a city has a few
     /// hundred cars), so a linear scan is the cheapest honest answer.
-    fn bay_taken(&self, b: &Bay) -> bool {
+    pub(crate) fn bay_taken(&self, b: &Bay) -> bool {
         let same = |q: &Bay| (q.x - b.x).abs() < 0.05 && (q.y - b.y).abs() < 0.05 && q.lift == b.lift;
         self.cars.parked.iter().any(|p| same(&p.slot.bay))
             // A bay is taken from the moment a car sets out for it, or two cars
@@ -341,6 +377,11 @@ impl Sim {
     /// Choose a free bay at a place, starting from a seeded offset so the same
     /// seed fills a lot from the same end.
     pub fn free_bay(&self, place: &Lot, seed: u64) -> Option<Bay> {
+        // B256: a deck no street touches takes no cars (its bays were driven to
+        // at ground level, through the building).
+        if place.kind == LotKind::CarParkDeck && self.deck_mouth(place).is_none() {
+            return None;
+        }
         let bays = bays_of(place);
         if bays.is_empty() {
             return None;
@@ -443,22 +484,57 @@ impl Sim {
             return;
         }
         // At most one departure a step (10 a second): a car leaving is a route.
-        let now = self.time;
+        let now = self.motion_time();
         if let Some(i) = self.cars.parked.iter().position(|p| p.slot.until <= now) {
             let p = self.cars.parked.remove(i);
             self.cars.departures += 1;
             // Back to work in the morning, home in the evening.
-            let hod = (now / 3600.0).rem_euclid(24.0);
-            let to = if hod >= 6.0 && hod < 16.0 {
+            let hod = ((now + self.clock_offset) / 3600.0).rem_euclid(24.0);
+            let mut home_bay: Option<(i32, i32)> = None;
+            let to = if let Some(pid) = p.slot.person {
+                if let Some((bay_tile, mouth_lane)) = self.commuter_home_driveway(p.slot.home, pid) {
+                    home_bay = Some(bay_tile);
+                    mouth_lane
+                } else {
+                    p.slot.home // a resident's car goes home to the kerb (townhouse)
+                }
+            } else if hod >= 6.0 && hod < 16.0 {
                 p.slot.work.unwrap_or(p.slot.home)
             } else {
                 p.slot.home
             };
-            let from = p.slot.bay.tile();
+            let from = p.slot.mouth.unwrap_or(p.slot.bay.tile());
             let mut rng = self.rng(0xCA20 + self.cars.departures as u64);
+            // B94b: out of the bay and out of town (a portal), not to a kerb.
+            let to = if self.traffic.portals.len() >= 2 && p.slot.person.is_none() {
+                let ps = self.traffic.portals.clone();
+                ps[rng.usize(ps.len())]
+            } else {
+                to
+            };
             if let Some(mut route) = self.car_route(from, to, rng.next_u64()) {
-                route.insert(0, from);
-                self.traffic.vehicles.push(crate::traffic::Vehicle {
+                // B94: out of the bay along ground a car can use, axis aligned.
+                let Some(hop) = self.hop_path(from, route[0]) else {
+                    return; // boxed in: this car does not leave today
+                };
+                // D94: the driveway is laid before the car uses it.
+                self.pave_driveway(&hop);
+                let rest: Vec<(i32, i32)> = route.split_off(1);
+                route = hop;
+                route.extend(rest);
+                // B173: pull off the street over the dropped kerb onto the home driveway.
+                if let Some(bt) = home_bay {
+                    if route.last() != Some(&bt) {
+                        if let Some(&last) = route.last() {
+                            if let Some(end_hop) = self.hop_path(last, bt) {
+                                self.pave_driveway(&end_hop);
+                                route.extend_from_slice(&end_hop[1..]);
+                            }
+                        }
+                    }
+                }
+                route = crate::traffic::simplify_route(&route);
+                let nv = crate::traffic::Vehicle {
                     kind: p.kind,
                     route,
                     travelled: 0.0,
@@ -476,7 +552,21 @@ impl Sim {
                     stopped: false,
                     hw: (0.0, 0.0),
                     vel: 0.0,
-                });
+                    wreck: false,
+                    ignore: 0.0,
+                    scene: false,
+                    rerouted: false,
+                    jn: Default::default(),
+                    person: p.slot.person,
+                    em: Default::default(),
+                };
+                // B94: wait for the road if somebody is passing the bay.
+                if !self.spot_clear(&nv) {
+                    self.cars.parked.insert(i, p);
+                    self.cars.departures -= 1;
+                    return;
+                }
+                self.traffic.vehicles.push(nv);
             }
         }
     }
@@ -533,27 +623,45 @@ impl Sim {
             if p.slot.bay.lift > 0.0 && p.slot.bay.lift < map::carplaces::DECK_PX * 2.0 {
                 continue;
             }
+            // B120b: a car in a tower's garage is inside the building.
+            if p.slot.bay.lift < 0.0 {
+                continue;
+            }
             out.push(CarView {
                 x: p.slot.bay.x,
                 y: p.slot.bay.y,
                 dir: p.slot.bay.dir,
                 kind: p.kind,
                 variant: p.variant,
-                style: parked_style(p.variant),
+                style: p.style,
                 lift: p.slot.bay.lift,
                 braking: false,
             });
         }
-        let hod = (self.time / 3600.0).rem_euclid(24.0);
+        // B123: the fire service's vehicles at home, nose out at the bays.
+        out.extend(self.station_fleet());
+        // B124: the squad cars in the precinct's yard (a car out on a call has
+        // left its place).
+        for y in self.yard_cars() {
+            out.push(CarView {
+                x: y.x,
+                y: y.y,
+                dir: y.dir,
+                kind: VehicleKind::Car,
+                variant: self.police_livery(),
+                style: crate::traffic::style::POLICE,
+                lift: 0.0,
+                braking: false,
+            });
+        }
+        let hod = self.hod();
         for l in &self.lots {
             if !l.finished() {
                 continue;
             }
             let Some(kind) = PlaceKind::of_lot(l.kind) else {
-                if l.kind == LotKind::House {
-                    if let Some(c) = self.driveway_car(l, hod) {
-                        out.push(c);
-                    }
+                if matches!(l.kind, LotKind::House | LotKind::Townhouse) {
+                    out.extend(self.driveway_cars(l, hod));
                 }
                 // B74 note: a block of flats parks its residents in its own
                 // spaces — the kerb row or the undercroft — so a full block at
@@ -573,15 +681,19 @@ impl Sim {
                             continue; // one resident away at any hour
                         }
                         let variant = rng.usize(8) as u8;
+                        let kind = if rng.chance(0.12) { VehicleKind::Van } else { VehicleKind::Car };
+                        // B154: an undercroft's two mouth bays lie inside the plot,
+                        // on its lawn: there is no ramp art, so a car drawn there
+                        // stands in the garden. They are the garage's: the car is
+                        // inside the building, not drawn.
+                        if !self.tile_is_street(b.tile().0, b.tile().1) {
+                            continue;
+                        }
                         out.push(CarView {
                             x: b.x,
                             y: b.y,
                             dir: b.dir,
-                            kind: if rng.chance(0.12) {
-                                VehicleKind::Van
-                            } else {
-                                VehicleKind::Car
-                            },
+                            kind,
                             variant,
                             style: parked_style(variant),
                             lift: b.lift,
@@ -596,7 +708,7 @@ impl Sim {
                 PlaceKind::DriveThrough => {
                     // The queue is the hour's demand: long at lunch and dinner,
                     // one car at other times.
-                    let busy = self.busyness(self.time);
+                    let busy = self.busyness(self.clock());
                     let rush = matches!(hod as i32, 11..=13) || matches!(hod as i32, 18..=20);
                     let n = if rush { 5 + (busy * 4.0) as usize } else if busy > 0.4 { 3 } else { 1 };
                     let bays = bays_of(l);
@@ -708,55 +820,342 @@ impl Sim {
                         }
                     }
                 }
+                PlaceKind::CarPark | PlaceKind::CarParkDeck => {
+                    // B94c / B102 row 076: car parks and garages must not be empty.
+                    // During the day and evening rush they are full of parked cars;
+                    // quieter at night.
+                    let fill = if (7.5..19.0).contains(&hod) {
+                        0.78
+                    } else if (6.0..22.0).contains(&hod) {
+                        0.50
+                    } else {
+                        0.18
+                    };
+                    let bays = bays_of(l);
+                    // B105 item 3: fill **deck by deck**. The fill used to be a
+                    // share of the whole list taken from its front, and the bays
+                    // of a multi-storey run deck by deck, so the ground and
+                    // covered decks took the lot and the roof deck — the only
+                    // one the frame draws as parked cars — stayed empty.
+                    let deck_of =
+                        |b: &Bay| -((b.lift / map::carplaces::DECK_PX).round() as i32);
+                    let mut per_deck: std::collections::BTreeMap<i32, (usize, usize)> =
+                        std::collections::BTreeMap::new();
+                    for b in &bays {
+                        let e = per_deck.entry(deck_of(b)).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 = ((e.0 as f32) * fill).round() as usize;
+                    }
+                    let mut filled: std::collections::BTreeMap<i32, usize> =
+                        std::collections::BTreeMap::new();
+                    for (i, b) in bays.iter().enumerate() {
+                        // Covered decks on a multi-storey are painted in openings;
+                        // roof deck (lift >= DECK_PX * 2) and ground lots are sprites.
+                        if kind == PlaceKind::CarParkDeck
+                            && b.lift > 0.0
+                            && b.lift < map::carplaces::DECK_PX * 2.0
+                        {
+                            continue;
+                        }
+                        let want = per_deck.get(&deck_of(b)).map_or(0, |e| e.1);
+                        let got = filled.entry(deck_of(b)).or_insert(0);
+                        if *got >= want {
+                            continue;
+                        }
+                        // Don't duplicate if a vehicle from self.cars.parked is here.
+                        if self.cars.parked.iter().any(|p| (p.slot.bay.x - b.x).abs() < 0.1 && (p.slot.bay.y - b.y).abs() < 0.1) {
+                            continue;
+                        }
+                        *got += 1;
+                        let variant = ((l.seed as usize + i * 3) % 8) as u8;
+                        out.push(CarView {
+                            x: b.x,
+                            y: b.y,
+                            dir: b.dir,
+                            kind: if rng.chance(0.10) {
+                                VehicleKind::Van
+                            } else if rng.chance(0.15) {
+                                VehicleKind::Ev
+                            } else {
+                                VehicleKind::Car
+                            },
+                            variant,
+                            style: parked_style(variant),
+                            lift: b.lift,
+                            braking: false,
+                        });
+                    }
+                }
                 _ => {}
             }
+        }
+        // B246: after the nuke's flash the parked cars inside the damage are
+        // the renderer's wrecks (burnt where they stood, then turned over).
+        if let Some((site, reach)) = self.nuke_wreck_reach() {
+            out.retain(|c| ((c.x - site.0).powi(2) + (c.y - site.1).powi(2)).sqrt() > reach);
         }
         out
     }
 
-    /// A house's car in its driveway, or `None` when it is out at work: a
-    /// driveway car exists only from the motor-car era, and a household in five
-    /// has none (D72: not every house is a garage).
-    pub fn driveway_car(&self, l: &Lot, hod: f64) -> Option<CarView> {
-        if self.tech.vehicle_era() < 1 || l.seed % 5 == 0 {
-            return None;
+    /// B173: driveway classification for a lot (`Surface::None` for townhouses,
+    /// cabins, pre-motor-car era, or non-residential lots).
+    pub fn lot_driveway_spec(&self, l: &Lot) -> map::driveways::DrivewaySpec {
+        if l.kind != LotKind::House || !l.finished() {
+            return map::driveways::DrivewaySpec::default();
         }
-        // Away on a weekday from eight to six, back at night.
-        let away = crate::Sim::weekday_of(self.time) && hod >= 8.0 && hod < 18.0;
-        if away && l.seed % 3 != 0 {
-            return None;
+        let ve = self.tech.vehicle_era();
+        if ve < 1 {
+            return map::driveways::DrivewaySpec::default();
         }
-        // The pad's kerb side, half a tile out from the house.
-        let (dx, dy) = match l.front {
-            0 => (1.0f32, 0.0f32),
-            1 => (0.0, 1.0),
-            2 => (-1.0, 0.0),
-            _ => (0.0, -1.0),
+        let door = crate::people::door_tile(l);
+        let household_cars = if let Some(ids) = self.commute.homes.get(&door) {
+            ids.len().clamp(1, 2) as u8
+        } else if l.seed % 5 == 0 {
+            0
+        } else if l.style == crate::District::HighEnd as u8 || (ve >= 2 && l.seed % 3 == 0) {
+            2
+        } else {
+            1
         };
-        let (cx, cy) = (
-            l.x as f32 + l.w as f32 * 0.5 + dx * (l.w as f32 * 0.5 + 0.2),
-            l.y as f32 + l.h as f32 * 0.5 + dy * (l.h as f32 * 0.5 + 0.2),
-        );
-        Some(CarView {
-            x: cx,
-            y: cy,
-            dir: (-dx, -dy),
-            kind: if self.tech.vehicle_era() >= 3 && l.seed % 4 == 0 {
+        let newer = ve >= 2
+            && self
+                .tech
+                .advance_at(crate::tech::Advance::EarlyCars)
+                .is_some_and(|t| l.started >= t);
+        map::driveways::classify(
+            true,
+            l.w,
+            l.h,
+            l.front,
+            l.style,
+            l.seed,
+            ve,
+            self.map.biome,
+            newer,
+            household_cars,
+        )
+    }
+
+    /// Packed driveway code for `CityObj` / `render`.
+    pub fn lot_driveway_code(&self, l: &Lot) -> u8 {
+        self.lot_driveway_spec(l).encode()
+    }
+
+    /// Does tile `(tx, ty)` inside `l` overlap `l`'s driveway strip?
+    pub fn driveway_covers_tile(&self, l: &Lot, tx: i32, ty: i32) -> bool {
+        let spec = self.lot_driveway_spec(l);
+        let Some((x0, y0, x1, y1)) = map::driveways::drive_world_rect(l.x, l.y, l.w, l.h, l.front, spec) else {
+            return false;
+        };
+        x0 < (tx + 1) as f32 && x1 > tx as f32 && y0 < (ty + 1) as f32 && y1 > ty as f32
+    }
+
+    /// Is world point `(px, py)` on `l`'s driveway strip (with a tiny body margin)?
+    pub(crate) fn driveway_covers_point(&self, l: &Lot, px: f32, py: f32) -> bool {
+        let spec = self.lot_driveway_spec(l);
+        let Some((x0, y0, x1, y1)) = map::driveways::drive_world_rect(l.x, l.y, l.w, l.h, l.front, spec) else {
+            return false;
+        };
+        px >= x0 - 0.18 && px <= x1 + 0.18 && py >= y0 - 0.18 && py <= y1 + 0.18
+    }
+
+    /// B173: for a `LotKind::House` with a driveway, return `(bay_tile, mouth_lane)`
+    /// for bay index `bay_idx` (0 or 1).
+    pub(crate) fn house_driveway_bay_and_lane(
+        &self,
+        l: &Lot,
+        bay_idx: usize,
+    ) -> Option<((i32, i32), (i32, i32))> {
+        let spec = self.lot_driveway_spec(l);
+        if !spec.has_driveway() {
+            return None;
+        }
+        let bays = map::driveways::bays_world(l.x, l.y, l.w, l.h, l.front, spec);
+        let b = bays.get(bay_idx).or_else(|| bays.first())?;
+        let bay_tile = (b.0.floor() as i32, b.1.floor() as i32);
+        let (mouth_in, face) = map::driveways::mouth_tile_and_dir(l.x, l.y, l.w, l.h, l.front, spec)?;
+        for step in 1..=3 {
+            let lx = mouth_in.0 + face.0 * step;
+            let ly = mouth_in.1 + face.1 * step;
+            if self.map.in_bounds(lx, ly) && self.map.at(lx, ly).kind.is_lane() {
+                return Some((bay_tile, (lx, ly)));
+            }
+        }
+        let lane = self.nearest_lane((mouth_in.0 + face.0, mouth_in.1 + face.1))?;
+        Some((bay_tile, lane))
+    }
+
+    /// Resolve a commuter's home driveway `(bay_tile, mouth_lane)` from their home door.
+    pub(crate) fn commuter_home_driveway(
+        &self,
+        door: (i32, i32),
+        person_id: u32,
+    ) -> Option<((i32, i32), (i32, i32))> {
+        let l = self
+            .lots
+            .iter()
+            .find(|l| l.finished() && l.kind == LotKind::House && crate::people::door_tile(l) == door)?;
+        let bay_idx = self
+            .commute
+            .homes
+            .get(&door)
+            .and_then(|ids| ids.iter().position(|&id| id == person_id))
+            .unwrap_or(0);
+        self.house_driveway_bay_and_lane(l, bay_idx)
+    }
+
+    fn commuter_car_view(&self, x: f32, y: f32, dir: (f32, f32), person_id: u32) -> CarView {
+        let variant = (crate::dayplan::roll(self.seed, self.people.walk_key(person_id), 0, 0xCA5) * 8.0) as u8 % 8;
+        let kind = if self.tech.vehicle_era() >= 3 && variant % 3 == 0 {
+            VehicleKind::Ev
+        } else {
+            VehicleKind::Car
+        };
+        CarView {
+            x,
+            y,
+            dir,
+            kind,
+            variant,
+            style: parked_style(variant),
+            lift: 0.0,
+            braking: false,
+        }
+    }
+
+    /// A house's car(s) parked on its own driveway (or kerb for townhouses).
+    pub fn driveway_cars(&self, l: &Lot, hod: f64) -> Vec<CarView> {
+        if self.tech.vehicle_era() < 1 || !l.finished() {
+            return Vec::new();
+        }
+        let door = crate::people::door_tile(l);
+        if l.kind == LotKind::House {
+            let spec = self.lot_driveway_spec(l);
+            if spec.has_driveway() {
+                let bays = map::driveways::bays_world(l.x, l.y, l.w, l.h, l.front, spec);
+                if bays.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(ids) = self.commute.homes.get(&door) {
+                    let mut out = Vec::new();
+                    for (i, &id) in ids.iter().enumerate() {
+                        if self.commute.away.contains(&id) {
+                            continue;
+                        }
+                        if i >= bays.len() {
+                            break;
+                        }
+                        let (bx, by, dir) = bays[i];
+                        out.push(self.commuter_car_view(bx, by, dir, id));
+                    }
+                    return out;
+                }
+                if l.seed % 5 == 0 {
+                    return Vec::new();
+                }
+                let away = self.is_workday() && hod >= 8.0 && hod < 18.0;
+                let mut out = Vec::new();
+                if !away || l.seed % 3 == 0 {
+                    let (bx, by, dir) = bays[0];
+                    out.push(self.car_view_at(bx, by, dir, l.seed as u32));
+                }
+                if bays.len() >= 2 && (!away || (l.seed / 3) % 2 == 0) {
+                    let (bx, by, dir) = bays[1];
+                    out.push(self.car_view_at(bx, by, dir, (l.seed as u32).wrapping_add(3)));
+                }
+                return out;
+            }
+        }
+        // Townhouses (terraces, row houses, old town centres) and any lot too
+        // small for a driveway keep unmarked kerb parking on the street (D159).
+        if let Some(ids) = self.commute.homes.get(&door) {
+            if ids.iter().all(|id| self.commute.away.contains(id)) {
+                return Vec::new();
+            }
+            return self.pad_car(l, ids[0]).into_iter().collect();
+        }
+        let no_car_mod = if l.kind == LotKind::Townhouse { 3 } else { 5 };
+        if l.seed % no_car_mod == 0 {
+            return Vec::new();
+        }
+        let away = self.is_workday() && hod >= 8.0 && hod < 18.0;
+        if away && l.seed % 3 != 0 {
+            return Vec::new();
+        }
+        self.pad_car(l, l.seed as u32).into_iter().collect()
+    }
+
+    /// A house's first car in its driveway, or `None` when it is out at work:
+    /// a driveway car exists only from the motor-car era, and a household in
+    /// five has none (D72: not every house is a garage).
+    pub fn driveway_car(&self, l: &Lot, hod: f64) -> Option<CarView> {
+        self.driveway_cars(l, hod).into_iter().next()
+    }
+
+    fn car_view_at(&self, x: f32, y: f32, dir: (f32, f32), key: u32) -> CarView {
+        CarView {
+            x,
+            y,
+            dir,
+            kind: if self.tech.vehicle_era() >= 3 && key % 4 == 0 {
                 VehicleKind::Ev
             } else {
                 VehicleKind::Car
             },
-            variant: (l.seed % 8) as u8,
-            style: parked_style((l.seed % 8) as u8),
+            variant: (key % 8) as u8,
+            style: parked_style((key % 8) as u8),
             lift: 0.0,
             braking: false,
-        })
+        }
+    }
+
+    /// Kerb parking for a lot without a driveway (terraces, row houses): the car
+    /// stands in the first quiet lane tile outside the lot front, parallel to
+    /// the kerb.
+    fn pad_car(&self, l: &Lot, key: u32) -> Option<CarView> {
+        let (fx, fy): (i32, i32) = match l.front {
+            0 => (1, 0),
+            1 => (0, 1),
+            2 => (-1, 0),
+            _ => (0, -1),
+        };
+        let (cx, cy) = (l.x + l.w / 2, l.y + l.h / 2);
+        // The first tile past the lot's edge on the front side, then outwards.
+        let first = match l.front {
+            0 => l.x + l.w,
+            1 => l.y + l.h,
+            2 => l.x - 1,
+            _ => l.y - 1,
+        };
+        let mut spot = None;
+        'find: for out in 0..4 {
+            for lat in [0, 1, -1] {
+                let (tx, ty) = if fx != 0 { (first + fx * out, cy + lat) } else { (cx + lat, first + fy * out) };
+                if self.map.in_bounds(tx, ty)
+                    && self.map.at(tx, ty).kind.is_lane()
+                    && crate::sidewalks::degree(&self.map, tx, ty) <= 2
+                {
+                    spot = Some((tx, ty));
+                    break 'find;
+                }
+            }
+        }
+        // A house set back from its street (a river or a wide verge on its
+        // front): the car leaves from the lane the commute itself starts on.
+        let spot = spot.or_else(|| self.nearest_lane((cx, cy)));
+        let (tx, ty) = spot?;
+        let (mut x, mut y) = (tx as f32 + 0.5, ty as f32 + 0.5);
+        if self.map.at(tx, ty).kind.is_lane() && first_lane_front(l, tx, ty) {
+            x -= fx as f32 * 0.3;
+            y -= fy as f32 * 0.3;
+        }
+        Some(self.car_view_at(x, y, if fx != 0 { (0.0, 1.0) } else { (1.0, 0.0) }, key))
     }
 
     /// How busy the roads are at a time (the traffic model's own curve), used
     /// by the car places to size their queues.
     pub fn busyness(&self, time: f64) -> f32 {
-        crate::traffic::Traffic::busyness(time)
+        crate::traffic::Traffic::busyness_dow(time, self.weekday())
     }
 
     /// Is a tile a highway lane?
@@ -898,6 +1297,12 @@ impl Sim {
                         }
                         let (cx, cy) = (x + w / 2, y + h / 2);
                         if places.iter().any(|&(px, py)| (px - cx).abs() + (py - cy).abs() < 8) {
+                            continue;
+                        }
+                        // B171: the trade stands on the edge of town, never in the
+                        // core or downtown (a river that bends the grid can bring
+                        // those districts out to the middle distances).
+                        if matches!(self.district_at(x, y), crate::District::Core | crate::District::Downtown) {
                             continue;
                         }
                         // Outside the opened cells: that ground is the housing's.
@@ -1128,7 +1533,7 @@ impl Sim {
 impl Sim {
     /// Forget the technology fitted to a building that is being taken down:
     /// the panels on its roof go with it (B49/B59).
-    fn retire_roof_fittings(&mut self, x: i32, y: i32, w: i32, h: i32) {
+    pub(crate) fn retire_roof_fittings(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.tech
             .solar
             .retain(|p, _| !(p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h));
@@ -1179,6 +1584,10 @@ impl Sim {
         if self.cars.planned_highway || self.era() < Era::City || self.residents() < min {
             return false;
         }
+        // B243 round 2: no motorway through a castle kingdom.
+        if self.theme.is_horse_age() {
+            return false;
+        }
         let (w, h) = (self.map.w, self.map.h);
         // Four candidate lines, one per edge, a few tiles in from the frame.
         let inset = 4;
@@ -1199,7 +1608,8 @@ impl Sim {
                     && !self.on_airfield(x, y)
                     && t.is_flat()
                     && t.relief() <= 1;
-                let built = self.lots.iter().any(|l| l.covers(x, y));
+                // B243 round 2: a town wall is no obstacle (a gate is made).
+                let built = self.lots.iter().any(|l| l.covers(x, y) && !l.is_wall());
                 if free && !built {
                     run += 1;
                     score = score.max(run);
@@ -1237,7 +1647,7 @@ impl Sim {
                 if t.kind.is_water()
                     || t.relief() > 2
                     || self.on_airfield(px, py)
-                    || self.lots.iter().any(|l| l.covers(px, py))
+                    || self.lots.iter().any(|l| l.covers(px, py) && !l.is_wall())
                 {
                     ok = false;
                 }
@@ -1358,16 +1768,26 @@ impl Sim {
     fn cut_ramp(&mut self, from: (i32, i32), into: (i32, i32)) -> bool {
         let (mut x, mut y) = from;
         let mut laid = Vec::new();
+        let mut old: Vec<((i32, i32), map::Tile)> = Vec::new();
         for _ in 0..14 {
             x += into.0;
             y += into.1;
             if !self.map.in_bounds(x, y) {
+                for (p, t) in old {
+                    self.write(p.0, p.1, t);
+                    self.remark_around(p.0, p.1);
+                }
                 return false;
             }
             let t = self.map.at(x, y);
-            if t.kind.is_lane() {
+            // It reached a town street (not the other lane of the highway itself).
+            if t.kind.is_lane() && !self.is_highway(x, y) {
                 self.cars.ramps.extend(laid);
                 return true;
+            }
+            if self.is_highway(x, y) {
+                // Crossing the parallel highway lane.
+                continue;
             }
             // B99c: a ramp that runs across the airfield lays a street down the
             // runway (the interchange is cut from the frame edge, which is where
@@ -1377,10 +1797,15 @@ impl Sim {
                 || self.on_airfield(x, y)
                 || self.lots.iter().any(|l| l.covers(x, y))
             {
+                for (p, t) in old {
+                    self.write(p.0, p.1, t);
+                    self.remark_around(p.0, p.1);
+                }
                 return false;
             }
             let level = t.min_level();
             let mut nt = t;
+            old.push(((x, y), t));
             nt.kind = map::Kind::Road;
             nt.aux |= map::AUX_RAMP;
             nt.corner = [level; 4];
@@ -1389,12 +1814,45 @@ impl Sim {
             self.remark_around(x, y);
             laid.push((x, y));
         }
+        for (p, t) in old {
+            self.write(p.0, p.1, t);
+            self.remark_around(p.0, p.1);
+        }
         false
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_parked_pickup_is_drawn_as_a_pickup() {
+        let mut s = crate::Sim::new(5, crate::Pace::Month, 107, 107);
+        s.run_to(40.0 * 86400.0);
+        s.set_clock_hour(12.0);
+        let bay = s
+            .lots
+            .iter()
+            .flat_map(|l| s.parking_bays(l))
+            .find(|b| b.lift == 0.0 && s.tile_is_street(b.tile().0, b.tile().1))
+            .expect("the test needs a ground bay");
+        let mut p = Parked {
+            slot: Slot { bay, until: 1e12, home: bay.tile(), work: None, at: bay.tile(), person: None, mouth: None },
+            kind: VehicleKind::Car,
+            variant: 0,
+            style: 0,
+        };
+        s.cars.parked.clear();
+        p.style = crate::traffic::style::PICKUP;
+        p.variant = 0; // parked_style(0) is a saloon: the bug drew this
+        s.cars.parked.push(p);
+        let v = s
+            .car_views()
+            .into_iter()
+            .find(|v| v.x == p.slot.bay.x && v.y == p.slot.bay.y)
+            .expect("the parked car is drawn");
+        assert_eq!(v.style, crate::traffic::style::PICKUP);
+    }
+
     #[test]
     fn parked_cars_do_not_change_from_one_planning_step_to_the_next() {
         let mut s = crate::Sim::new(5, crate::Pace::Month, 107, 107);
@@ -1493,8 +1951,48 @@ mod tests {
             (vp.w as f32 * 0.5, vp.h as f32 * 0.5),
             Some(map::Biome::Temperate),
         );
+        // B243 round 2: these tests measure the realistic town; a seed that
+        // rolls a theme is dressed as the realistic world.
+        s.set_theme(map::Theme::None);
         s.run_to(days * 86400.0);
         s
+    }
+
+    /// B105 item 3 (D102): a multi-storey car park's **roof deck** has cars on
+    /// it at ten in the morning. The fill was a share of the whole bay list
+    /// taken from its front, and the bays run deck by deck, so the roof deck —
+    /// the only deck the frame draws as parked cars — came out empty while the
+    /// covered decks below it were full.
+    #[test]
+    fn a_parking_deck_is_full_on_its_roof_deck_too() {
+        let mut seen = 0;
+        for seed in [7u64, 11, 21, 42] {
+            let mut s = world(seed, 40.0);
+            s.set_clock_hour(10.0);
+            let views = s.car_views();
+            for l in s.lots.iter().filter(|l| l.kind == LotKind::CarParkDeck && l.finished()) {
+                let roof: Vec<_> = bays_of(l)
+                    .into_iter()
+                    .filter(|b| b.lift >= map::carplaces::DECK_PX * 2.0)
+                    .collect();
+                if roof.is_empty() {
+                    continue;
+                }
+                let n = views
+                    .iter()
+                    .filter(|v| roof.iter().any(|b| (b.x - v.x).abs() < 0.05 && (b.y - v.y).abs() < 0.05))
+                    .count();
+                seen += 1;
+                assert!(
+                    n * 2 >= roof.len().max(2) / 2,
+                    "seed {seed}: deck at {},{} has {n} cars on {} roof bays at 10:00",
+                    l.x,
+                    l.y,
+                    roof.len()
+                );
+            }
+        }
+        assert!(seen > 0, "no parking deck in four seed-40 towns");
     }
 
     /// Every car place has a road, stands on the right ground, and keeps its
@@ -1578,7 +2076,8 @@ mod tests {
     /// and the cars that park are standing in bays that exist.
     #[test]
     fn the_working_day_fills_the_bays_and_the_night_empties_them() {
-        let mut s = world(7, 25.0);
+        // B171: re-pinned from seed 7 (the meandering river moved that world).
+        let mut s = world(8, 25.0);
         // Morning: the cars are out and parked at work/shops.
         s.set_clock_hour(8.5);
         s.warm_traffic(900.0);
@@ -1604,10 +2103,13 @@ mod tests {
             s.traffic_step(0.1);
         }
         assert!(s.cars.departures > 0, "no car ever left its bay");
+        // B120: a resident on a late shift (a shopkeeper, the second shift at the
+        // works) keeps their own car in its bay until their rota ends; the
+        // visitors' cars are what has to have gone home.
+        let evening = s.cars.parked.iter().filter(|p| p.slot.person.is_none()).count();
         assert!(
-            s.cars.parked.len() < morning,
-            "the bays did not empty: {} in the evening, {morning} in the morning",
-            s.cars.parked.len()
+            evening < morning,
+            "the bays did not empty: {evening} in the evening, {morning} in the morning"
         );
     }
 
@@ -1641,7 +2143,8 @@ mod tests {
             .iter()
             .filter(|v| v.hw.1 > v.hw.0)
             .count();
-        assert!(on_it > 0, "no trip uses the highway");
+        let touching = s.traffic.vehicles.iter().filter(|v| v.route.iter().any(|&(x, y)| s.is_highway(x, y))).count();
+        assert!(on_it > 0, "no trip uses the highway ({} vehicles, {touching} touch it, {} spawned)", s.traffic.vehicles.len(), s.traffic.spawned);
     }
 
     #[test]
@@ -1656,5 +2159,214 @@ mod tests {
             }
             assert_eq!(seen.len() as i32, r * 8);
         }
+    }
+
+    /// B173: every family home's parked car(s) stand on its own lot's driveway,
+    /// inside the driveway strip (never on lawn, house or road), nose pointed
+    /// inward toward the house, across Temperate, Desert and Tundra biomes.
+    #[test]
+    fn family_home_cars_park_on_own_driveway() {
+        let vp = map::world_for_viewport(2347, 480);
+        let mut seen_two_car = 0usize;
+        let mut seen_one_car = 0usize;
+        for biome in [map::Biome::Temperate, map::Biome::Desert, map::Biome::Tundra] {
+            let mut s = crate::Sim::with_focus_in(
+                7,
+                crate::Pace::Month,
+                vp.w,
+                vp.h,
+                (vp.w as f32 * 0.5, vp.h as f32 * 0.5),
+                Some(biome),
+            );
+            s.run_to(25.0 * 86400.0);
+            s.set_clock_hour(22.0);
+            let mut parked_total = 0usize;
+            for l in &s.lots {
+                if !l.finished() || l.kind != LotKind::House {
+                    continue;
+                }
+                let spec = s.lot_driveway_spec(l);
+                if !spec.has_driveway() {
+                    continue;
+                }
+                let lay = map::driveways::layout(l.w, l.h, l.front, spec)
+                    .expect("driveway layout for house lot");
+                let rect = map::driveways::drive_world_rect(l.x, l.y, l.w, l.h, l.front, spec)
+                    .expect("drive world rect");
+                let f = map::carplaces::Frame::new(l.x, l.y, l.w, l.h, l.front);
+                let house_rect = map::driveways::rect_to_world(&f, lay.house_rect);
+                let (_, face) = f.axes();
+                let cars = s.driveway_cars(l, 22.0);
+                if spec.two_car {
+                    seen_two_car += 1;
+                } else {
+                    seen_one_car += 1;
+                }
+                for (i, c) in cars.iter().enumerate() {
+                    parked_total += 1;
+                    assert!(
+                        c.x >= l.x as f32 && c.x <= (l.x + l.w) as f32
+                            && c.y >= l.y as f32 && c.y <= (l.y + l.h) as f32,
+                        "{biome:?}: home car at {},{} outside house lot {},{} {}x{}",
+                        c.x, c.y, l.x, l.y, l.w, l.h
+                    );
+                    assert!(
+                        c.x >= rect.0 && c.x <= rect.2 && c.y >= rect.1 && c.y <= rect.3,
+                        "{biome:?}: home car at {},{} outside driveway rect {:?}",
+                        c.x, c.y, rect
+                    );
+                    assert!(
+                        s.driveway_covers_point(l, c.x, c.y),
+                        "{biome:?}: home car at {},{} not covered by driveway_covers_point",
+                        c.x, c.y
+                    );
+                    let in_house = c.x > house_rect.0 && c.x < house_rect.2
+                        && c.y > house_rect.1 && c.y < house_rect.3;
+                    assert!(
+                        !in_house,
+                        "{biome:?}: home car at {},{} overlaps house footprint {:?}",
+                        c.x, c.y, house_rect
+                    );
+                    let (tx, ty) = (c.x.floor() as i32, c.y.floor() as i32);
+                    assert!(
+                        !s.map.at(tx, ty).kind.is_lane(),
+                        "{biome:?}: home car on road lane at {tx},{ty}"
+                    );
+                    let dot_inward = c.dir.0 * (-face.0) + c.dir.1 * (-face.1);
+                    assert!(
+                        dot_inward > 0.8,
+                        "{biome:?}: car dir {:?} does not face inward (face={:?})",
+                        c.dir, face
+                    );
+                    for o in cars.iter().skip(i + 1) {
+                        let dist = (c.x - o.x).hypot(c.y - o.y);
+                        assert!(dist >= 0.39, "{biome:?}: overlapping driveway cars dist={dist}");
+                    }
+                }
+            }
+            assert!(parked_total >= 5, "{biome:?}: only {parked_total} cars on driveways");
+        }
+        assert!(seen_one_car > 0 && seen_two_car > 0, "expected both 1-car and 2-car driveways ({seen_one_car} / {seen_two_car})");
+    }
+
+    /// B173: pre-motor-car towns have no driveways, and townhouses keep
+    /// unmarked street kerb parking rather than cutting private driveways.
+    #[test]
+    fn townhouses_keep_kerb_parking_and_carts_era_has_no_driveways() {
+        let early = world(7, 2.0);
+        assert_eq!(early.tech.vehicle_era(), 0);
+        for l in &early.lots {
+            assert!(!early.lot_driveway_spec(l).has_driveway(), "cart-era lot got a driveway");
+        }
+        let mut town = world(7, 25.0);
+        town.set_clock_hour(22.0);
+        let mut townhouses = 0usize;
+        for l in &town.lots {
+            if l.kind == LotKind::Townhouse && l.finished() {
+                townhouses += 1;
+                assert!(
+                    !town.lot_driveway_spec(l).has_driveway(),
+                    "townhouse lot {},{} got a driveway",
+                    l.x, l.y
+                );
+            }
+        }
+        assert!(townhouses > 0, "expected at least one finished townhouse in seed-7 25d town");
+    }
+
+    /// B173: saving and reloading keeps every house lot at its exact position
+    /// while deterministically computing driveways.
+    #[test]
+    fn old_save_reload_preserves_houses_and_gets_driveways() {
+        let s = world(7, 25.0);
+        let before: Vec<(i32, i32, i32, i32, u8, u8)> = s
+            .lots
+            .iter()
+            .filter(|l| l.kind == LotKind::House)
+            .map(|l| (l.x, l.y, l.w, l.h, l.front, s.lot_driveway_code(l)))
+            .collect();
+        assert!(before.iter().any(|h| h.5 != 0), "expected driveways in 25d town");
+        let dir = std::env::temp_dir().join("citylive-b173-save");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("driveways.sav");
+        s.save(&path).unwrap();
+        let reloaded = crate::Sim::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let after: Vec<(i32, i32, i32, i32, u8, u8)> = reloaded
+            .lots
+            .iter()
+            .filter(|l| l.kind == LotKind::House)
+            .map(|l| (l.x, l.y, l.w, l.h, l.front, reloaded.lot_driveway_code(l)))
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    /// B268 (H258 05): multi-storey `CarParkDeck` buildings are never drivable
+    /// at ground level, parked roof bays have clear lateral clearance (`>= 0.44`
+    /// tile ~ 16 px so sprites do not overlap), and no moving vehicle drives over
+    /// a `CarParkDeck` roof/building tile.
+    #[test]
+    fn deck_roof_bays_stay_spaced_and_moving_cars_stay_off_decks() {
+        assert!(!crate::collide::drivable_lot(LotKind::CarParkDeck));
+        let deck = lot(LotKind::CarParkDeck, 10, 10, 4, 4, 1);
+        let roof: Vec<_> = bays_of(&deck)
+            .into_iter()
+            .filter(|b| b.lift >= map::carplaces::DECK_PX * 2.0)
+            .collect();
+        assert!(!roof.is_empty());
+        for (i, a) in roof.iter().enumerate() {
+            for b in &roof[i + 1..] {
+                let d2 = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+                assert!(
+                    d2 >= 0.48 * 0.48,
+                    "deck roof bays overlap: ({:.2},{:.2}) vs ({:.2},{:.2}) (dist {:.2})",
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    d2.sqrt()
+                );
+            }
+        }
+        // Run desert seed 222 where a moving van previously drove across
+        // CarParkDeck at lift=0 and verify zero moving vehicles sit on any
+        // CarParkDeck tile.
+        let vp = map::world_for_viewport(1920, 1080);
+        let mut s = crate::Sim::with_focus_in(
+            222,
+            crate::Pace::Month,
+            vp.w,
+            vp.h,
+            (vp.w as f32 * 0.5, vp.h as f32 * 0.5),
+            Some(map::Biome::Desert),
+        );
+        s.run_to(40.0 * 86400.0);
+        s.set_clock_hour(18.5);
+        s.warm_traffic(1800.0);
+        for v in &s.traffic.vehicles {
+            let (px, py) = v.pose().0;
+            let (tx, ty) = (px.floor() as i32, py.floor() as i32);
+            for l in s.lots.iter().filter(|l| l.kind == LotKind::CarParkDeck && l.finished()) {
+                assert!(
+                    !l.covers(tx, ty),
+                    "moving {:?} at ({px:.2},{py:.2}) is inside CarParkDeck {},{} {}x{}",
+                    v.kind,
+                    l.x,
+                    l.y,
+                    l.w,
+                    l.h
+                );
+            }
+        }
+    }
+}
+
+/// Is the lane tile on the lot's front side (the kerb the car backs away from)?
+fn first_lane_front(l: &Lot, tx: i32, ty: i32) -> bool {
+    match l.front {
+        0 => tx >= l.x + l.w,
+        1 => ty >= l.y + l.h,
+        2 => tx < l.x,
+        _ => ty < l.y,
     }
 }

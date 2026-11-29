@@ -299,17 +299,33 @@ pub const SPECIES_MIX: f32 = 0.55;
 /// picks a palm among the scrub and a spruce on the sand.
 #[inline]
 pub fn has_neighbour(weight: f32, x: i32, y: i32, seed: u64) -> bool {
+    tongue_value(weight, x, y, seed) > 0.0
+}
+
+/// B138d round 5: the signed field `has_neighbour` thresholds (positive = the
+/// neighbour's land, -1 where there is none), so the ground can follow the
+/// same contour as the trees but at pixel resolution.
+pub fn tongue_value(weight: f32, x: i32, y: i32, seed: u64) -> f32 {
     if weight <= 0.0 {
-        return false;
+        return -1.0;
     }
     let nudge = (fbm(x as f32 / 3.5, y as f32 / 3.5, seed ^ 0x0B1E_4D02, 2) - 0.5) * 0.45;
-    weight + nudge > SPECIES_MIX
+    weight + nudge - SPECIES_MIX
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn tongue_value_is_the_has_neighbour_contour() {
+        for i in 0..200 {
+            let (x, y, w) = (i * 7 % 61, i * 13 % 59, (i % 11) as f32 / 10.0);
+            assert_eq!(has_neighbour(w, x, y, 9), tongue_value(w, x, y, 9) > 0.0);
+        }
+        assert!(tongue_value(0.0, 3, 3, 9) < 0.0);
+    }
 
     #[test]
     fn ids_and_names_round_trip() {

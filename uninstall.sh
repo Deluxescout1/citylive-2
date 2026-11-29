@@ -21,6 +21,11 @@ if have systemctl; then
 fi
 rm -f "$UNITDIR/$UNIT"
 have systemctl && systemctl --user daemon-reload 2>/dev/null || true
+# B245: XFCE/MATE: the X11 wallpaper keys the desktop backdrop to draw the icons over
+# the city and puts it back when it stops; if it could not (killed), do it now.
+if [ -f "${XDG_STATE_HOME:-$HOME/.local/state}/citylive-2/desktop-backdrop.saved" ] && [ -x "$DATA/bin/citylive-iso-x11" ]; then
+    "$DATA/bin/citylive-iso-x11" --restore-desktop || true
+fi
 
 # Give Plasma its previous wallpaper back before the program that knows it goes away.
 if [ -f "$DATA/plasma-wallpaper" ] && [ -x "$DATA/bin/citylive-iso" ]; then
@@ -31,6 +36,7 @@ rm -rf "$HOME/.local/lib/qt6/qml/org/citylive/frames" 2>/dev/null || true
 rmdir "$HOME/.local/lib/qt6/qml/org/citylive" 2>/dev/null || true
 
 rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/citylive-iso@citylive.org"
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/citylive-2.desktop"
 rm -f "$APPDIR/citylive-2-settings.desktop"
 rm -f "$BIN/citylive-2" "$BIN/citylive-2-settings"
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/citylive-iso/update"

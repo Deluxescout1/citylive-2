@@ -204,7 +204,7 @@ pub fn house_prop(
     if !look.is_decorated() {
         return;
     }
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (fx, fy) = match front {
         0 => ((x + w) as f32, y as f32 + h as f32 * 0.5),
         1 => (x as f32 + w as f32 * 0.5, (y + h) as f32),
@@ -333,7 +333,7 @@ pub fn plaza_tree(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8,
     if look.holiday != Holiday::Xmas && look.lights < 0.5 {
         return;
     }
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (bx, by) = cam.project(x, y, z);
     let height = 46.0f32;
     let base_w = 13.0f32;
@@ -380,7 +380,7 @@ pub fn banner_sign(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8
     if !look.holiday.has_banner() {
         return;
     }
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (bx, by) = cam.project(x, y, z);
     let (bx, by) = (bx as i32, by as i32 - 30);
     let (band_a, band_b) = if look.holiday.is_bills() {
@@ -416,7 +416,7 @@ pub fn tailgate(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, l
     if !look.holiday.is_bills() {
         return;
     }
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (gx, gy) = cam.project(x, y, z);
     let (gx, gy) = (gx as i32, gy as i32);
     let steel = palette::rgb(0x33, 0x33, 0x38);
@@ -576,7 +576,7 @@ fn burst(
 
 /// A market stall: a striped awning over a table, on the plaza (B36).
 pub fn market_stall(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u8) {
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (bx, by) = cam.project(x, y, z);
     let (bx, by) = (bx as i32, by as i32);
     let cloth = [
@@ -604,7 +604,7 @@ pub fn market_stall(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u
 
 /// A parade float: a cart with a coloured canopy and a couple of figures.
 pub fn parade_float(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, v: u8) {
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (bx, by) = cam.project(x, y, z);
     let (bx, by) = (bx as i32, by as i32);
     let cloth = [
@@ -638,7 +638,7 @@ pub fn stadium_lights(fb: &mut Framebuffer, cam: &Camera, x: i32, y: i32, w: i32
     if glow < 0.3 {
         return;
     }
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
     for (cx, cy) in corners {
         let p = cam.project(cx as f32, cy as f32, z + 26);
@@ -675,10 +675,14 @@ pub fn stadium_lights(fb: &mut Framebuffer, cam: &Camera, x: i32, y: i32, w: i32
 /// A park or plaza lamp (B38): a slim post with a warm head and a pool of light
 /// on the ground around it. Only at night.
 pub fn park_lamp(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, glow: f32) {
+    // B252 stage C: in the product view a park's lamp is a real 5 m lamp.
+    if crate::worldscale::is_real() {
+        return park_lamp_real(fb, cam, x, y, level, glow);
+    }
     if glow < 0.4 {
         return;
     }
-    let z = level as i32 * crate::iso::HEIGHT_UNIT;
+    let z = level as i32 * crate::iso::height_unit();
     let (px, py) = cam.project(x, y, z);
     let (px, py) = (px as i32, py as i32);
     let h = 10;
@@ -700,6 +704,103 @@ pub fn park_lamp(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, 
     }
 }
 
+/// B252 stage C: a big park's loop-walk lamp at the real scale. The old
+/// [`park_lamp`] is a 10 px post with a 19 px pool painted in a plain colour:
+/// in a 90 m park at the product scale it is a speck, and the night tint
+/// darkens it with everything else, so the park read as a dark block. This one
+/// is a street lamp's 5 m post ([`crate::street::lamp_h`]) with a lantern head
+/// and a pool about 8 m across on the ground, both written with the emissive
+/// tag (0xFE) the street pools use, so the night tint keeps them bright.
+/// The pool lights ground only (lawn, path): a tree crown or a railing (prop
+/// tag) keeps its colour.
+pub fn park_lamp_real(fb: &mut Framebuffer, cam: &Camera, x: f32, y: f32, level: u8, glow: f32) {
+    let z = level as i32 * crate::iso::height_unit();
+    let (px, py) = cam.project(x, y, z);
+    let lh = crate::street::lamp_h();
+    let pw = crate::worldscale::pick(1, 3);
+    let (ix, iy) = (px as i32, py as i32);
+    let lit = glow > 0.35;
+    if lit {
+        // The pool first, so the post stands in it.
+        let o = cam.project(x, y, z);
+        let ax = cam.project(x + 1.0, y, z);
+        let ay = cam.project(x, y + 1.0, z);
+        let ux = (ax.0 - o.0, ax.1 - o.1);
+        let uy = (ay.0 - o.0, ay.1 - o.1);
+        let det = ux.0 * uy.1 - ux.1 * uy.0;
+        if det.abs() > 0.001 {
+            // About 4 m of reach (1.15 tiles) at the real scale.
+            let r = crate::worldscale::pick(0.9f32, 1.15);
+            let reach = (r * (ux.0.abs() + uy.0.abs())).ceil() as i32 + 1;
+            let light = palette::rgb(0xff, 0xd8, 0x96);
+            let gain = 0.55 * ((glow - 0.35) / 0.4).clamp(0.0, 1.0);
+            let dark = ((glow - 0.35) / 0.45).clamp(0.0, 1.0);
+            let clip = fb.clip();
+            let w = fb.w as i32;
+            let h = fb.h as i32;
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
+                    let (sx, sy) = (ix + dx, iy + dy);
+                    if sx < clip.x0.max(0) || sx >= clip.x1.min(w) || sy < clip.y0.max(0) || sy >= clip.y1.min(h) {
+                        continue;
+                    }
+                    let (fx, fy) = (dx as f32, dy as f32);
+                    let tx = (fx * uy.1 - fy * uy.0) / det;
+                    let ty = (ux.0 * fy - ux.1 * fx) / det;
+                    let e = (tx * tx + ty * ty).sqrt() / r;
+                    if e >= 1.0 {
+                        continue;
+                    }
+                    let i = sy as usize * w as usize + sx as usize;
+                    let cur = fb.px()[i];
+                    let tag = palette::alpha(cur);
+                    if cur == palette::TRANSPARENT || tag == 0xFE || tag == crate::framebuffer::TAG_PROP {
+                        continue;
+                    }
+                    // An emissive pixel skips the night grade, so the ground
+                    // under the light is graded here first, as the night
+                    // would (about a third of the day's red and green, half
+                    // its blue: measured on the park lawn at 21:30), and the
+                    // light is laid over that. The rim then meets the night
+                    // ground with no edge.
+                    let night_base = palette::rgb(
+                        (palette::r(cur) as f32 * (1.0 - 0.70 * dark)) as u8,
+                        (palette::g(cur) as f32 * (1.0 - 0.66 * dark)) as u8,
+                        (palette::b(cur) as f32 * (1.0 - 0.45 * dark)) as u8,
+                    );
+                    let mut a = gain * (1.0 - e).powf(1.8);
+                    // A fine ordered dither: no visible rings.
+                    if tex::hash2(sx, sy, 0x5a) < (a * 33.0).fract() {
+                        a += 0.03;
+                    }
+                    let c = palette::mix(night_base, light, a.clamp(0.0, 0.85));
+                    fb.px_mut()[i] = palette::with_alpha(c, 0xFE);
+                }
+            }
+        }
+    }
+    let post = palette::rgb(0x2a, 0x2c, 0x30);
+    fb.fill_rect(ix, iy - lh, pw, lh, post);
+    fb.fill_rect(ix - 1, iy - 1, pw + 2, 2, palette::rgb(0x44, 0x46, 0x4a));
+    // A lantern head: a dark cap over a glass box.
+    let hw = crate::worldscale::pick(3, 5);
+    let hx = ix + pw / 2 - hw / 2;
+    let hy = iy - lh - hw - 1;
+    fb.fill_rect(hx - 1, hy - 1, hw + 2, 1, post);
+    if lit {
+        let glass = palette::with_alpha(palette::rgb(0xff, 0xe2, 0xa8), 0xFE);
+        let core = palette::with_alpha(palette::rgb(0xff, 0xf6, 0xdc), 0xFE);
+        for yy in 0..hw {
+            for xx in 0..hw {
+                let edge = xx == 0 || yy == 0 || xx == hw - 1 || yy == hw - 1;
+                fb.put(hx + xx, hy + yy, if edge { glass } else { core });
+            }
+        }
+    } else {
+        fb.fill_rect(hx, hy, hw, hw, palette::rgb(0xd8, 0xd4, 0xc4));
+    }
+}
+
 /// A porch light on a house at night (B38): a warm dot by the door with a small
 /// halo, on most houses in the evening and few after midnight.
 pub fn porch_light(fb: &mut Framebuffer, cam: &Camera, x: i32, y: i32, w: i32, h: i32, level: u8, front: u8, glow: f32, seed: u32) {
@@ -713,7 +814,7 @@ pub fn porch_light(fb: &mut Framebuffer, cam: &Camera, x: i32, y: i32, w: i32, h
     if on >= threshold {
         return;
     }
-    let base = level as i32 * crate::iso::HEIGHT_UNIT;
+    let base = level as i32 * crate::iso::height_unit();
     let (fx, fy) = match front {
         0 => ((x + w) as f32, y as f32 + h as f32 * 0.5),
         1 => (x as f32 + w as f32 * 0.5, (y + h) as f32),
@@ -818,6 +919,17 @@ pub fn settler(
     fb.fill_rect(px - 1, py - 14, 3, 1, palette::rgb(0x46, 0x34, 0x26));
     fb.fill_rect(px - 1, py - 13, 3, 3, pal::PEOPLE_HEAD);
     fb.put(px + 1, py - 12, palette::rgb(0xc0, 0x96, 0x74));
+    if kind == 4 {
+        // B106 item 11: the cook at the fire, stirring a pot on a tripod: the
+        // arm goes round with the phase.
+        let a = phase * std::f32::consts::TAU;
+        let hand = (px as f32 + 2.0 + a.sin() * 1.5, py as f32 - 6.0);
+        fb.line((px as f32 + 2.0, py as f32 - 8.0), hand, palette::rgb(0x8a, 0x6a, 0x48));
+        fb.line(hand, (hand.0 + 3.0, hand.1 + 3.0 + a.cos()), palette::rgb(0x6a, 0x4e, 0x34));
+        // The pot: dark iron, a lit rim.
+        fb.fill_rect(px + 4, py - 3, 5, 3, palette::rgb(0x24, 0x22, 0x20));
+        fb.fill_rect(px + 4, py - 4, 5, 1, palette::rgb(0x7a, 0x76, 0x70));
+    }
     if kind == 2 {
         // A chopper with an axe: the swing is the phase (up, down, up).
         let swing = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;

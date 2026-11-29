@@ -12,7 +12,7 @@ use map::rng::Rng;
 use map::{Kind, TileMap};
 
 use crate::framebuffer::{Framebuffer, Sprite};
-use crate::iso::{Camera, HEIGHT_UNIT};
+use crate::iso::{Camera, height_unit};
 use crate::palette::{self, pal};
 
 pub const CAR_W: usize = 22;

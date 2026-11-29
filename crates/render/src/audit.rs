@@ -18,7 +18,7 @@
 //!    water, then the prop reads as standing on it: the "trees standing on the
 //!    rail line" the brief opens with.
 
-use map::iso_consts::{HALF_H, HALF_W, HEIGHT_UNIT};
+use map::iso_consts::{half_h, half_w, height_unit};
 use map::{Biome, Prop, TileMap};
 
 use crate::framebuffer::Framebuffer;
@@ -72,7 +72,7 @@ impl PixelReport {
 /// Where a tile's ground point lands on screen, from the tile's own level.
 fn ground(cam: &crate::iso::Camera, map: &TileMap, x: i32, y: i32) -> (i32, i32) {
     let t = map.at(x, y);
-    cam.project_i(x, y, t.min_level() as i32 * HEIGHT_UNIT)
+    cam.project_i(x, y, t.min_level() as i32 * height_unit())
 }
 
 /// Which tile a screen pixel lands on, for a sprite standing on the ground
@@ -88,8 +88,8 @@ fn ground_tile(
     if py > cy + 2 {
         return None;
     }
-    let sum = (cy - cam.oy) as f32 / HALF_H as f32;
-    let diff = (px - cam.ox) as f32 / HALF_W as f32;
+    let sum = (cy - cam.oy) as f32 / half_h() as f32;
+    let diff = (px - cam.ox) as f32 / half_w() as f32;
     let fx = (sum + diff) * 0.5;
     let fy = (sum - diff) * 0.5;
     Some((fx.floor() as i32, fy.floor() as i32))
@@ -120,22 +120,22 @@ pub fn audit(scene: &Scene, season: &SeasonLook) -> PixelReport {
             let (half_l, half_r) = ext;
 
             // 1. Sideways: past the tile's own half-width, at any row.
-            if half_l > HALF_W {
+            if half_l > half_w() {
                 r.add(Intrusion {
                     x,
                     y,
                     into: (x - 1, y + 1),
-                    px: half_l - HALF_W,
+                    px: half_l - half_w(),
                     what: "sideways",
                     prop,
                 });
             }
-            if half_r > HALF_W {
+            if half_r > half_w() {
                 r.add(Intrusion {
                     x,
                     y,
                     into: (x + 1, y - 1),
-                    px: half_r - HALF_W,
+                    px: half_r - half_w(),
                     what: "sideways",
                     prop,
                 });
@@ -189,37 +189,33 @@ fn extents_of(
 mod tests {
     use super::*;
 
-    /// The measurement works: a tree is measurably bigger than a stone, and its
-    /// trunk lands on the ground row.
+    /// These measure the old-art sprite against the tile: the scale is pinned
+    /// (and restored) so a parallel test that flips the world's scale mid-run
+    /// cannot put the real-scale art under this buffer. B153a round 2 flake.
     #[test]
     fn a_sprite_is_measured_by_drawing_it() {
-        let look = crate::biome::look(Biome::Temperate);
-        let season = SeasonLook::default();
-        let mut fb = Framebuffer::new(96, 112);
-        let mut cache = std::collections::BTreeMap::new();
-        let ((l, r), foot) = extents_of(
-            &mut fb,
-            &mut cache,
-            Prop::Tree {
-                species: map::TreeSpecies::Oak,
-                size: 1,
-                variant: 0,
-            },
-            0.37,
-            &season,
-            look,
-        );
-        assert!(r > 4 && l > 4, "an oak measured {l},{r} px");
-        assert!(!foot.is_empty(), "an oak paints no ground contact");
-        let ((sl, sr), _) = extents_of(
-            &mut fb,
-            &mut cache,
-            Prop::Stone(0),
-            0.5,
-            &season,
-            look,
-        );
-        assert!(sl + sr < l + r, "a stone is wider than an oak");
+        crate::worldscale::with_scale(crate::worldscale::WorldScale::Old, || {
+            let look = crate::biome::look(Biome::Temperate);
+            let season = SeasonLook::default();
+            let mut fb = Framebuffer::new(96, 112);
+            let mut cache = std::collections::BTreeMap::new();
+            let ((l, r), foot) = extents_of(
+                &mut fb,
+                &mut cache,
+                Prop::Tree {
+                    species: map::TreeSpecies::Oak,
+                    size: 1,
+                    variant: 0,
+                },
+                0.37,
+                &season,
+                look,
+            );
+            assert!(r > 4 && l > 4, "an oak measured {l},{r} px");
+            assert!(!foot.is_empty(), "an oak paints no ground contact");
+            let ((sl, sr), _) = extents_of(&mut fb, &mut cache, Prop::Stone(0), 0.5, &season, look);
+            assert!(sl + sr < l + r, "a stone is wider than an oak");
+        });
     }
 
     /// A crown is allowed over the tile behind, but nothing may reach into the
@@ -227,29 +223,27 @@ mod tests {
     /// own width.
     #[test]
     fn no_prop_sprite_is_wider_than_its_tile() {
-        let look = crate::biome::look(Biome::Temperate);
-        let season = SeasonLook::default();
-        let mut fb = Framebuffer::new(96, 112);
-        let mut cache = std::collections::BTreeMap::new();
-        for species in map::TreeSpecies::ALL {
-            for size in 0..=1u8 {
-                let ((l, r), _) = extents_of(
-                    &mut fb,
-                    &mut cache,
-                    Prop::Tree {
-                        species,
-                        size,
-                        variant: 0,
-                    },
-                    0.61,
-                    &season,
-                    look,
-                );
-                assert!(
-                    l <= HALF_W && r <= HALF_W,
-                    "{species:?} size {size} is wider than its tile: {l}/{r} px"
-                );
+        crate::worldscale::with_scale(crate::worldscale::WorldScale::Old, || {
+            let look = crate::biome::look(Biome::Temperate);
+            let season = SeasonLook::default();
+            let mut fb = Framebuffer::new(96, 112);
+            let mut cache = std::collections::BTreeMap::new();
+            for species in map::TreeSpecies::ALL {
+                for size in 0..=1u8 {
+                    let ((l, r), _) = extents_of(
+                        &mut fb,
+                        &mut cache,
+                        Prop::Tree { species, size, variant: 0 },
+                        0.61,
+                        &season,
+                        look,
+                    );
+                    assert!(
+                        l <= half_w() && r <= half_w(),
+                        "{species:?} size {size} is wider than its tile: {l}/{r} px"
+                    );
+                }
             }
-        }
+        });
     }
 }
